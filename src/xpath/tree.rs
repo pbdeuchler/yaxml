@@ -148,7 +148,7 @@ impl Navigate for Document<'_> {
     fn item(&self, id: NodeId) -> Item<'_> {
         match self.node(id).map(|node| node.kind()) {
             None | Some(NodeKind::Document | NodeKind::Doctype(_)) => Item::Root,
-            Some(NodeKind::Element(element)) => Item::Element(QName::of(&element.name)),
+            Some(NodeKind::Element(name)) => Item::Element(QName::of(name)),
             Some(NodeKind::Text(text) | NodeKind::Cdata(text)) => Item::Text(text),
             Some(NodeKind::Comment(text)) => Item::Comment(text),
             Some(NodeKind::ProcessingInstruction { target, data }) => Item::Pi(target, data),

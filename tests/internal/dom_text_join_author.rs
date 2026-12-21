@@ -5,6 +5,7 @@ use crate::{Limit, Limits};
 fn empty_document() -> Document<'static> {
     Document {
         nodes: vec![Record::root(NodeKind::Document, 32)],
+        attributes: Vec::new(),
         root_element: NodeId::new(0),
         declaration: None,
         ids: Vec::new(),
@@ -347,10 +348,7 @@ fn non_text_nodes_are_parse_time_coalescing_boundaries() {
     document
         .append(
             NodeId::new(0),
-            NodeKind::Element(Element {
-                name: Name::new(Cow::Borrowed("child"), None).unwrap(),
-                attributes: Vec::new().into(),
-            }),
+            NodeKind::Element(Name::new(Cow::Borrowed("child"), None).unwrap()),
             SourceOrigin::input(40..48),
         )
         .unwrap();

@@ -415,7 +415,14 @@ impl Stream {
                     let raw = validate(kind, bytes, span, self.tokenizer.screened()).map_err(
                         |error| declaration_first(kind, bytes, span, &mut self.state, error),
                     )?;
-                    let event = parse_valid(kind, raw, span, &mut self.state)?;
+                    #[allow(
+                        clippy::question_mark,
+                        reason = "`?` rewraps the event through `Try::branch`: a copy per token"
+                    )]
+                    let event = match parse_valid(kind, raw, span, &mut self.state) {
+                        Ok(event) => event,
+                        Err(error) => return Err(error),
+                    };
                     (event, SourceOrigin::input(span.source.clone()))
                 };
                 deliver(
@@ -502,7 +509,14 @@ impl Stream {
                 source: range.clone(),
                 encoding: SourceEncoding::Utf8,
             };
-            let event = parse_valid(kind, &text[at..end], &span, &mut self.state)?;
+            #[allow(
+                clippy::question_mark,
+                reason = "`?` rewraps the event through `Try::branch`: a copy per token"
+            )]
+            let event = match parse_valid(kind, &text[at..end], &span, &mut self.state) {
+                Ok(event) => event,
+                Err(error) => return Err(error),
+            };
             let origin = SourceOrigin::input(range);
             deliver(
                 &mut self.state,
@@ -673,11 +687,13 @@ fn parse_valid<'token>(
     if span.encoding != SourceEncoding::Utf8 {
         return parse_decoded(kind, raw, span, state);
     }
-    state
-        .process_token(kind, raw, span.decoded.clone(), |raw, offset, budget| {
-            budget.copy(raw, offset)
-        })
-        .map_err(|error| span.map_error(raw, error))
+    // `match`, not `map_err`: each rewrap of the event is a copy.
+    match state.process_token(kind, raw, span.decoded.clone(), |raw, offset, budget| {
+        budget.copy(raw, offset)
+    }) {
+        Ok(event) => Ok(event),
+        Err(error) => Err(span.map_error(raw, error)),
+    }
 }
 
 /// [`parse_valid`] for a decoded token: kept errors count source bytes, as

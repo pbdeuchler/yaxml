@@ -267,8 +267,8 @@ fn check_tree(document: &Document<'_>, flags: u32) {
         match node.kind() {
             NodeKind::EntityRef(_) => assert_eq!(flags & NOENT, 0, "NOENT kept a reference"),
             NodeKind::Cdata(_) => assert_eq!(flags & NOCDATA, 0, "NOCDATA kept a section"),
-            NodeKind::Element(element) if flags & NSCLEAN != 0 => {
-                for attribute in element.attributes.iter() {
+            NodeKind::Element(_) if flags & NSCLEAN != 0 => {
+                for attribute in node.attributes() {
                     let name = &attribute.name;
                     let prefix = match name.prefix() {
                         None if name.qualified() == "xmlns" => "",

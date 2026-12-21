@@ -61,6 +61,31 @@ pub(crate) fn find_byte(
     search(tail, from + blocks.len() * 16)
 }
 
+/// Occurrences of `a` and of `b` in `bytes`, without a branch per byte:
+/// per-lane `u8` counters over 32-byte blocks (vector compares and
+/// subtracts with SSE2, AVX2 or NEON alike), reduced every 255 blocks before
+/// a lane can wrap. A `memchr` loop costs an iteration per match; this costs
+/// the same at any density.
+pub(crate) fn count_pair(bytes: &[u8], a: u8, b: u8) -> (usize, usize) {
+    let lanes = |lanes: &[u8; 32]| lanes.iter().map(|&n| usize::from(n)).sum::<usize>();
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    let mut sums = (0, 0);
+    for run in blocks.chunks(255) {
+        let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
+        for block in run {
+            for ((x, y), &byte) in x.iter_mut().zip(&mut y).zip(block) {
+                *x += u8::from(byte == a);
+                *y += u8::from(byte == b);
+            }
+        }
+        sums = (sums.0 + lanes(&x), sums.1 + lanes(&y));
+    }
+    let tail = (tail.iter()).fold((0, 0), |(x, y), &byte| {
+        (x + usize::from(byte == a), y + usize::from(byte == b))
+    });
+    (sums.0 + tail.0, sums.1 + tail.1)
+}
+
 /// Byte offset of the first character outside `xml_char`. In valid UTF-8
 /// only C0 controls and U+FFFE/U+FFFF (`EF BF BE`/`EF BF BF`) can fail.
 /// Text shorter than 16 bytes (most tokens) is searched through a lookup
@@ -428,6 +453,25 @@ mod tests {
         text.char_indices()
             .find(|(_, c)| !xml_char(*c))
             .map(|(i, _)| i)
+    }
+
+    /// Every tail length, and runs past the 255 blocks a `u8` lane holds.
+    #[test]
+    fn count_pair_matches_a_bytewise_count() {
+        let mixed = |i: usize| b"<=a<\0=\xff"[(i * i + i / 3) % 7];
+        for length in (0..100).chain([8159, 8160, 8161, 8192, 20_000]) {
+            let sources: [Vec<u8>; 4] = [
+                vec![b'<'; length],
+                vec![b'='; length],
+                vec![b'x'; length],
+                (0..length).map(mixed).collect(),
+            ];
+            for bytes in sources {
+                let count = |wanted| bytes.iter().filter(|&&byte| byte == wanted).count();
+                let expected = (count(b'<'), count(b'='));
+                assert_eq!(count_pair(&bytes, b'<', b'='), expected, "{length}");
+            }
+        }
     }
 
     #[test]

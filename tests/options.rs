@@ -107,10 +107,10 @@ fn outline(document: &Document<'_>) -> String {
     fn walk(node: yaxml::Node<'_, '_>, out: &mut String) {
         for child in node.children() {
             match child.kind() {
-                NodeKind::Element(element) => {
-                    out.push_str(&format!("<{}>", element.name.qualified()));
+                NodeKind::Element(name) => {
+                    out.push_str(&format!("<{}>", name.qualified()));
                     walk(child, out);
-                    out.push_str(&format!("</{}>", element.name.qualified()));
+                    out.push_str(&format!("</{}>", name.qualified()));
                 }
                 NodeKind::EntityRef(name) => {
                     out.push_str(&format!("&{name};["));

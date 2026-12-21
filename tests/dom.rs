@@ -296,3 +296,80 @@ fn id_tables_list_every_id_attribute() {
         assert_eq!(listed, expected, "{input}: owned");
     }
 }
+
+/// The document stores all attributes together: every element must still read
+/// exactly its own, whichever way the store came to be (adopted from the
+/// first list, reserved from the `=` count, grown past it by DTD defaults)
+/// and after `NOBLANKS` renumbers the nodes. The owned tree is the reference.
+#[test]
+fn stored_attributes_match_the_owned_tree() {
+    use yaxml::options::{DTDATTR, NOBLANKS, NOENT, RECOVER};
+    use yaxml::{OwnedDocument, ParseOptions};
+    let many: String = (0..200).map(|i| format!(" a{i}='{i}'")).collect();
+    let wide = format!("<r><a/><b{many}/><c x='1'/><d{many}/></r>");
+    let siblings = format!("<r>{}</r>", "<i k='v' xml:id='x'/>t".repeat(300));
+    let cases: [(&str, u32); 11] = [
+        ("<r/>", 0),
+        ("<r a='1'/>", 0),
+        ("<r a='1'><b/><c d='2' e='3'/><f/></r>", 0),
+        ("<r><b/>x=y===<c d='a&amp;=b'/></r>", 0),
+        (
+            "<r xmlns='u' xmlns:p='v'><p:c p:d='2'/><e xmlns=''/></r>",
+            0,
+        ),
+        (
+            "<r a='1'> <b c='2'/> \n <d/> <e f='3' g='4'/> </r>",
+            NOBLANKS,
+        ),
+        (
+            "<!DOCTYPE r [<!ATTLIST b c CDATA 'd' e CDATA 'f'>]><r><b/><b c='x'/><b/></r>",
+            DTDATTR,
+        ),
+        (
+            "<!DOCTYPE r [<!ENTITY e \"<b c='1'/>\">]><r a='0'>&e;<d f='2'/>&e;</r>",
+            NOENT,
+        ),
+        (
+            "<!DOCTYPE r [<!ENTITY e 'v'>]><r a='&e;' b='1'><c d='&e;x'/></r>",
+            0,
+        ),
+        (&wide, 0),
+        (&siblings, 0),
+    ];
+    let list = |attributes: &[yaxml::Attribute<'_>]| -> Vec<(String, Option<String>, String)> {
+        (attributes.iter())
+            .map(|a| {
+                let namespace = a.name.namespace().map(str::to_owned);
+                (
+                    a.name.qualified().to_owned(),
+                    namespace,
+                    a.value.to_string(),
+                )
+            })
+            .collect()
+    };
+    let cut = ("<r a='1'><b c='2'/><d e='3'", RECOVER);
+    for (input, flags) in cases.into_iter().chain([cut]) {
+        let options = || ParseOptions::new(flags);
+        let document = Document::parse_with(input.as_bytes(), options()).unwrap();
+        let owned = OwnedDocument::parse_with(input.as_bytes(), options()).unwrap();
+        let expected: Vec<_> = (owned.nodes())
+            .map(|node| list(&node.attributes().collect::<Vec<_>>()))
+            .collect();
+        let read: Vec<_> = document.nodes().map(|n| list(n.attributes())).collect();
+        assert_eq!(read, expected, "{input}");
+        for node in document.nodes() {
+            let element = node.element();
+            assert_eq!(
+                element.is_some(),
+                matches!(node.kind(), NodeKind::Element(_))
+            );
+            let Some(element) = element else {
+                assert!(node.attributes().is_empty(), "{input}");
+                continue;
+            };
+            assert_eq!(Some(&element.name), node.name());
+            assert_eq!(list(&element.attributes), list(node.attributes()));
+        }
+    }
+}

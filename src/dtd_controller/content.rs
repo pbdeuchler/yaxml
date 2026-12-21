@@ -203,6 +203,9 @@ impl<'input> ContentControllerCore<'input> {
     pub(crate) fn owned_budget(&mut self) -> &mut Budget {
         self.parser.owned_budget()
     }
+    pub(crate) fn recycle_attributes(&mut self, attributes: Vec<crate::Attribute<'static>>) {
+        self.parser.recycle_attributes(attributes);
+    }
     pub(crate) fn errors(&self) -> &[Error] {
         self.parser.errors()
     }

@@ -34,7 +34,7 @@ fn summary(doc: &Document<'_>) -> Vec<String> {
             NodeKind::Cdata(v) => format!("C:{v}"),
             NodeKind::Comment(v) => format!("M:{v}"),
             NodeKind::ProcessingInstruction { target, data } => format!("P:{target}:{data}"),
-            NodeKind::Element(e) => format!("E:{}", e.name.qualified()),
+            NodeKind::Element(name) => format!("E:{}", name.qualified()),
             NodeKind::Document | NodeKind::Doctype(_) | NodeKind::EntityRef(_) => {
                 panic!("document child")
             }
@@ -172,10 +172,7 @@ fn spec_literal_entity_shapes_have_text_only_merging_and_hard_barriers() {
                 )
                 .unwrap();
             }
-            let element = Element {
-                name: Name::new("a", None).unwrap(),
-                attributes: Vec::new().into(),
-            };
+            let element = Name::new("a", None).unwrap();
             doc.append(
                 NodeId::new(1),
                 NodeKind::Element(element),

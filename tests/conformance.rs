@@ -484,7 +484,7 @@ fn logical_values_have_spec_derived_goldens() {
         let values: Vec<_> = document
             .nodes()
             .filter_map(|node| match node.kind() {
-                NodeKind::Element(value) => Some(element(value)),
+                NodeKind::Element(_) => node.element().map(|value| element(&value)),
                 NodeKind::Text(value) => Some(Value::Text(value.to_string())),
                 NodeKind::Cdata(value) => Some(Value::Cdata(value.to_string())),
                 NodeKind::Comment(value) => Some(Value::Comment(value.to_string())),

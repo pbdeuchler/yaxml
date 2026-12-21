@@ -682,3 +682,49 @@ fn recovery_records_at_most_libxml2s_error_count() {
         assert_eq!(errors.last().unwrap().offset, MAX_RECOVERED - 1);
     }
 }
+
+/// The slice reader sizes a fresh attribute list once from the quoted values
+/// its end scan counted: exactly for well-formed tags up to the cap, still
+/// complete past it, and exact when quotes nest or declarations appear.
+#[test]
+fn counted_attribute_lists_are_sized_once_and_stay_complete() {
+    let tag = |n: usize, extra: &str| {
+        let attributes: String = (0..n).map(|i| format!(" a{i}='v'")).collect();
+        format!("<e{attributes}{extra}/>")
+    };
+    // (document, expected attributes, exact capacity)
+    let cases = [
+        (tag(0, ""), 0, true),
+        (tag(1, ""), 1, true),
+        (tag(12, ""), 12, true),
+        (tag(EXPECTED_ATTRIBUTES, ""), EXPECTED_ATTRIBUTES, true),
+        (
+            tag(EXPECTED_ATTRIBUTES + 9, ""),
+            EXPECTED_ATTRIBUTES + 9,
+            false,
+        ),
+        // Quotes of the other kind inside values are not values.
+        (tag(2, " q=\"'x'\" r='\"'"), 4, true),
+        // Namespace declarations are listed attributes too.
+        (tag(2, " xmlns:p='urn:p' p:b='v'"), 4, true),
+    ];
+    for (document, expected, exact) in cases {
+        let mut reader = crate::Reader::new(document.as_bytes()).unwrap();
+        let event = reader.read_event().unwrap().unwrap();
+        let crate::Event::Empty(element) = event else {
+            panic!("{document}")
+        };
+        let crate::Attributes::Owned(list) = &element.attributes else {
+            panic!("{document}")
+        };
+        assert_eq!(list.len(), expected, "{document}");
+        if exact {
+            assert_eq!(list.capacity(), expected, "{document}");
+        } else {
+            assert!(list.capacity() >= expected, "{document}");
+        }
+    }
+    // A tag cut off by the end of input is rejected as before.
+    let mut reader = crate::Reader::new(b"<e a='v' b='".as_slice()).unwrap();
+    assert!(reader.read_event().is_err());
+}

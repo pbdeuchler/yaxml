@@ -198,8 +198,8 @@ pub(crate) fn borrowed_document(document: &Document<'_>) -> Result<Observation, 
     let mut next = root.first_child();
     let mut open = Vec::new();
     while let Some(node) = next {
-        if let NodeKind::Element(element) = node.kind() {
-            observer.borrowed_start(element);
+        if let Some(element) = node.element() {
+            observer.borrowed_start(&element);
             if let Some(child) = node.first_child() {
                 open.push(node);
                 next = Some(child);
@@ -214,10 +214,10 @@ pub(crate) fn borrowed_document(document: &Document<'_>) -> Result<Observation, 
             let Some(parent) = open.pop() else {
                 break;
             };
-            let NodeKind::Element(element) = parent.kind() else {
+            let NodeKind::Element(name) = parent.kind() else {
                 return Err("non-element appears in the DOM traversal stack".into());
             };
-            observer.end(&element.name);
+            observer.end(name);
             next = parent.next_sibling();
         }
     }

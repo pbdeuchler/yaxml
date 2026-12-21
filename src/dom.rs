@@ -41,6 +41,9 @@ impl std::fmt::Debug for NodeId {
     }
 }
 
+/// Bytes of the shortest attribute, ` a=''`.
+const MIN_ATTRIBUTE: usize = 5;
+
 /// The content of a [`Node`]. The XML declaration lives on the [`Document`].
 #[derive(Debug)]
 pub enum NodeKind<'input> {
@@ -48,8 +51,9 @@ pub enum NodeKind<'input> {
     Document,
     /// The document type declaration, a child of the document root.
     Doctype(Doctype<'input>),
-    /// An element.
-    Element(Element<'input>),
+    /// An element, by its name; [`Node::attributes`] reads its attributes,
+    /// which the document stores together.
+    Element(Name<'input>),
     /// Character data.
     Text(Cow<'input, str>),
     /// A CDATA section.
@@ -78,6 +82,8 @@ pub(crate) struct Record<K> {
     pub(crate) last_child: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
     pub(crate) subtree_end: usize,
+    /// An element's attributes: `Document.attributes[start..end]`.
+    pub(crate) attributes: (u32, u32),
 }
 
 impl<K> Record<K> {
@@ -90,6 +96,7 @@ impl<K> Record<K> {
             last_child: None,
             next_sibling: None,
             subtree_end: 1,
+            attributes: (0, 0),
         }
     }
 }
@@ -112,6 +119,7 @@ pub(crate) fn append_record<K>(
         last_child: None,
         next_sibling: None,
         subtree_end: id.index() + 1,
+        attributes: (0, 0),
     });
     if let Some(previous) = nodes[parent.index()].last_child {
         nodes[previous.index()].next_sibling = Some(id);
@@ -141,6 +149,9 @@ pub(crate) fn append_record<K>(
 #[derive(Debug)]
 pub struct Document<'input> {
     nodes: Vec<Record<NodeKind<'input>>>,
+    /// Every element's attributes in document order, each element's a
+    /// contiguous run (`Record.attributes`): no list per element.
+    attributes: Vec<Attribute<'input>>,
     root_element: NodeId,
     declaration: Option<Declaration<'input>>,
     /// `(element, attribute index)` of ID-typed attributes, in document order.
@@ -197,13 +208,21 @@ impl<'input> Document<'input> {
     ) -> Result<Self, Error> {
         let flags = options.check(true, crate::options::XINCLUDE)?;
         let url = options.base.clone();
-        // About one node per `<`: reserving up front saves the Vec's regrowth
-        // copies (-6..8% on SVG-like input). A hint only, within `max_events`.
-        let nodes = memchr::memchr_iter(b'<', input)
-            .count()
-            .min(options.limits.max_events);
+        // About one node per `<` and at most one attribute per `=`, counted in
+        // one pass: reserving up front saves the Vecs' regrowth copies (-6..8%
+        // on SVG-like input) and the peak of holding old and new buffers.
+        // Hints only, within `max_events` / `max_total_attributes`, and one
+        // attribute per five bytes of input (` a=''`).
+        let (nodes, attributes) = crate::escape::count_pair(input, b'<', b'=');
+        let limits = &options.limits;
+        let hint = (
+            nodes.min(limits.max_events),
+            attributes
+                .min(input.len() / MIN_ATTRIBUTE)
+                .min(limits.max_total_attributes),
+        );
         let reader = Reader::borrowing(input, decoded, flags, options)?;
-        let document = Self::from_reader(reader, input.len(), nodes, flags)?;
+        let document = Self::from_reader(reader, input.len(), hint, flags)?;
         Ok(Self {
             url,
             flags: flags.0,
@@ -220,7 +239,7 @@ impl<'input> Document<'input> {
     fn from_reader(
         mut reader: Reader<'input>,
         length: usize,
-        hint: usize,
+        (hint, attribute_hint): (usize, usize),
         flags: Flags,
     ) -> Result<Self, Error> {
         let mut nodes = Vec::new();
@@ -230,6 +249,7 @@ impl<'input> Document<'input> {
         nodes.push(Record::root(NodeKind::Document, length));
         let mut document = Self {
             nodes,
+            attributes: Vec::new(),
             root_element: NodeId::new(0),
             declaration: None,
             ids: Vec::new(),
@@ -293,7 +313,8 @@ impl<'input> Document<'input> {
                     reader
                         .owned_budget()
                         .charge_attributes(element.attributes.len(), origin.error_offset())?;
-                    document.append_element(parent, element, origin)?;
+                    let list = document.append_element(parent, element, origin, attribute_hint)?;
+                    reader.recycle_list(list);
                     if parent == NodeId::new(0) {
                         document.root_element = id;
                     }
@@ -458,23 +479,53 @@ impl<'input> Document<'input> {
         found.ok().map(|found| self.kept[found].2.as_str())
     }
 
-    /// Appends an element, noting its `xml:id` attributes in document order.
+    /// Appends an element, moving its attributes into the document's store
+    /// (about `hint` in all) and noting its `xml:id`s in document order.
+    /// Returns the emptied list for the reader to reuse.
     fn append_element(
         &mut self,
         parent: NodeId,
         element: Element<'input>,
         origin: SourceOrigin,
-    ) -> Result<NodeId, Error> {
+        hint: usize,
+    ) -> Result<Vec<Attribute<'input>>, Error> {
+        let offset = origin.error_offset();
+        let refused = |_| Error::new(ErrorKind::Allocation, offset);
         let id = NodeId::new(self.nodes.len());
-        for (index, attribute) in element.attributes.iter().enumerate() {
+        let Element { name, attributes } = element;
+        for (index, attribute) in attributes.iter().enumerate() {
             if attribute.name.qualified() == "xml:id" {
-                self.ids
-                    .try_reserve(1)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
+                self.ids.try_reserve(1).map_err(refused)?;
                 self.ids.push((id, index));
             }
         }
-        self.append(parent, NodeKind::Element(element), origin)
+        let start = self.attributes.len();
+        let mut list = match attributes {
+            crate::Attributes::Owned(list) => list,
+            crate::Attributes::Borrowed(list) => crate::fallible::cloned(list).map_err(refused)?,
+        };
+        let range = u32::try_from(start + list.len())
+            .map(|end| (start as u32, end))
+            .map_err(|_| {
+                Error::new(
+                    ErrorKind::LimitExceeded(crate::Limit::TotalAttributes),
+                    offset,
+                )
+            })?;
+        if self.attributes.capacity() == 0 && list.len() >= hint {
+            // The first list already holds all: it becomes the store.
+            std::mem::swap(&mut self.attributes, &mut list);
+        } else if !list.is_empty() {
+            if self.attributes.capacity() == 0 {
+                // A refused hint is no error: the store grows as it needs.
+                let _ = self.attributes.try_reserve_exact(hint);
+            }
+            self.attributes.try_reserve(list.len()).map_err(refused)?;
+            self.attributes.append(&mut list);
+        }
+        self.append(parent, NodeKind::Element(name), origin)?;
+        self.nodes[id.index()].attributes = range;
+        Ok(list)
     }
 
     fn append(
@@ -639,7 +690,7 @@ impl<'document, 'input> Node<'document, 'input> {
     /// An element's name; `None` for other kinds.
     pub fn name(self) -> Option<&'document Name<'input>> {
         match self.kind() {
-            NodeKind::Element(element) => Some(&element.name),
+            NodeKind::Element(name) => Some(name),
             _ => None,
         }
     }
@@ -688,12 +739,30 @@ impl<'document, 'input> Node<'document, 'input> {
         self.text().into_iter().chain(descendants)
     }
 
+    /// An element as a start-tag [`Element`] borrowing its name and
+    /// attributes, as a [`Writer`](crate::Writer) event takes it; `None` for
+    /// other kinds. Nothing is copied.
+    ///
+    /// ```
+    /// use yaxml::{Document, Event};
+    /// let document = Document::parse("<r a='1' b='2'/>")?;
+    /// let root = document.root_element();
+    /// let element = root.element().unwrap();
+    /// assert_eq!(element.name.qualified(), "r");
+    /// assert_eq!(element.attributes.len(), 2);
+    /// let _event = Event::Empty(element);
+    /// # Ok::<(), yaxml::Error>(())
+    /// ```
+    pub fn element(self) -> Option<Element<'document>> {
+        let name = self.name()?.as_borrowed();
+        let attributes = crate::Attributes::Borrowed(self.attributes());
+        Some(Element { name, attributes })
+    }
+
     /// An element's attributes in source order, namespace declarations included.
     pub fn attributes(self) -> &'document [Attribute<'input>] {
-        match self.kind() {
-            NodeKind::Element(element) => &element.attributes,
-            _ => &[],
-        }
+        let (start, end) = self.record().attributes;
+        &self.document.attributes[start as usize..end as usize]
     }
 
     /// The attribute at `position` with its general entity references kept

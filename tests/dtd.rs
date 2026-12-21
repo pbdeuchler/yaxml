@@ -106,12 +106,12 @@ fn borrowed_tree(input: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
     fn walk(node: yaxml::Node<'_, '_>, out: &mut Vec<String>) {
         for child in node.children() {
             match child.kind() {
-                NodeKind::Element(element) if child.first_child().is_some() => {
-                    label(&Event::Start(clone(element)), out);
+                NodeKind::Element(name) if child.first_child().is_some() => {
+                    label(&Event::Start(child.element().unwrap()), out);
                     walk(child, out);
-                    out.push(format!("</{}>", element.name.qualified()));
+                    out.push(format!("</{}>", name.qualified()));
                 }
-                NodeKind::Element(element) => label(&Event::Empty(clone(element)), out),
+                NodeKind::Element(_) => label(&Event::Empty(child.element().unwrap()), out),
                 NodeKind::Doctype(d) => label(&Event::Doctype(*d), out),
                 NodeKind::Text(t) => label(&Event::Text(t.as_ref().into()), out),
                 NodeKind::Cdata(t) => label(&Event::Cdata(t.as_ref().into()), out),
@@ -139,20 +139,6 @@ fn borrowed_tree(input: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
             .cloned()
     );
     Ok(out)
-}
-
-fn clone<'a>(element: &'a yaxml::Element<'_>) -> yaxml::Element<'a> {
-    yaxml::Element {
-        name: borrow(&element.name),
-        attributes: element
-            .attributes
-            .iter()
-            .map(|a| yaxml::Attribute {
-                name: borrow(&a.name),
-                value: a.value.as_ref().into(),
-            })
-            .collect(),
-    }
 }
 
 fn owned_tree(input: &[u8], limits: Limits) -> Result<Vec<String>, Error> {
@@ -714,16 +700,18 @@ fn write_element(writer: &mut Writer<Vec<u8>>, node: yaxml::Node<'_, '_>) {
         NodeKind::EntityRef(_) => node
             .children()
             .for_each(|child| write_element(writer, child)),
-        NodeKind::Element(element) if node.first_child().is_some() => {
-            writer.write_event(&Event::Start(clone(element))).unwrap();
+        NodeKind::Element(name) if node.first_child().is_some() => {
+            writer
+                .write_event(&Event::Start(node.element().unwrap()))
+                .unwrap();
             for child in node.children() {
                 write_element(writer, child);
             }
-            writer
-                .write_event(&Event::End(borrow(&element.name)))
-                .unwrap();
+            writer.write_event(&Event::End(borrow(name))).unwrap();
         }
-        NodeKind::Element(element) => writer.write_event(&Event::Empty(clone(element))).unwrap(),
+        NodeKind::Element(_) => writer
+            .write_event(&Event::Empty(node.element().unwrap()))
+            .unwrap(),
         NodeKind::Text(text) => writer
             .write_event(&Event::Text(text.as_ref().into()))
             .unwrap(),

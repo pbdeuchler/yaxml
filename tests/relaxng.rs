@@ -1323,7 +1323,7 @@ fn subtree(node: Node<'_, '_>) -> String {
             return;
         };
         out.push('<');
-        out.push_str(e.name.qualified());
+        out.push_str(e.qualified());
         for (prefix, uri) in scope {
             let name = if prefix.is_empty() {
                 "xmlns".to_owned()
@@ -1347,7 +1347,7 @@ fn subtree(node: Node<'_, '_>) -> String {
                 _ => {}
             }
         }
-        out.push_str(&format!("</{}>", e.name.qualified()));
+        out.push_str(&format!("</{}>", e.qualified()));
     }
     // Declarations of the ancestors, innermost first, not redeclared below.
     let mut scope: Vec<(String, String)> = Vec::new();
@@ -1379,7 +1379,7 @@ fn first_element<'a, 'd>(node: Node<'a, 'd>) -> Option<Node<'a, 'd>> {
 
 fn named<'a, 'd>(node: Node<'a, 'd>, name: &'static str) -> impl Iterator<Item = Node<'a, 'd>> {
     node.children()
-        .filter(move |child| matches!(child.kind(), NodeKind::Element(e) if e.name.local() == name))
+        .filter(move |child| matches!(child.kind(), NodeKind::Element(e) if e.local() == name))
 }
 
 fn attribute(node: Node<'_, '_>, name: &str) -> Option<String> {

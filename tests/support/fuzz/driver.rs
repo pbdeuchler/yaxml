@@ -869,9 +869,9 @@ pub fn check_projection(document: &Document<'_>, stream: &[Event<'_>]) {
             "DOM changed event nesting"
         );
         match (event, node.kind()) {
-            (Event::Start(expected) | Event::Empty(expected), NodeKind::Element(actual)) => {
+            (Event::Start(expected) | Event::Empty(expected), NodeKind::Element(_)) => {
                 assert!(
-                    actual == expected,
+                    node.element().as_ref() == Some(expected),
                     "element names or attributes differ from stream"
                 );
                 check_attributes(&expected.attributes);

@@ -76,15 +76,40 @@ fn at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
 
-fn unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-}
+// RFC 3986 byte classes, one table so a run is one load and test a byte.
+const UNRESERVED: u8 = 1;
+const SUB_DELIM: u8 = 2;
+const COLON: u8 = 4;
+const AT: u8 = 8;
+const SLASH: u8 = 16;
+const QUESTION: u8 = 32;
+const BRACKET: u8 = 64;
+const PCHAR: u8 = UNRESERVED | SUB_DELIM | COLON | AT;
 
-fn sub_delim(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
-    )
+const CLASSES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = match c {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'_' | b'~' => UNRESERVED,
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => {
+                SUB_DELIM
+            }
+            b':' => COLON,
+            b'@' => AT,
+            b'/' => SLASH,
+            b'?' => QUESTION,
+            b'[' | b']' => BRACKET,
+            _ => 0,
+        };
+        b += 1;
+    }
+    table
+};
+
+fn class(b: u8, mask: u8) -> bool {
+    CLASSES[usize::from(b)] & mask != 0
 }
 
 /// libxml2's RFC 2396 unreserved set, used by escaping and serialization.
@@ -97,20 +122,32 @@ fn pct(s: &[u8], i: usize) -> bool {
 }
 
 fn pchar(b: u8) -> bool {
-    unreserved(b) || sub_delim(b) || matches!(b, b':' | b'@')
+    class(b, PCHAR)
 }
 
-/// Skips bytes accepted by `ok` and well-formed `%XX` escapes.
-fn skip(s: &[u8], mut i: usize, ok: impl Fn(u8) -> bool) -> usize {
-    while pct(s, i) || ok(at(s, i)) {
-        i += if at(s, i) == b'%' { 3 } else { 1 };
+/// Skips bytes in a `mask` class and well-formed `%XX` escapes (`%` is in
+/// no class, so escapes are only tested where a run stops).
+fn skip(s: &[u8], mut i: usize, mask: u8) -> usize {
+    loop {
+        i += s[i.min(s.len())..]
+            .iter()
+            .take_while(|&&b| class(b, mask))
+            .count();
+        if !pct(s, i) {
+            return i;
+        }
+        i += 3;
     }
-    i
 }
 
 /// `segment`, or `segment-nz` when `empty` is false, optionally forbidding a byte.
 fn segment(s: &[u8], i: usize, forbid: u8, empty: bool) -> Result<usize, usize> {
-    match skip(s, i, |b| pchar(b) && b != forbid) {
+    let mask = if forbid == b':' {
+        PCHAR & !COLON
+    } else {
+        PCHAR
+    };
+    match skip(s, i, mask) {
         end if end == i && !empty => Err(i),
         end => Ok(end),
     }
@@ -119,7 +156,7 @@ fn segment(s: &[u8], i: usize, forbid: u8, empty: bool) -> Result<usize, usize> 
 /// `*( "/" segment )`
 fn slashes(s: &[u8], mut i: usize) -> usize {
     while at(s, i) == b'/' {
-        i = skip(s, i + 1, pchar);
+        i = skip(s, i + 1, PCHAR);
     }
     i
 }
@@ -127,7 +164,7 @@ fn slashes(s: &[u8], mut i: usize) -> usize {
 /// `[ userinfo "@" ] host [ ":" port ]` starting at `i`.
 fn authority(src: &str, i: usize, decode: bool) -> Result<(Parts<'_>, usize), usize> {
     let s = src.as_bytes();
-    let info = skip(s, i, |b| unreserved(b) || sub_delim(b) || b == b':');
+    let info = skip(s, i, UNRESERVED | SUB_DELIM | COLON);
     let (user, i) = match at(s, info) {
         // libxml2 unescapes an empty userinfo with length 0, which means "the
         // whole remaining string".
@@ -139,7 +176,7 @@ fn authority(src: &str, i: usize, decode: bool) -> Result<(Parts<'_>, usize), us
         memchr(b']', &s[i..]).map(|k| i + k + 1).ok_or(s.len())?
     } else {
         // libxml2's IPv4 branch can never match (a missing `cur++`), so digits are a reg-name.
-        skip(s, i, |b| unreserved(b) || sub_delim(b))
+        skip(s, i, UNRESERVED | SUB_DELIM)
     };
     let host = (end > i).then(|| &src[i..end]);
     if at(s, end) != b':' {
@@ -212,14 +249,14 @@ fn split(src: &str, absolute: bool, decode: bool) -> Result<Parts<'_>, usize> {
     };
     let (query, q_end) = match at(s, path_end) {
         b'?' => {
-            let stop = skip(s, path_end + 1, |b| pchar(b) || b == b'/' || b == b'?');
+            let stop = skip(s, path_end + 1, PCHAR | SLASH | QUESTION);
             (Some(&src[path_end + 1..stop]), stop)
         }
         _ => (None, path_end),
     };
     let (fragment, stop) = match at(s, q_end) {
         b'#' => {
-            let stop = skip(s, q_end + 1, |b| pchar(b) || b"/?[]".contains(&b));
+            let stop = skip(s, q_end + 1, PCHAR | SLASH | QUESTION | BRACKET);
             (Some(&src[q_end + 1..stop]), stop)
         }
         _ => (None, q_end),

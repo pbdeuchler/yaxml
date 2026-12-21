@@ -31,6 +31,13 @@ pub(crate) fn reserve_frame<T>(stack: &mut Vec<T>, offset: usize) -> Result<(), 
 
 /// Attribute counts up to this compare expanded names pairwise.
 const SMALL_ATTRIBUTES: usize = 8;
+/// Cap of a counted reservation: a malformed tag's stray quotes cannot
+/// size a list beyond it; longer lists regrow as before.
+const EXPECTED_ATTRIBUTES: usize = 64;
+/// Above `SMALL_ATTRIBUTES`, tags up to this many attributes find
+/// duplicates in a stack hash table (probes bounded by the count) instead
+/// of sorting two allocated lists.
+const HASHED_ATTRIBUTES: usize = 128;
 
 /// libxml2's `XML_MAX_ERRORS`: recovered errors beyond it are not recorded.
 const MAX_RECOVERED: usize = 100;
@@ -236,6 +243,19 @@ enum NamespaceId {
     Declared(usize),
 }
 
+/// Scratch of namespace declarations, kept across scopes.
+#[derive(Default)]
+struct Declarations {
+    /// Emptied strings of unwound bindings: a streaming state copies each
+    /// binding's prefix and URI into one of these (charged as any copy), so
+    /// `xmlns` declarations allocate only until the scopes are warm.
+    spare: Vec<String>,
+    /// The last declared URI checked by [`crate::uri::has_scheme`] and its
+    /// result: documents redeclare the same few URIs.
+    uri: String,
+    scheme: Option<bool>,
+}
+
 struct NamespaceEntry {
     id: NamespaceId,
     bindings: usize,
@@ -285,6 +305,11 @@ pub(crate) struct ParserState<'source> {
     frame_names: String,
     /// Empty attribute list whose capacity a callback frontend returned.
     attribute_storage: Vec<Attribute<'static>>,
+    /// Quoted values the tokenizer counted in the next start tag.
+    expected_attributes: u8,
+    /// Boxed on the first namespace declaration: the state's size costs
+    /// every reader's construction.
+    declared: Option<Box<Declarations>>,
     copies_names: bool,
     /// Streaming callers lend each event's retained namespace URIs (see
     /// [`ParserState::lend`]) instead of copying them per name.
@@ -379,6 +404,8 @@ impl<'source> ParserState<'source> {
             stack: Vec::new(),
             frame_names: String::new(),
             attribute_storage: Vec::new(),
+            expected_attributes: 0,
+            declared: None,
             copies_names: false,
             lends_namespaces: false,
             pending_unwind: None,
@@ -476,6 +503,7 @@ impl<'source> ParserState<'source> {
             stack: emptied(self.stack),
             frame_names: names,
             attribute_storage: emptied(self.attribute_storage),
+            declared: self.declared,
             bindings: emptied(self.bindings),
             namespace_index: index,
             namespace_ids: ids,
@@ -796,6 +824,14 @@ impl<'source> ParserState<'source> {
     /// Reuses returned attribute capacity.
     fn take_attributes<'event>(&mut self) -> Vec<Attribute<'event>> {
         emptied(std::mem::take(&mut self.attribute_storage))
+    }
+
+    /// The next start tag has `values` quoted values (counted by the
+    /// tokenizer's scan for its end): a fresh list is sized for them once,
+    /// not regrown 4, 8, 16, and a tree keeps no unused slots.
+    #[inline]
+    pub(crate) fn expect_attributes(&mut self, values: usize) {
+        self.expected_attributes = values.min(EXPECTED_ATTRIBUTES) as u8;
     }
 
     /// Keeps the capacity of a list whose event has been delivered.
@@ -1320,6 +1356,12 @@ impl<'source> ParserState<'source> {
         }
         let bindings_start = self.bindings.len();
         let mut attributes = self.take_attributes();
+        let expected = usize::from(std::mem::take(&mut self.expected_attributes));
+        if attributes.capacity() < expected {
+            attributes
+                .try_reserve_exact(expected)
+                .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
+        }
         let mut xml_id = None;
         loop {
             let attribute = match scan.attribute(&mut |error| self.budget.recover(error)) {
@@ -1410,7 +1452,7 @@ impl<'source> ParserState<'source> {
                 }
                 // libxml2 checks a declared URI with `xmlParseURISafe`; only
                 // a relative default namespace warns without `PEDANTIC`.
-                let warning = match crate::uri::has_scheme(&value) {
+                let warning = match self.has_scheme(&value) {
                     _ if value.is_empty() => None,
                     None => Some(crate::Warning::NamespaceUri),
                     Some(false) if bound_prefix.is_empty() || self.flags.pedantic() => {
@@ -1568,8 +1610,19 @@ impl<'source> ParserState<'source> {
         self.bindings
             .try_reserve(1)
             .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-        let retained_prefix = retained(retain, &mut self.budget)?;
-        let uri = self.retain_value(value, offset, retain)?;
+        // A streaming state's `retain` is `Budget::copy`: the same charge,
+        // into a recycled string.
+        let (retained_prefix, uri) = if self.copies_names {
+            (
+                self.spare_copy(prefix, offset)?,
+                self.spare_copy(value, offset)?,
+            )
+        } else {
+            (
+                retained(retain, &mut self.budget)?,
+                self.retain_value(value, offset, retain)?,
+            )
+        };
         let previous = self.bound(prefix);
         if !self.indexed {
             if previous.is_none() && self.copies_names {
@@ -1591,6 +1644,40 @@ impl<'source> ParserState<'source> {
             previous,
         });
         self.index_bindings(offset)
+    }
+
+    /// [`crate::uri::has_scheme`], remembered for the last URI up to 64 bytes.
+    #[inline]
+    fn has_scheme(&mut self, uri: &str) -> Option<bool> {
+        if let Some(declared) = &self.declared
+            && declared.uri == uri
+            && !uri.is_empty()
+        {
+            return declared.scheme;
+        }
+        let found = crate::uri::has_scheme(uri);
+        let declared = self.declared.get_or_insert_default();
+        if uri.len() <= 64 && declared.uri.try_reserve(uri.len()).is_ok() {
+            declared.uri.clear();
+            declared.uri.push_str(uri);
+            declared.scheme = found;
+        }
+        found
+    }
+
+    /// [`Budget::copy`] into an emptied string of an unwound binding.
+    #[inline]
+    fn spare_copy(&mut self, text: &str, offset: usize) -> Result<Cow<'source, str>, Error> {
+        self.budget.charge_owned(text.len(), offset)?;
+        let spare = self
+            .declared
+            .as_mut()
+            .and_then(|declared| declared.spare.pop());
+        let mut copy = spare.unwrap_or_default();
+        copy.try_reserve(text.len())
+            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        copy.push_str(text);
+        Ok(Cow::Owned(copy))
     }
 
     /// Records the kept-reference form of the attribute at `position`.
@@ -1775,6 +1862,47 @@ impl<'source> ParserState<'source> {
                         .any(|other| other.name.qualified() == name.qualified());
                     self.budget.recover(duplicate(lexical))?;
                 }
+            }
+        } else if attributes.len() <= HASHED_ATTRIBUTES {
+            // Resolved in order up to the first failure, as below.
+            let mut identities = [None; HASHED_ATTRIBUTES];
+            let mut resolved = attributes.len();
+            let mut failure = None;
+            for (index, attribute) in attributes.iter_mut().enumerate() {
+                match self.resolve_attribute(&mut attribute.name, start) {
+                    Ok(identity) => identities[index] = identity,
+                    Err(error) => {
+                        (resolved, failure) = (index, Some(error));
+                        break;
+                    }
+                }
+            }
+            // Open addressing at load <= 1/2; a slot holds index + 1.
+            let mut slots = [0u8; 2 * HASHED_ATTRIBUTES];
+            let same = |a: usize, b: usize| {
+                identities[a] == identities[b]
+                    && expanded(&attributes[a].name).0 == expanded(&attributes[b].name).0
+            };
+            let found = (0..resolved).any(|index| {
+                let hash = name_hash(expanded(&attributes[index].name).0, identities[index]);
+                let mut slot = (hash >> (u64::BITS - slots.len().ilog2())) as usize;
+                loop {
+                    match slots[slot] {
+                        0 => {
+                            slots[slot] = index as u8 + 1;
+                            return false;
+                        }
+                        other if same(usize::from(other - 1), index) => return true,
+                        _ => slot = (slot + 1) % slots.len(),
+                    }
+                }
+            });
+            if found {
+                self.budget
+                    .recover(duplicate(repeated(attributes, start)?))?;
+            }
+            if let Some(error) = failure {
+                return Err(error);
             }
         } else {
             // Resolve in order up to the first failure. The interleaved check
@@ -2004,6 +2132,23 @@ impl<'source> ParserState<'source> {
         Ok(Some(Event::End(name)))
     }
 
+    /// Keeps an unwound binding's string for [`ParserState::spare_copy`]:
+    /// a bounded number of short ones, so spares hold little memory.
+    #[inline]
+    fn spare(&mut self, text: Cow<'source, str>) {
+        const SPARES: usize = 2 * INDEXED_SCOPE;
+        const SPARE_CAPACITY: usize = 256;
+        let spare = &mut self.declared.get_or_insert_default().spare;
+        if let Cow::Owned(mut text) = text
+            && text.capacity() <= SPARE_CAPACITY
+            && spare.len() < SPARES
+            && spare.try_reserve(1).is_ok()
+        {
+            text.clear();
+            spare.push(text);
+        }
+    }
+
     fn unwind_bindings(&mut self, start: usize) {
         while self.bindings.len() > start {
             let binding = self.bindings.pop().expect("binding scope");
@@ -2026,6 +2171,10 @@ impl<'source> ParserState<'source> {
                 if entry.bindings == 0 {
                     self.namespace_ids.remove(binding.uri.as_ref());
                 }
+            }
+            if self.copies_names {
+                self.spare(binding.prefix);
+                self.spare(binding.uri);
             }
         }
         if self.indexed && self.bindings.len() <= INDEXED_SCOPE / 2 {
@@ -2306,6 +2455,31 @@ const NAME_BYTES: [u8; 256] = {
     }
     table
 };
+
+/// A multiplicative hash of an attribute's identity: its length, namespace
+/// ID and first and last eight bytes (two overlapping loads, no loop). The
+/// top bits pick the slot. Unkeyed: the table it indexes is bounded, so
+/// names alike in those bytes only cost comparisons.
+fn name_hash(local: &str, identity: Option<NamespaceId>) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let bytes = local.as_bytes();
+    // Fixed-size loads; a variable-length copy would call `memcpy`.
+    let (first, last) = match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(first), Some(last)) => (u64::from_le_bytes(*first), u64::from_le_bytes(*last)),
+        _ => {
+            let short = (bytes.iter()).fold(0u64, |word, &byte| word << 8 | u64::from(byte));
+            (short, 0)
+        }
+    };
+    let seed = match identity {
+        None => 0,
+        Some(NamespaceId::Xml) => 1,
+        Some(NamespaceId::Xmlns) => 2,
+        Some(NamespaceId::Declared(id)) => id as u64 + 3,
+    };
+    let mixed = (first ^ seed.rotate_left(32) ^ bytes.len() as u64).wrapping_mul(K);
+    (mixed.rotate_left(29) ^ last).wrapping_mul(K)
+}
 
 /// An integer prefix of a name that orders most distinct names without
 /// comparing strings: its length and first eight bytes.
