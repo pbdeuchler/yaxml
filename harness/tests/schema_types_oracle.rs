@@ -85,6 +85,20 @@ fn report(name: &str, total: usize, classes: BTreeMap<&'static str, Vec<String>>
     classes.get("unexplained").cloned().unwrap_or_default()
 }
 
+/// Differences on [`bare_exponent`] values, which libxml2 rejects or not
+/// with the C library it runs on.
+const SSCANF: &str = "C library's sscanf";
+
+/// Whether `value` is a float with an exponent mark but no exponent digits
+/// (`5e`, `5E+`). libxml2's grammar accepts it, then reads it with `sscanf`:
+/// older glibc and macOS drop the mark, as yaxml does, while newer glibc
+/// fails the match, as C requires.
+fn bare_exponent(ty: Type, value: &str) -> bool {
+    let value = value.trim_end();
+    matches!(ty.primitive(), Type::Float | Type::Double)
+        && (value.strip_suffix(['+', '-']).unwrap_or(value)).ends_with(['e', 'E'])
+}
+
 const PATTERN_TOKENS: &[&str] = &[
     "a",
     "b",
@@ -374,7 +388,11 @@ fn datatypes_validate_like_libxml2() {
     for ((ty, value), line) in cases.iter().zip(&lines) {
         let ours = ty.parse(value, None).is_ok();
         if ours != (line == "0") {
-            classes.entry("unexplained").or_default().push(format!(
+            let class = match ours && bare_exponent(*ty, value) {
+                true => SSCANF,
+                false => "unexplained",
+            };
+            classes.entry(class).or_default().push(format!(
                 "{} {value:?}: libxml2 {line}, yaxml {ours}",
                 ty.name()
             ));
@@ -488,7 +506,11 @@ fn datatypes_compare_like_libxml2() {
         if comparison(line) == Some(ours) {
             continue;
         }
-        classes.entry("unexplained").or_default().push(format!(
+        let class = match line == "ERR" && (bare_exponent(*xt, x) || bare_exponent(*yt, y)) {
+            true => SSCANF,
+            false => "unexplained",
+        };
+        classes.entry(class).or_default().push(format!(
             "{} {x:?} vs {} {y:?}: libxml2 {line}, yaxml {ours:?}",
             xt.name(),
             yt.name()
@@ -626,6 +648,9 @@ fn facets_check_like_libxml2() {
         let class = match (line.as_str(), ours) {
             // A failed comparison is libxml2's internal error -1.
             ("-1", Some(false)) => continue,
+            ("ERR", Some(_)) if bare_exponent(*ty, value) || bare_exponent(*ty, facet_value) => {
+                SSCANF
+            }
             _ => "unexplained",
         };
         classes.entry(class).or_default().push(format!(

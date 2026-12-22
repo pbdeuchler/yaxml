@@ -104,6 +104,11 @@ exceeds the budget.
 - Facets: lengths of `QName` and `NOTATION` always pass; types without a
   length (numbers, dates) measure 0; facet counts saturate like `strtoul`.
 
+`1e` and `1e+` depend on the C library libxml2 runs on: its grammar accepts
+them, then reads them with `sscanf`. macOS and older glibc drop the mark, as
+yaxml does; newer glibc (Ubuntu 26.04) fails the match, so libxml2 rejects
+the value. The differential counts exactly those as `C library's sscanf`.
+
 ## Intentional differences
 
 - `\p{IsX}` with an unknown block is a syntax error; libxml2 compiles it and
