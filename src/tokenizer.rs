@@ -668,6 +668,25 @@ pub(crate) fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+/// [`tag_close_counting`] for a tag with no `&` in its quoted values.
+#[inline]
+pub(crate) fn plain_tag_close(bytes: &[u8]) -> Option<(usize, usize)> {
+    let (mut at, mut values) = (0, 0);
+    loop {
+        at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
+        let quote = bytes[at];
+        at += 1;
+        if quote == b'>' {
+            return Some((at, values));
+        }
+        at += memchr2(quote, b'&', &bytes[at..])? + 1;
+        if bytes[at - 1] == b'&' {
+            return None;
+        }
+        values += 1;
+    }
+}
+
 /// End of a comment, CDATA or PI body: the length through the first `>`
 /// preceded by enough `marker` bytes (two, or one `?`), counting `run`
 /// markers that already trail before `input`. Otherwise the trailing run.

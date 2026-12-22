@@ -11,7 +11,7 @@ use crate::dtd_frames::{ByteSpan, EntityFrame, EntityId};
 use crate::dtd_reference::{ReferenceKind, classify};
 use crate::parser::{ParserState, owned_event};
 use crate::tokenizer::text::{TextCoordinator, TextOutcome, Work};
-use crate::tokenizer::{TokenKind, Tokenizer, markup_after_lt};
+use crate::tokenizer::{TokenKind, Tokenizer, markup_after_lt, plain_tag_close};
 use crate::valid::Code;
 use crate::{Event, SourceOrigin};
 
@@ -136,6 +136,16 @@ enum PieceKind {
 
 mod template;
 
+#[cfg(test)]
+thread_local! {
+    /// Whether `plain_token` takes tokens (off: every one goes to `scan`).
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+#[path = "../../tests/internal/plain_tokens.rs"]
+mod plain_tests;
+
 pub(crate) type ContentController = ContentControllerCore<'static>;
 pub(crate) type BorrowedContentController<'input> = ContentControllerCore<'input>;
 
@@ -206,6 +216,14 @@ impl<'input> ContentControllerCore<'input> {
     pub(crate) fn recycle_attributes(&mut self, attributes: Vec<crate::Attribute<'static>>) {
         self.parser.recycle_attributes(attributes);
     }
+    /// Keeps a delivered tag's attribute list for the next one.
+    fn recycle(&mut self, event: Event<'_>) {
+        if let Event::Start(element) | Event::Empty(element) = event
+            && let crate::Attributes::Owned(list) = element.attributes
+        {
+            (self.parser).recycle_attributes(crate::parser::emptied(list));
+        }
+    }
     pub(crate) fn errors(&self) -> &[Error] {
         self.parser.errors()
     }
@@ -259,6 +277,17 @@ impl<'input> ContentControllerCore<'input> {
                 unreachable!("streamed input is lent, not taken")
             };
             let at = self.body.decoded_position;
+            if let Some((kind, end)) = self.plain_token(input, at, limit) {
+                (self.body.decoded_position, self.body.physical_position) = (end, end);
+                let retain = |value, _, _: &mut Budget| Ok(Cow::Borrowed(value));
+                let event = (self.parser).process_token(kind, &input[at..end], at..end, retain);
+                note_content(&mut self.parser, &mut self.body.catalog, &event);
+                if !matches!(event, Ok(None)) {
+                    self.origin = FragmentOrigin::input(at..end).expect("token range");
+                    return event;
+                }
+                continue;
+            }
             let scanned = scan(input, at, limit)?;
             let end = scanned.end().unwrap_or(at);
             (self.body.decoded_position, self.body.physical_position) = (end, end);
@@ -298,6 +327,49 @@ impl<'input> ContentControllerCore<'input> {
                 }
             }
         }
+    }
+
+    /// The kind and end of a token at `at` of `text` that needs nothing from
+    /// the DTD, charged: a tag or text with no `&`, which spends only the
+    /// work of its two scans ([`scan`]'s and the parser's). Every other token
+    /// and every failure, limits included, is left to [`scan`].
+    #[inline(always)]
+    fn plain_token(
+        &mut self,
+        text: &str,
+        at: usize,
+        limit: TokenLimit,
+    ) -> Option<(TokenKind, usize)> {
+        #[cfg(test)]
+        if !PLAIN.get() {
+            return None;
+        }
+        let tail = &text.as_bytes()[at..];
+        let (kind, length) = match tail {
+            [b'<', b'!' | b'?', ..] | [] => return None,
+            [b'<', b'/', ..] => (TokenKind::End, plain_tag_close(tail)?.0),
+            [b'<', ..] => {
+                if self.body.catalog.has_attribute_lists() || self.parser.recovers() {
+                    return None;
+                }
+                let (length, values) = plain_tag_close(tail)?;
+                self.parser.expect_attributes(values);
+                (TokenKind::Start, length)
+            }
+            _ => {
+                let length = memchr2(b'<', b'&', tail)?;
+                if tail[length] == b'&' || !text.is_char_boundary(at) {
+                    return None;
+                }
+                (TokenKind::Text, length)
+            }
+        };
+        let work = length.checked_mul(2)?;
+        if length > limit.bytes || work > self.work.remaining() {
+            return None;
+        }
+        self.work.spend(work);
+        Some((kind, at + length))
     }
 
     /// Publishes a token of the innermost replacement text: in place when
@@ -368,13 +440,39 @@ impl<'input> ContentControllerCore<'input> {
         let text = crate::stream::valid_prefix(input);
         let limit = TokenLimit::new(self.body.limits.token, self.parser.token_limit());
         let mut at = 0;
-        while let Some(scanned) = scan(text, at, limit).ok().filter(|scanned| match scanned {
-            // Text at the end of the chunk may continue; invalid markup
-            // and DOCTYPEs are the tokenizer's to diagnose.
-            Scanned::Token(TokenKind::Text, end) => *end < text.len(),
-            Scanned::Token(TokenKind::Dtd | TokenKind::InvalidMarkup, _) | Scanned::End => false,
-            _ => true,
-        }) {
+        loop {
+            // As in `next_stable`.
+            if let Some((kind, end)) = self.plain_token(text, at, limit) {
+                let range = base + at..base + end;
+                let Source::Stream(coordinator) = &mut self.source else {
+                    unreachable!("streamed input")
+                };
+                coordinator.resume_at(range.end);
+                (self.body.decoded_position, self.body.physical_position) = (range.end, range.end);
+                skip(end - at);
+                let retain = |value: &str, offset, budget: &mut Budget| budget.copy(value, offset);
+                let event =
+                    (self.parser).process_token(kind, &text[at..end], range.clone(), retain);
+                note_content(&mut self.parser, &mut self.body.catalog, &event);
+                if let Some(event) = event? {
+                    let origin = SourceOrigin::input(range);
+                    emit(&event, origin, self.parser.owned_budget())?;
+                    self.recycle(event);
+                }
+                at = end;
+                continue;
+            }
+            let Some(scanned) = scan(text, at, limit).ok().filter(|scanned| match scanned {
+                // Text at the end of the chunk may continue; invalid markup
+                // and DOCTYPEs are the tokenizer's to diagnose.
+                Scanned::Token(TokenKind::Text, end) => *end < text.len(),
+                Scanned::Token(TokenKind::Dtd | TokenKind::InvalidMarkup, _) | Scanned::End => {
+                    false
+                }
+                _ => true,
+            }) else {
+                break;
+            };
             let end = scanned.end().expect("a token or reference");
             let range = base + at..base + end;
             let Source::Stream(coordinator) = &mut self.source else {
@@ -402,11 +500,9 @@ impl<'input> ContentControllerCore<'input> {
                     );
                     self.spend_catalog_work(catalog_before);
                     if let Some(event) = event? {
-                        emit(
-                            &event,
-                            SourceOrigin::from_repr(origin),
-                            self.parser.owned_budget(),
-                        )?;
+                        let origin = SourceOrigin::from_repr(origin);
+                        emit(&event, origin, self.parser.owned_budget())?;
+                        self.recycle(event);
                     }
                 }
                 _ => {

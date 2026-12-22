@@ -171,6 +171,44 @@ User time of the walk on four documents: kept 8-13% less, 56 bytes
 before its links were reworked for reads.) The kept layout parses at 0.75x
 roxmltree's speed, as before: node size is not that gap.
 
+#### Content after a DOCTYPE (same day)
+
+A DOCTYPE moves everything after it to the DTD content path. On six real
+documents, adding a DOCTYPE that declares nothing cost 17-29%
+instructions. `plain_token` (src/dtd_controller/content.rs) now reads the
+tokens that need nothing from the DTD as the plain loop does: a tag or
+text with no `&`, start tags only while no attribute list is declared and
+not under `RECOVER`. Everything else, every failed scan and every token
+over a ceiling goes to `scan` as before. Push also reuses each delivered
+attribute list, as the DTD-free stream already did.
+
+Baseline `3a67889cd`; instructions per document (12 runs less 4), geometric
+means of api-meta, sdef, collada-xsd, doxy-index, packages, docbook-rng:
+
+| Surface | With a DOCTYPE | Its extra cost before | after |
+|---|---:|---:|---:|
+| Reader | -13.69% | 21.72% | 5.04% |
+| Borrowed DOM | -11.68% | 20.42% | 6.20% |
+| Owned DOM | -10.14% | 17.27% | 5.36% |
+| Push | -20.32% | 29.29% | 2.90% |
+
+Best parse of 25 in ms (M1 Max), before / after / without the DOCTYPE:
+
+| Surface | api-meta | packages | docbook-rng |
+|---|---:|---:|---:|
+| Reader | 17.43 / 14.78 / 13.14 | 2.96 / 2.27 / 1.99 | 1.68 / 1.42 / 1.30 |
+| Borrowed DOM | 19.96 / 17.82 / 16.72 | 3.43 / 2.79 / 2.53 | 1.76 / 1.56 / 1.44 |
+| Owned DOM | 22.26 / 20.14 / 18.55 | 4.64 / 4.08 / 3.83 | 2.08 / 1.89 / 1.75 |
+| Push | 14.44 / 11.45 / 11.91 | 2.29 / 1.85 / 2.01 | 1.67 / 1.40 / 1.08 |
+
+DTD-free documents are unchanged; the `dtd*` fixtures move by
+-2% to +0.3% (push `dtd-attrs` -10%). Documents that declare attribute lists gain on text and
+end tags only. tests/internal/plain_tokens.rs compares events, origins and
+errors with the path on and off at every ceiling, for every frontend. One
+difference: a malformed tag with an `&` outside its values, at a
+`max_owned_bytes` too small to copy the tag's values, can report the syntax
+error where it reported the limit (it fails either way).
+
 ### Allocation reuse, duplicate checks, event copies (2026-12-21, from `237f28771`)
 
 Instructions per document (difference of N- and 2N-document runs, minimum
