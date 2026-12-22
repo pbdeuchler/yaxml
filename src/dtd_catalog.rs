@@ -436,6 +436,10 @@ impl DtdCatalog {
         std::mem::take(&mut self.dtd)
     }
 
+    pub(crate) fn has_attribute_lists(&self) -> bool {
+        self.attribute_lists
+    }
+
     /// Whether a start tag needs nothing from the declarations: no
     /// attribute value has a reference, and its element declares no
     /// attribute (so nothing is normalized, defaulted or noted).

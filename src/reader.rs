@@ -10,7 +10,7 @@ use crate::escape::invalid_char;
 use crate::options::Flags;
 use crate::parser::{Budget, ParserState, space};
 use crate::resolve::Loader;
-use crate::tokenizer::{TokenKind, tag_close};
+use crate::tokenizer::{TokenKind, tag_close_counting};
 use crate::{DecodeLimits, Error, ErrorKind, Limit, Name, ParseOptions, SourceOrigin, Transcoded};
 
 /// Inclusive resource ceilings shared by every parser and DOM.
@@ -611,6 +611,33 @@ impl<'a> Reader<'a> {
         self.budget().expect("active DTD phase")
     }
 
+    /// Keeps a consumed event's attribute capacity for the next start tag,
+    /// as streams do after delivery: builders that copy the attributes then
+    /// allocate no list per element.
+    #[inline]
+    pub(crate) fn recycle(&mut self, event: &mut Event<'_>) {
+        let (Event::Start(element) | Event::Empty(element)) = event else {
+            return;
+        };
+        if let Attributes::Owned(list) = &mut element.attributes {
+            self.recycle_list(std::mem::take(list));
+        }
+    }
+
+    /// Takes back the capacity of a consumed attribute list.
+    #[inline]
+    pub(crate) fn recycle_list(&mut self, list: Vec<Attribute<'_>>) {
+        if list.capacity() == 0 {
+            return;
+        }
+        let list = crate::parser::emptied(list);
+        if let Some(ordinary) = &mut self.ordinary {
+            ordinary.state.recycle_attributes(list);
+        } else if let Some(Phase::Content(controller)) = self.session.first_mut() {
+            controller.recycle_attributes(list);
+        }
+    }
+
     /// The parse's budget; absent only after a failed DTD handoff.
     pub(crate) fn budget(&mut self) -> Option<&mut Budget> {
         if let Some(ordinary) = &mut self.ordinary {
@@ -1016,7 +1043,7 @@ impl<'a> SliceReader<'a> {
             } else if tail.starts_with("<?") {
                 (TokenKind::Instruction, self.delimited(start, 2, b"?>")?)
             } else if tail.starts_with("</") {
-                (TokenKind::End, self.tag_end(start)?)
+                (TokenKind::End, self.tag_end(start)?.0)
             // Recovery reads a DOCTYPE inside the root as invalid markup.
             } else if tail.starts_with("<!DOCTYPE")
                 && !(self.state.recovers() && self.state.in_content())
@@ -1036,7 +1063,11 @@ impl<'a> SliceReader<'a> {
                     {
                         self.input.len()
                     }
-                    end => end?,
+                    end => {
+                        let (end, values) = end?;
+                        self.state.expect_attributes(values);
+                        end
+                    }
                 };
                 (TokenKind::Start, end)
             };
@@ -1122,10 +1153,13 @@ impl<'a> SliceReader<'a> {
         ))
     }
 
-    fn tag_end(&self, start: usize) -> Result<usize, Error> {
+    /// The tag's end and its number of quoted values.
+    fn tag_end(&self, start: usize) -> Result<(usize, usize), Error> {
         let length = (self.input.len() - start).min(self.limits.max_token_bytes);
-        if let Some(end) = tag_close(&self.input.as_bytes()[start..start + length]) {
-            return Ok(start + end);
+        if let Some((end, values)) =
+            tag_close_counting(&self.input.as_bytes()[start..start + length])
+        {
+            return Ok((start + end, values));
         }
         Err(Error::new(
             if self.input.len() - start > self.limits.max_token_bytes {

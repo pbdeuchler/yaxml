@@ -296,3 +296,143 @@ fn id_tables_list_every_id_attribute() {
         assert_eq!(listed, expected, "{input}: owned");
     }
 }
+
+/// The document stores all attributes together: every element must still read
+/// exactly its own, whichever way the store came to be (adopted from the
+/// first list, reserved from the `=` count, grown past it by DTD defaults)
+/// and after `NOBLANKS` renumbers the nodes. The owned tree is the reference.
+#[test]
+fn stored_attributes_match_the_owned_tree() {
+    use yaxml::options::{DTDATTR, NOBLANKS, NOENT, RECOVER};
+    use yaxml::{OwnedDocument, ParseOptions};
+    let many: String = (0..200).map(|i| format!(" a{i}='{i}'")).collect();
+    let wide = format!("<r><a/><b{many}/><c x='1'/><d{many}/></r>");
+    let siblings = format!("<r>{}</r>", "<i k='v' xml:id='x'/>t".repeat(300));
+    let cases: [(&str, u32); 11] = [
+        ("<r/>", 0),
+        ("<r a='1'/>", 0),
+        ("<r a='1'><b/><c d='2' e='3'/><f/></r>", 0),
+        ("<r><b/>x=y===<c d='a&amp;=b'/></r>", 0),
+        (
+            "<r xmlns='u' xmlns:p='v'><p:c p:d='2'/><e xmlns=''/></r>",
+            0,
+        ),
+        (
+            "<r a='1'> <b c='2'/> \n <d/> <e f='3' g='4'/> </r>",
+            NOBLANKS,
+        ),
+        (
+            "<!DOCTYPE r [<!ATTLIST b c CDATA 'd' e CDATA 'f'>]><r><b/><b c='x'/><b/></r>",
+            DTDATTR,
+        ),
+        (
+            "<!DOCTYPE r [<!ENTITY e \"<b c='1'/>\">]><r a='0'>&e;<d f='2'/>&e;</r>",
+            NOENT,
+        ),
+        (
+            "<!DOCTYPE r [<!ENTITY e 'v'>]><r a='&e;' b='1'><c d='&e;x'/></r>",
+            0,
+        ),
+        (&wide, 0),
+        (&siblings, 0),
+    ];
+    let list = |attributes: &[yaxml::Attribute<'_>]| -> Vec<(String, Option<String>, String)> {
+        (attributes.iter())
+            .map(|a| {
+                let namespace = a.name.namespace().map(str::to_owned);
+                (
+                    a.name.qualified().to_owned(),
+                    namespace,
+                    a.value.to_string(),
+                )
+            })
+            .collect()
+    };
+    let cut = ("<r a='1'><b c='2'/><d e='3'", RECOVER);
+    for (input, flags) in cases.into_iter().chain([cut]) {
+        let options = || ParseOptions::new(flags);
+        let document = Document::parse_with(input.as_bytes(), options()).unwrap();
+        let owned = OwnedDocument::parse_with(input.as_bytes(), options()).unwrap();
+        let expected: Vec<_> = (owned.nodes())
+            .map(|node| list(&node.attributes().collect::<Vec<_>>()))
+            .collect();
+        let read: Vec<_> = document.nodes().map(|n| list(n.attributes())).collect();
+        assert_eq!(read, expected, "{input}");
+        for node in document.nodes() {
+            let element = node.element();
+            assert_eq!(
+                element.is_some(),
+                matches!(node.kind(), NodeKind::Element(_))
+            );
+            let Some(element) = element else {
+                assert!(node.attributes().is_empty(), "{input}");
+                continue;
+            };
+            assert_eq!(Some(&element.name), node.name());
+            assert_eq!(list(&element.attributes), list(node.attributes()));
+        }
+    }
+}
+
+#[test]
+fn links_and_origins_match_the_owned_tree() {
+    use yaxml::{OwnedDocument, OwnedNodeId, ParseOptions, options};
+    let entities = "<!DOCTYPE r [<!ENTITY t 'x'><!ENTITY e '<b>1<c/></b>y'>]>";
+    let bodies = [
+        "<r/>",
+        "<r></r><!--after--><?p d?>",
+        "<r>\n <a>\n  <b/>\n  </a>\n <c> </c>\n</r>",
+        "<r>a&t;b&e;c<d>&e;</d>&t;</r>",
+        "<r><![CDATA[a]]>b<?p?><?q d?><p:x xmlns:p='u'/><x xmlns='u'/><x/><p:x xmlns:p='v'/></r>",
+    ];
+    for (body, flags) in bodies.iter().flat_map(|body| {
+        [
+            0,
+            options::NOENT,
+            options::NOBLANKS,
+            options::NOENT | options::NOBLANKS,
+        ]
+        .map(|flags| (body, flags))
+    }) {
+        let input = format!("{entities}{body}");
+        let borrowed = Document::parse_with(input.as_bytes(), ParseOptions::new(flags)).unwrap();
+        let owned = OwnedDocument::parse_with(input.as_bytes(), ParseOptions::new(flags)).unwrap();
+        // Positions in document order: the trees number nodes differently.
+        let ids: Vec<OwnedNodeId> = owned.nodes().map(|node| node.id()).collect();
+        let place = |id| ids.iter().position(|&other| other == id).unwrap();
+        let first = borrowed.root().id();
+        let nodes: Vec<_> = borrowed.nodes().collect();
+        let at = |id| nodes.iter().position(|node| node.id() == id).unwrap();
+        assert_eq!(at(first), 0);
+        assert_eq!(nodes.len(), ids.len(), "{body} {flags:x}");
+        for (node, other) in nodes.iter().zip(owned.nodes()) {
+            let links = [
+                node.parent(),
+                node.first_child(),
+                node.last_child(),
+                node.next_sibling(),
+                node.previous_sibling(),
+            ];
+            let expected = [
+                other.parent(),
+                other.first_child(),
+                other.last_child(),
+                other.next_sibling(),
+                other.previous_sibling(),
+            ];
+            assert_eq!(
+                links.map(|node| node.map(|node| at(node.id()))),
+                expected.map(|node| node.map(|node| place(node.id()))),
+                "{body} {flags:x}: {node:?}"
+            );
+            assert_eq!(node.range(), other.range(), "{body} {flags:x}: {node:?}");
+            assert_eq!(node.text(), other.text());
+            let name = other.name();
+            assert_eq!(
+                node.name().map(|name| (name.qualified(), name.namespace())),
+                name.as_ref()
+                    .map(|name| (name.qualified(), name.namespace()))
+            );
+        }
+    }
+}

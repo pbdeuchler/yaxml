@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 
 use yaxml::options::{DTDATTR, DTDVALID, NOENT, RECOVER};
 use yaxml::{
-    BufferedReader, Document, EditLimits, Error, ErrorKind, Event, LineIndex, NodeKind, NodeType,
+    BufferedReader, Document, EditLimits, Error, ErrorKind, Event, LineIndex, NodeType,
     OwnedDocument, ParseOptions, PushParser, Reader, TextReader,
 };
 
@@ -110,10 +110,9 @@ fn text_reader(input: &[u8], flags: u32) -> Result<(Names, Vec<Error>), Error> {
 
 fn document(input: &[u8], flags: u32) -> Result<(Names, Vec<Error>), Error> {
     let document = Document::parse_with(input, options(flags))?;
-    let names = document.nodes().filter_map(|node| match node.kind() {
-        NodeKind::Element(element) => Some(element_names(element)),
-        _ => None,
-    });
+    let names = document
+        .nodes()
+        .filter_map(|node| node.element().map(|element| element_names(&element)));
     Ok((names.flatten().collect(), document.errors().to_vec()))
 }
 
@@ -249,6 +248,47 @@ fn other_errors_still_stop_a_strict_parse() {
             let (_, errors) = parse(input.as_bytes(), RECOVER).unwrap();
             let kinds: Vec<_> = errors.iter().map(|error| error.kind).collect();
             assert_eq!(kinds, recovered, "{surface}: {input}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_attribute_checks_agree_at_every_list_size() {
+    // Sizes on both sides of the pairwise (8), hashed (128) and sorted
+    // checks. Fillers share their first eight bytes, so a prefix key alone
+    // would collide.
+    let filler =
+        |n: usize| -> String { (0..n).map(|i| format!(" attribute_{i:03}='v'")).collect() };
+    // (attributes after the fillers, strict error, kinds kept under RECOVER)
+    let cases: &[(&str, Option<ErrorKind>, &[ErrorKind])] = &[
+        ("", None, &[]),
+        (
+            " attribute_000='w'",
+            Some(ErrorKind::DuplicateAttribute),
+            &[ErrorKind::DuplicateAttribute],
+        ),
+        (" x:a='1' y:a='2'", None, &[ErrorKind::Namespace]),
+        (" x:a='1' x:b='2' y:c='3'", None, &[]),
+        (
+            " z:a='1' a='2' a='3'",
+            Some(ErrorKind::DuplicateAttribute),
+            &[ErrorKind::Namespace, ErrorKind::DuplicateAttribute],
+        ),
+    ];
+    for n in [1, 4, 6, 7, 9, 12, 63, 120, 123, 124, 125, 200] {
+        for &(tail, fatal, recovered) in cases {
+            let input = format!("<r xmlns:x='u' xmlns:y='u'><e{}{tail}/></r>", filler(n));
+            for (surface, parse) in SURFACES {
+                let strict = parse(input.as_bytes(), 0).map(drop).map_err(|e| e.kind);
+                let context = format!("{surface} n={n} tail={tail:?}");
+                match fatal {
+                    Some(kind) => assert_eq!(strict, Err(kind), "{context}"),
+                    None => assert_eq!(strict, Ok(()), "{context}"),
+                }
+                let (_, errors) = parse(input.as_bytes(), RECOVER).unwrap();
+                let kinds: Vec<_> = errors.iter().map(|error| error.kind).collect();
+                assert_eq!(kinds, recovered, "{context}");
+            }
         }
     }
 }

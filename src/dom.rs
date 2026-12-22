@@ -41,6 +41,9 @@ impl std::fmt::Debug for NodeId {
     }
 }
 
+/// Bytes of the shortest attribute, ` a=''`.
+const MIN_ATTRIBUTE: usize = 5;
+
 /// The content of a [`Node`]. The XML declaration lives on the [`Document`].
 #[derive(Debug)]
 pub enum NodeKind<'input> {
@@ -48,8 +51,9 @@ pub enum NodeKind<'input> {
     Document,
     /// The document type declaration, a child of the document root.
     Doctype(Doctype<'input>),
-    /// An element.
-    Element(Element<'input>),
+    /// An element, by its name; [`Node::attributes`] reads its attributes,
+    /// which the document stores together.
+    Element(Name<'input>),
     /// Character data.
     Text(Cow<'input, str>),
     /// A CDATA section.
@@ -69,58 +73,38 @@ pub enum NodeKind<'input> {
     EntityRef(Cow<'input, str>),
 }
 
+/// A node. Records are in document order: a first child directly follows its
+/// parent, so it is not stored.
 #[derive(Debug)]
-pub(crate) struct Record<K> {
-    pub(crate) kind: K,
-    pub(crate) origin: SourceOrigin,
-    pub(crate) parent: Option<NodeId>,
-    pub(crate) first_child: Option<NodeId>,
-    pub(crate) last_child: Option<NodeId>,
-    pub(crate) next_sibling: Option<NodeId>,
-    pub(crate) subtree_end: usize,
+struct Record<'input> {
+    kind: NodeKind<'input>,
+    /// Its input span, or [`ELSEWHERE`]: an entry of `Document.origins`.
+    span: (u32, u32),
+    parent: Link,
+    last_child: Link,
+    next_sibling: Link,
+    subtree_end: u32,
+    /// An element's attributes: `Document.attributes[start..end]`.
+    attributes: (u32, u32),
 }
 
-impl<K> Record<K> {
-    pub(crate) fn root(kind: K, length: usize) -> Self {
-        Self {
-            kind,
-            origin: SourceOrigin::input(0..length),
-            parent: None,
-            first_child: None,
-            last_child: None,
-            next_sibling: None,
-            subtree_end: 1,
-        }
-    }
+/// A [`NodeId`] in 32 bits, which [`stored`] checks every index fits.
+type Link = Option<std::num::NonZeroU32>;
+
+/// A link to the node at `index`.
+#[inline]
+fn link(index: u32) -> Link {
+    std::num::NonZeroU32::new(index + 1)
 }
 
-pub(crate) fn append_record<K>(
-    nodes: &mut Vec<Record<K>>,
-    parent: NodeId,
-    kind: K,
-    origin: SourceOrigin,
-) -> Result<NodeId, Error> {
-    nodes
-        .try_reserve(1)
-        .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
-    let id = NodeId::new(nodes.len());
-    nodes.push(Record {
-        kind,
-        origin,
-        parent: Some(parent),
-        first_child: None,
-        last_child: None,
-        next_sibling: None,
-        subtree_end: id.index() + 1,
-    });
-    if let Some(previous) = nodes[parent.index()].last_child {
-        nodes[previous.index()].next_sibling = Some(id);
-    } else {
-        nodes[parent.index()].first_child = Some(id);
-    }
-    nodes[parent.index()].last_child = Some(id);
-    Ok(id)
+#[inline]
+fn linked(link: Link) -> Option<NodeId> {
+    link.and_then(|id| std::num::NonZeroUsize::new(id.get() as usize))
+        .map(NodeId)
 }
+
+/// No input span: they never end before they start.
+const ELSEWHERE: (u32, u32) = (u32::MAX, 0);
 
 /// An immutable XML tree that borrows unchanged strings from its input.
 ///
@@ -140,7 +124,12 @@ pub(crate) fn append_record<K>(
 /// ```
 #[derive(Debug)]
 pub struct Document<'input> {
-    nodes: Vec<Record<NodeKind<'input>>>,
+    nodes: Vec<Record<'input>>,
+    /// Origins that are no input span of 32 bits, by node, in document order.
+    origins: Vec<(u32, SourceOrigin)>,
+    /// Every element's attributes in document order, each element's a
+    /// contiguous run (`Record.attributes`): no list per element.
+    attributes: Vec<Attribute<'input>>,
     root_element: NodeId,
     declaration: Option<Declaration<'input>>,
     /// `(element, attribute index)` of ID-typed attributes, in document order.
@@ -197,13 +186,21 @@ impl<'input> Document<'input> {
     ) -> Result<Self, Error> {
         let flags = options.check(true, crate::options::XINCLUDE)?;
         let url = options.base.clone();
-        // About one node per `<`: reserving up front saves the Vec's regrowth
-        // copies (-6..8% on SVG-like input). A hint only, within `max_events`.
-        let nodes = memchr::memchr_iter(b'<', input)
-            .count()
-            .min(options.limits.max_events);
+        // About one node per `<` and at most one attribute per `=`, counted in
+        // one pass: reserving up front saves the Vecs' regrowth copies (-6..8%
+        // on SVG-like input) and the peak of holding old and new buffers.
+        // Hints only, within `max_events` / `max_total_attributes`, and one
+        // attribute per five bytes of input (` a=''`).
+        let (nodes, attributes) = crate::escape::count_pair(input, b'<', b'=');
+        let limits = &options.limits;
+        let hint = (
+            nodes.min(limits.max_events),
+            attributes
+                .min(input.len() / MIN_ATTRIBUTE)
+                .min(limits.max_total_attributes),
+        );
         let reader = Reader::borrowing(input, decoded, flags, options)?;
-        let document = Self::from_reader(reader, input.len(), nodes, flags)?;
+        let document = Self::from_reader(reader, input.len(), hint, flags)?;
         Ok(Self {
             url,
             flags: flags.0,
@@ -220,16 +217,17 @@ impl<'input> Document<'input> {
     fn from_reader(
         mut reader: Reader<'input>,
         length: usize,
-        hint: usize,
+        (hint, attribute_hint): (usize, usize),
         flags: Flags,
     ) -> Result<Self, Error> {
         let mut nodes = Vec::new();
         (nodes.try_reserve(hint + 1))
             .or_else(|_| nodes.try_reserve(1))
             .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
-        nodes.push(Record::root(NodeKind::Document, length));
         let mut document = Self {
             nodes,
+            origins: Vec::new(),
+            attributes: Vec::new(),
             root_element: NodeId::new(0),
             declaration: None,
             ids: Vec::new(),
@@ -240,6 +238,11 @@ impl<'input> Document<'input> {
             url: None,
             flags: 0,
         };
+        document.append(
+            NodeId::new(0),
+            NodeKind::Document,
+            SourceOrigin::input(0..length),
+        )?;
         let mut parents = Vec::new();
         let end = loop {
             let event = match reader.read_event() {
@@ -259,11 +262,8 @@ impl<'input> Document<'input> {
                 }
                 // The parser balances ends, so `parent` is what they close.
                 Event::End(_) => {
-                    let subtree_end = document.nodes.len();
-                    let record = &mut document.nodes[parent.index()];
-                    record.origin = record.origin.close_element(origin);
+                    document.close(parent, origin);
                     parents.pop();
-                    record.subtree_end = subtree_end;
                 }
                 Event::EntityStart(name) => {
                     parents
@@ -273,7 +273,7 @@ impl<'input> Document<'input> {
                 }
                 Event::EntityEnd => {
                     parents.pop();
-                    document.nodes[parent.index()].subtree_end = document.nodes.len();
+                    document.end_subtree(parent);
                 }
                 Event::Start(element) | Event::Empty(element) => {
                     if opens {
@@ -293,7 +293,8 @@ impl<'input> Document<'input> {
                     reader
                         .owned_budget()
                         .charge_attributes(element.attributes.len(), origin.error_offset())?;
-                    document.append_element(parent, element, origin)?;
+                    let list = document.append_element(parent, element, origin, attribute_hint)?;
+                    reader.recycle_list(list);
                     if parent == NodeId::new(0) {
                         document.root_element = id;
                     }
@@ -328,7 +329,7 @@ impl<'input> Document<'input> {
             let missing = Error::new(ErrorKind::MissingRoot, reader.position());
             return Err(document.errors.first().copied().unwrap_or(missing));
         }
-        document.nodes[0].subtree_end = document.nodes.len();
+        document.end_subtree(NodeId::new(0));
         let dtd = reader.take_dtd().map(Box::new);
         let mut document = Self { dtd, ..document };
         if flags.drops_blanks() {
@@ -374,21 +375,20 @@ impl<'input> Document<'input> {
         self.nodes.retain_mut(|record| {
             let keep = kept[slot + 1] != kept[slot];
             slot += 1;
-            record.parent = record.parent.map(map);
-            record.subtree_end = kept[record.subtree_end];
-            (record.first_child, record.last_child, record.next_sibling) = (None, None, None);
+            record.parent = linked(record.parent).and_then(|id| link(kept[id.index()] as u32));
+            record.subtree_end = kept[record.subtree_end as usize] as u32;
+            (record.last_child, record.next_sibling) = (None, None);
             keep
         });
         for index in 1..self.nodes.len() {
-            let parent = self.nodes[index].parent.expect("non-root parent").index();
-            match self.nodes[parent].last_child {
-                Some(previous) => {
-                    self.nodes[previous.index()].next_sibling = Some(NodeId::new(index))
-                }
-                None => self.nodes[parent].first_child = Some(NodeId::new(index)),
-            }
-            self.nodes[parent].last_child = Some(NodeId::new(index));
+            let parent = linked(self.nodes[index].parent).expect("non-root parent");
+            self.link_last(parent, link(index as u32));
         }
+        self.origins.retain_mut(|(node, _)| {
+            let slot = *node as usize;
+            *node = kept[slot] as u32;
+            kept[slot + 1] != kept[slot]
+        });
         self.root_element = map(self.root_element);
         for (element, _, _) in &mut self.kept {
             *element = map(*element);
@@ -458,23 +458,47 @@ impl<'input> Document<'input> {
         found.ok().map(|found| self.kept[found].2.as_str())
     }
 
-    /// Appends an element, noting its `xml:id` attributes in document order.
+    /// Appends an element, moving its attributes into the document's store
+    /// (about `hint` in all) and noting its `xml:id`s in document order.
+    /// Returns the emptied list for the reader to reuse.
     fn append_element(
         &mut self,
         parent: NodeId,
         element: Element<'input>,
         origin: SourceOrigin,
-    ) -> Result<NodeId, Error> {
+        hint: usize,
+    ) -> Result<Vec<Attribute<'input>>, Error> {
+        let offset = origin.error_offset();
+        let refused = |_| Error::new(ErrorKind::Allocation, offset);
         let id = NodeId::new(self.nodes.len());
-        for (index, attribute) in element.attributes.iter().enumerate() {
+        let Element { name, attributes } = element;
+        for (index, attribute) in attributes.iter().enumerate() {
             if attribute.name.qualified() == "xml:id" {
-                self.ids
-                    .try_reserve(1)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
+                self.ids.try_reserve(1).map_err(refused)?;
                 self.ids.push((id, index));
             }
         }
-        self.append(parent, NodeKind::Element(element), origin)
+        let start = self.attributes.len();
+        let mut list = match attributes {
+            crate::Attributes::Owned(list) => list,
+            crate::Attributes::Borrowed(list) => crate::fallible::cloned(list).map_err(refused)?,
+        };
+        let limit = ErrorKind::LimitExceeded(crate::Limit::TotalAttributes);
+        let end = u32::try_from(start + list.len()).map_err(|_| Error::new(limit, offset))?;
+        if self.attributes.capacity() == 0 && list.len() >= hint {
+            // The first list already holds all: it becomes the store.
+            std::mem::swap(&mut self.attributes, &mut list);
+        } else if !list.is_empty() {
+            if self.attributes.capacity() == 0 {
+                // A refused hint is no error: the store grows as it needs.
+                let _ = self.attributes.try_reserve_exact(hint);
+            }
+            self.attributes.try_reserve(list.len()).map_err(refused)?;
+            self.attributes.append(&mut list);
+        }
+        self.append(parent, NodeKind::Element(name), origin)?;
+        self.nodes[id.index()].attributes = (start as u32, end);
+        Ok(list)
     }
 
     fn append(
@@ -483,7 +507,90 @@ impl<'input> Document<'input> {
         kind: NodeKind<'input>,
         origin: SourceOrigin,
     ) -> Result<NodeId, Error> {
-        append_record(&mut self.nodes, parent, kind, origin)
+        let refused = |_| Error::new(ErrorKind::Allocation, origin.error_offset());
+        let index = stored(self.nodes.len(), origin)?;
+        self.nodes.try_reserve(1).map_err(refused)?;
+        let span = match self.span(origin) {
+            ELSEWHERE => {
+                self.origins.try_reserve(1).map_err(refused)?;
+                self.origins.push((index, origin));
+                ELSEWHERE
+            }
+            span => span,
+        };
+        self.nodes.push(Record {
+            kind,
+            span,
+            // The root is appended first, to itself.
+            parent: link(parent.index() as u32).filter(|_| index != 0),
+            last_child: None,
+            next_sibling: None,
+            subtree_end: index + 1,
+            attributes: (0, 0),
+        });
+        if index != 0 {
+            self.link_last(parent, link(index));
+        }
+        Ok(NodeId::new(index as usize))
+    }
+
+    /// Makes `child` the last child of `parent`.
+    #[inline]
+    fn link_last(&mut self, parent: NodeId, child: Link) {
+        let last = std::mem::replace(&mut self.nodes[parent.index()].last_child, child);
+        if let Some(last) = linked(last) {
+            self.nodes[last.index()].next_sibling = child;
+        }
+    }
+
+    /// How a record stores `origin`. An input past 32 bits has every origin,
+    /// the root's first, in `origins`.
+    #[inline]
+    fn span(&self, origin: SourceOrigin) -> (u32, u32) {
+        let wide = self
+            .nodes
+            .first()
+            .is_some_and(|root| root.span == ELSEWHERE);
+        match origin.input_range() {
+            Some(range) if !wide && range.end <= u32::MAX as usize => {
+                (range.start as u32, range.end as u32)
+            }
+            _ => ELSEWHERE,
+        }
+    }
+
+    fn origin(&self, node: NodeId) -> SourceOrigin {
+        match self.nodes[node.index()].span {
+            ELSEWHERE => self.origins[self.elsewhere(node)].1,
+            (start, end) => SourceOrigin::input(start as usize..end as usize),
+        }
+    }
+
+    /// The entry of `origins` for a node whose span is [`ELSEWHERE`].
+    fn elsewhere(&self, node: NodeId) -> usize {
+        let found = (self.origins).binary_search_by_key(&node.index(), |(node, _)| *node as usize);
+        found.expect("an origin per node without a span")
+    }
+
+    fn end_subtree(&mut self, node: NodeId) {
+        self.nodes[node.index()].subtree_end = self.nodes.len() as u32;
+    }
+
+    /// Ends the element `node` at its end tag's `origin`.
+    #[inline]
+    fn close(&mut self, node: NodeId, origin: SourceOrigin) {
+        self.end_subtree(node);
+        match (self.nodes[node.index()].span, self.span(origin)) {
+            (ELSEWHERE, _) => {
+                let entry = self.elsewhere(node);
+                self.origins[entry].1 = self.origins[entry].1.close_element(origin);
+            }
+            // As `close_element`: the element keeps an unlike origin.
+            (_, ELSEWHERE) => {}
+            ((start, end), (_, closing)) => {
+                self.nodes[node.index()].span = (start, end.max(closing));
+            }
+        }
     }
 
     fn append_text(
@@ -493,20 +600,34 @@ impl<'input> Document<'input> {
         origin: SourceOrigin,
         budget: &mut crate::parser::Budget,
     ) -> Result<Option<NodeId>, Error> {
-        let last = self.nodes[parent.index()].last_child;
+        let last = linked(self.nodes[parent.index()].last_child)
+            .filter(|last| matches!(self.nodes[last.index()].kind, NodeKind::Text(_)));
         if value.is_empty() {
-            return Ok(last.filter(|id| matches!(self.nodes[id.index()].kind, NodeKind::Text(_))));
+            return Ok(last);
         }
         let Some(last) = last else {
             return self.append(parent, NodeKind::Text(value), origin).map(Some);
         };
-        let record = &mut self.nodes[last.index()];
-        let NodeKind::Text(previous) = &mut record.kind else {
-            return self.append(parent, NodeKind::Text(value), origin).map(Some);
-        };
-        let joined = record.origin.join_text(origin);
-        append_text_value(previous, &value, origin.error_offset(), budget)?;
-        record.origin = joined;
+        let offset = origin.error_offset();
+        let joined = self.origin(last).join_text(origin);
+        let span = self.span(joined);
+        // Text is a leaf, so it is the last node, and its entry the last.
+        let entry = matches!(self.nodes[last.index()].span, ELSEWHERE);
+        if span == ELSEWHERE && !entry {
+            self.origins
+                .try_reserve(1)
+                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        }
+        if let NodeKind::Text(previous) = &mut self.nodes[last.index()].kind {
+            append_text_value(previous, &value, offset, budget)?;
+        }
+        if span == ELSEWHERE {
+            if entry {
+                self.origins.pop();
+            }
+            self.origins.push((last.index() as u32, joined));
+        }
+        self.nodes[last.index()].span = span;
         Ok(Some(last))
     }
 
@@ -558,6 +679,17 @@ impl<'input> Document<'input> {
             NodeKind::Doctype(doctype) => Some(doctype),
             _ => None,
         })
+    }
+}
+
+/// `index` as records store it.
+fn stored(index: usize, origin: SourceOrigin) -> Result<u32, Error> {
+    match u32::try_from(index) {
+        Ok(index) if index < u32::MAX => Ok(index),
+        _ => Err(Error::new(
+            ErrorKind::LimitExceeded(crate::Limit::Events),
+            origin.error_offset(),
+        )),
     }
 }
 
@@ -622,30 +754,43 @@ impl<'document, 'input> Node<'document, 'input> {
         self.document
     }
 
-    fn record(self) -> &'document Record<NodeKind<'input>> {
+    #[inline]
+    fn record(self) -> &'document Record<'input> {
         &self.document.nodes[self.id.index()]
     }
 
+    #[inline]
+    fn at(self, id: NodeId) -> Self {
+        Self {
+            document: self.document,
+            id,
+        }
+    }
+
     /// The node's ID in its document.
+    #[inline]
     pub fn id(self) -> NodeId {
         self.id
     }
 
     /// The node's content.
+    #[inline]
     pub fn kind(self) -> &'document NodeKind<'input> {
         &self.record().kind
     }
 
     /// An element's name; `None` for other kinds.
+    #[inline]
     pub fn name(self) -> Option<&'document Name<'input>> {
         match self.kind() {
-            NodeKind::Element(element) => Some(&element.name),
+            NodeKind::Element(name) => Some(name),
             _ => None,
         }
     }
 
     /// A Text, CDATA, comment or PI payload; `None` for other kinds. See
     /// [`content`](Self::content) for an element's text.
+    #[inline]
     pub fn text(self) -> Option<&'document str> {
         match self.kind() {
             NodeKind::Text(value) | NodeKind::Cdata(value) | NodeKind::Comment(value) => {
@@ -688,12 +833,31 @@ impl<'document, 'input> Node<'document, 'input> {
         self.text().into_iter().chain(descendants)
     }
 
+    /// An element as a start-tag [`Element`] borrowing its name and
+    /// attributes, as a [`Writer`](crate::Writer) event takes it; `None` for
+    /// other kinds. Nothing is copied.
+    ///
+    /// ```
+    /// use yaxml::{Document, Event};
+    /// let document = Document::parse("<r a='1' b='2'/>")?;
+    /// let root = document.root_element();
+    /// let element = root.element().unwrap();
+    /// assert_eq!(element.name.qualified(), "r");
+    /// assert_eq!(element.attributes.len(), 2);
+    /// let _event = Event::Empty(element);
+    /// # Ok::<(), yaxml::Error>(())
+    /// ```
+    pub fn element(self) -> Option<Element<'document>> {
+        let name = self.name()?.as_borrowed();
+        let attributes = crate::Attributes::Borrowed(self.attributes());
+        Some(Element { name, attributes })
+    }
+
     /// An element's attributes in source order, namespace declarations included.
+    #[inline]
     pub fn attributes(self) -> &'document [Attribute<'input>] {
-        match self.kind() {
-            NodeKind::Element(element) => &element.attributes,
-            _ => &[],
-        }
+        let (start, end) = self.record().attributes;
+        &self.document.attributes[start as usize..end as usize]
     }
 
     /// The attribute at `position` with its general entity references kept
@@ -725,49 +889,43 @@ impl<'document, 'input> Node<'document, 'input> {
 
     /// Where the node came from in the input.
     pub fn origin(self) -> SourceOrigin {
-        self.record().origin
+        self.document.origin(self.id)
     }
 
     /// The parent; `None` only for the synthetic root.
+    #[inline]
     pub fn parent(self) -> Option<Self> {
-        self.record().parent.map(|id| Self {
-            document: self.document,
-            id,
-        })
+        linked(self.record().parent).map(|id| self.at(id))
     }
 
     /// The first child.
+    #[inline]
     pub fn first_child(self) -> Option<Self> {
-        self.record().first_child.map(|id| Self {
-            document: self.document,
-            id,
-        })
+        // Preorder: a first child follows its parent.
+        let first = self.id.index() + 1;
+        (first < self.record().subtree_end as usize).then(|| self.at(NodeId::new(first)))
     }
 
     /// The last child.
+    #[inline]
     pub fn last_child(self) -> Option<Self> {
-        self.record().last_child.map(|id| Self {
-            document: self.document,
-            id,
-        })
+        linked(self.record().last_child).map(|id| self.at(id))
     }
 
     /// The next sibling.
+    #[inline]
     pub fn next_sibling(self) -> Option<Self> {
-        self.record().next_sibling.map(|id| Self {
-            document: self.document,
-            id,
-        })
+        linked(self.record().next_sibling).map(|id| self.at(id))
     }
 
     /// The previous sibling.
     pub fn previous_sibling(self) -> Option<Self> {
-        let parent = self.record().parent?;
+        let parent = linked(self.record().parent)?;
         let mut id = NodeId::new(self.id.index() - 1);
         while id != parent {
-            let up = self.document.nodes[id.index()].parent?;
+            let up = linked(self.document.nodes[id.index()].parent)?;
             if up == parent {
-                return self.document.node(id);
+                return Some(self.at(id));
             }
             id = up;
         }
@@ -781,7 +939,7 @@ impl<'document, 'input> Node<'document, 'input> {
 
     /// This node and its descendants in document order.
     pub fn descendants(self) -> impl ExactSizeIterator<Item = Self> + 'document {
-        (self.id.index()..self.record().subtree_end).map(move |index| Self {
+        (self.id.index()..self.record().subtree_end as usize).map(move |index| Self {
             document: self.document,
             id: NodeId::new(index),
         })

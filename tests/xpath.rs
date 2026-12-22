@@ -25,7 +25,7 @@ fn borrowed_label(document: &Document<'_>, node: Node<NodeId>) -> String {
         match node.kind() {
             NodeKind::Document => "/".into(),
             NodeKind::Doctype(_) => unreachable!("XPath never selects a DOCTYPE"),
-            NodeKind::Element(element) => element.name.qualified().into(),
+            NodeKind::Element(name) => name.qualified().into(),
             NodeKind::Text(text) | NodeKind::Cdata(text) => format!("text({text})"),
             NodeKind::Comment(text) => format!("comment({text})"),
             NodeKind::ProcessingInstruction { target, .. } => format!("pi({target})"),

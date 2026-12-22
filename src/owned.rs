@@ -773,7 +773,7 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                 reader.owned_budget().recover(error)?;
             }
             let end = loop {
-                let event = match reader.read_event() {
+                let mut event = match reader.read_event() {
                     Ok(Some(event)) => event,
                     Ok(None) => break Ok(()),
                     Err(error) => break Err(error),
@@ -782,6 +782,7 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                     .event_origin()
                     .ok_or_else(|| Error::new(ErrorKind::InvalidState, reader.position()))?;
                 builder.consume(&event, origin, reader.owned_budget())?;
+                reader.recycle(&mut event);
             };
             let mut errors = Budget::conclude(reader.budget(), end)?;
             // The repair's error, recorded before reading, takes its place

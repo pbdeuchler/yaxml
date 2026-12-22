@@ -646,16 +646,44 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Length through the first `>` outside quoted attribute values.
+#[inline]
 pub(crate) fn tag_close(bytes: &[u8]) -> Option<usize> {
-    let mut at = 0;
+    tag_close_counting(bytes).map(|(length, _)| length)
+}
+
+/// [`tag_close`] and the number of quoted values it passed: a start tag's
+/// attribute count when well-formed, known before its list is built.
+#[inline]
+pub(crate) fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
+    let (mut at, mut values) = (0, 0);
     loop {
         at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
         if bytes[at] == b'>' {
-            return Some(at + 1);
+            return Some((at + 1, values));
         }
         let quote = bytes[at];
         at += 1;
         at += memchr(quote, &bytes[at..])? + 1;
+        values += 1;
+    }
+}
+
+/// [`tag_close_counting`] for a tag with no `&` in its quoted values.
+#[inline]
+pub(crate) fn plain_tag_close(bytes: &[u8]) -> Option<(usize, usize)> {
+    let (mut at, mut values) = (0, 0);
+    loop {
+        at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
+        let quote = bytes[at];
+        at += 1;
+        if quote == b'>' {
+            return Some((at, values));
+        }
+        at += memchr2(quote, b'&', &bytes[at..])? + 1;
+        if bytes[at - 1] == b'&' {
+            return None;
+        }
+        values += 1;
     }
 }
 

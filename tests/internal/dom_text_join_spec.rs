@@ -17,14 +17,13 @@ fn document() -> Document<'static> {
 }
 fn tree_snapshot(doc: &Document<'_>) -> String {
     format!(
-        "{:?}|{:?}|{:?}",
-        doc.nodes, doc.root_element, doc.declaration
+        "{:?}|{:?}|{:?}|{:?}",
+        doc.nodes, doc.origins, doc.root_element, doc.declaration
     )
 }
 fn finish(doc: &mut Document<'_>) {
-    let end = doc.nodes.len();
-    doc.nodes[0].subtree_end = end;
-    doc.nodes[1].subtree_end = end;
+    doc.end_subtree(NodeId::new(0));
+    doc.end_subtree(NodeId::new(1));
 }
 fn summary(doc: &Document<'_>) -> Vec<String> {
     doc.root_element()
@@ -34,7 +33,7 @@ fn summary(doc: &Document<'_>) -> Vec<String> {
             NodeKind::Cdata(v) => format!("C:{v}"),
             NodeKind::Comment(v) => format!("M:{v}"),
             NodeKind::ProcessingInstruction { target, data } => format!("P:{target}:{data}"),
-            NodeKind::Element(e) => format!("E:{}", e.name.qualified()),
+            NodeKind::Element(name) => format!("E:{}", name.qualified()),
             NodeKind::Document | NodeKind::Doctype(_) | NodeKind::EntityRef(_) => {
                 panic!("document child")
             }
@@ -127,13 +126,15 @@ fn spec_exact_and_mixed_text_joins_keep_one_id_and_all_links() {
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(doc.nodes.len(), 3);
-        assert_eq!(doc.nodes[1].first_child, Some(NodeId::new(2)));
-        assert_eq!(doc.nodes[1].last_child, Some(NodeId::new(2)));
-        assert_eq!(doc.nodes[2].parent, Some(NodeId::new(1)));
-        assert_eq!(doc.nodes[2].next_sibling, None);
-        assert_eq!(doc.nodes[2].origin.input_range(), exact);
-        assert_eq!(doc.nodes[2].origin.replacement_range(), replacement);
         finish(&mut doc);
+        let id = |node: Option<Node<'_, '_>>| node.map(|node| node.id());
+        assert_eq!(id(doc.root_element().first_child()), first);
+        assert_eq!(id(doc.root_element().last_child()), first);
+        let text = doc.node(NodeId::new(2)).unwrap();
+        assert_eq!(id(text.parent()), Some(NodeId::new(1)));
+        assert_eq!(id(text.next_sibling()), None);
+        assert_eq!(doc.origin(NodeId::new(2)).input_range(), exact);
+        assert_eq!(doc.origin(NodeId::new(2)).replacement_range(), replacement);
         assert_eq!(summary(&doc), ["T:ab"]);
         assert_eq!(doc.root().descendants().count(), 3);
     }
@@ -172,10 +173,7 @@ fn spec_literal_entity_shapes_have_text_only_merging_and_hard_barriers() {
                 )
                 .unwrap();
             }
-            let element = Element {
-                name: Name::new("a", None).unwrap(),
-                attributes: Vec::new().into(),
-            };
+            let element = Name::new("a", None).unwrap();
             doc.append(
                 NodeId::new(1),
                 NodeKind::Element(element),
@@ -308,7 +306,7 @@ fn spec_empty_events_do_not_create_nodes_or_hide_gaps_and_cdata_never_merges() {
         state.owned_budget(),
     )
     .unwrap();
-    assert!(doc.nodes[2].origin.input_range().is_none());
+    assert!(doc.origin(NodeId::new(2)).input_range().is_none());
     doc.append(
         NodeId::new(1),
         NodeKind::Cdata(Cow::Borrowed("a")),
@@ -444,7 +442,7 @@ fn spec_many_fragment_merges_reuse_capacity_and_keep_the_first_record() {
         panic!("promoted")
     };
     assert_eq!(value.as_str(), "x".repeat(128));
-    assert_eq!(doc.nodes[2].origin.input_range(), Some(0..128));
+    assert_eq!(doc.origin(NodeId::new(2)).input_range(), Some(0..128));
 }
 
 #[test]

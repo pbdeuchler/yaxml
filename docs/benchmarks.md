@@ -64,6 +64,297 @@ normalization in every element, so the DTD path is measured too. Set
 `YAXML_BENCH_ITERATIONS` to fix their batch size. Record this runner before and
 after the shared-stream refactor with identical fixture bytes and settings.
 
+### Other parsers on real documents (2026-12-21, `0cd0f87da`)
+
+quick-xml 0.42.0, roxmltree 0.21.3 and libxml2 2.15.4 (static, `-O2`)
+against yaxml in one throwaway driver: instructions per input byte
+(difference of 2 and 6 parses) and MB/s (best of 30, parse plus drop; M1
+Max at load 7-10). `quick-ns` is `NsReader` with every attribute split,
+duplicate-checked, resolved and unescaped, the nearest match to `Reader`;
+quick-xml still does not check characters or names. pugixml not measured.
+
+| Document | Reader | quick-ns | libxml2 reader | DOM | roxmltree | libxml2 DOM |
+|---|---:|---:|---:|---:|---:|---:|
+| api-meta | 71.9 / 215 | 62.6 / 254 | 107.5 / 152 | 78.3 / 177 | 47.3 / 389 | 141.5 / 119 |
+| collada-xsd | 45.7 / 323 | 37.9 / 352 | 73.9 / 186 | 50.5 / 285 | 45.9 / 355 | 95.1 / 161 |
+| docbook-rng | 82.6 / 192 | 53.7 / 272 | 93.5 / 144 | 84.4 / 186 | 97.2 / 175 | 125.3 / 122 |
+| doxy-code | 47.9 / 342 | 40.7 / 378 | 77.8 / 187 | 59.7 / 243 | 52.0 / 344 | 98.1 / 158 |
+| doxy-index | 45.6 / 343 | 44.3 / 382 | 80.2 / 195 | 48.9 / 345 | 38.3 / 499 | 94.6 / 183 |
+| packages | 54.6 / 267 | 42.4 / 396 | 84.5 / 185 | 70.9 / 207 | 56.1 / 320 | 107.8 / 156 |
+| sdef | 63.1 / 243 | 52.1 / 278 | 101.9 / 141 | 61.6 / 237 | 58.8 / 293 | 131.3 / 120 |
+| svg | 26.5 / 615 | 37.0 / 457 | 65.1 / 235 | 27.1 / 576 | 22.7 / 818 | 75.1 / 218 |
+
+Geometric means: Reader is 0.88x quick-ns's speed and 1.70x libxml2's
+reader; Document is 0.72x roxmltree's and 1.73x libxml2's tree.
+
+Start tags repeat: "shape" is the element name plus its attribute names, in
+order; the last column is the hit rate of 64 direct-mapped slots.
+
+| Document | Attributes/tag | Shapes | Repeated | 64 slots |
+|---|---:|---:|---:|---:|
+| api-meta | 1.57 | 14 | 99.98% | 91.28% |
+| collada-xsd | 1.05 | 53 | 99.07% | 95.98% |
+| docbook-rng | 0.76 | 16 | 99.74% | 96.26% |
+| doxy-code | 0.60 | 46 | 99.46% | 94.19% |
+| doxy-index | 1.00 | 4 | 99.98% | 99.98% |
+| packages | 0.17 | 23 | 99.84% | 99.04% |
+| sdef | 2.68 | 17 | 99.28% | 96.94% |
+| svg | 3.56 | 27 | 97.85% | 97.69% |
+
+Documents: Matter.bridgesupport, COLLADASchema.xsd, AppleScriptKit.sdef and
+apache_pb.svg from macOS; docbook.rng, comps_0.xml and the Doxygen
+index.xml and parser_8c.xml from the libxml2 2.15.4 source.
+
+#### Tag-shape cache (rejected, same day)
+
+Idea (Mison, Li et al., VLDB 2017): remember the bytes between a tag's
+values (` name='`) in 64 slots, and let a tag that repeats them skip the
+name scan, prefix split, special-name checks and duplicate check. Bar: 15%
+fewer instructions on the documents above. Instructions per document, best
+prototype against `0cd0f87da` (attrs12 and mixed are synthetic):
+
+| Document | Reader | DOM | Push (8 KiB) | Owned |
+|---|---:|---:|---:|---:|
+| api-meta | -2.50% | -2.14% | -2.00% | -2.08% |
+| collada-xsd | +0.25% | -0.17% | +1.96% | +0.06% |
+| docbook-rng | -1.84% | -0.18% | +3.10% | -1.85% |
+| doxy-code | -2.57% | -2.07% | -1.42% | -1.72% |
+| doxy-index | -3.75% | -3.74% | +0.94% | -3.24% |
+| packages | +3.54% | +1.80% | +2.73% | +2.47% |
+| sdef | -3.97% | -4.72% | -3.40% | -3.75% |
+| svg | -13.83% | -13.90% | -4.20% | -11.71% |
+| **Geometric mean** | -3.20% | -3.25% | -0.32% | -2.81% |
+| attrs12 | -37.65% | -37.39% | -32.10% | -29.76% |
+| mixed | +2.36% | +1.72% | +1.58% | +1.62% |
+
+Shapes do repeat, but real tags have few, short attributes (0.17 to 3.56 a
+tag): finding and comparing a shape costs about what the scan it replaces
+does. Only attribute-heavy input gains. A first version was slower on three
+documents (api-meta, packages, svg): its slot used the attribute count, which only the
+slice reader's DTD-free path has, and tags with prefixed or unusually
+spaced attributes were relearned every time. The table is the version with
+both fixed; it was not run through the test suite.
+
+#### Smaller borrowed-DOM nodes (same day)
+
+`Record` keeps its links, subtree end and input span in 32 bits; a first
+child is not stored (preorder: it follows its parent). Origins that are no
+32-bit input span (entity content, mixed text, everything in an input past
+4 GiB) go to a side table, so no input size limit was added; a node index
+past 32 bits is `LimitExceeded(Events)`. The public API is unchanged. A
+smaller layout was measured and rejected: 56-byte records with repeated
+names stored once and `kind()` built on every call.
+
+Baseline `0cd0f87da`; peak RSS in MB, best parse of 75 in ms (M1 Max):
+
+| Document | Peak before | Peak after | roxmltree | Parse before | after | Instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| api-meta | 48.19 | 35.08 | 27.82 | 20.96 | 19.68 | -0.38% |
+| collada-xsd | 8.04 | 6.16 | 4.95 | 1.41 | 1.41 | +3.40% |
+| docbook-rng | 7.85 | 6.05 | 5.00 | 1.44 | 1.44 | +2.08% |
+| doxy-code | 7.73 | 7.77 | 6.11 | 1.98 | 1.73 | -1.71% |
+| doxy-index | 11.57 | 8.96 | 7.32 | 3.43 | 3.66 | +5.83% |
+| packages | 11.04 | 7.90 | 6.21 | 3.04 | 2.52 | -4.34% |
+| sdef | 4.80 | 4.29 | 3.56 | 0.84 | 0.84 | +2.68% |
+| svg | 3.88 | 3.57 | 3.11 | 0.46 | 0.46 | +3.93% |
+
+Geometric means against the baseline (tree walk = names, text and attribute
+counts by recursion; XPath = `count(//*[@name])`), instructions:
+
+| Layout | Peak | Parse speed | Parse | Walk | Save | XPath |
+|---|---:|---:|---:|---:|---:|---:|
+| Kept | -18.40% | 1.04x | +1.39% | +4.11% | +0.26% | +1.97% |
+| 56 bytes | -29.43% | 1.07x | +1.53% | +29.62% | +3.83% | +15.21% |
+
+User time of the walk on four documents: kept 8-13% less, 56 bytes
+14-27% more. (The 56-byte peak and speed are from its first version,
+before its links were reworked for reads.) The kept layout parses at 0.75x
+roxmltree's speed, as before: node size is not that gap.
+
+#### Content after a DOCTYPE (same day)
+
+A DOCTYPE moves everything after it to the DTD content path. On six real
+documents, adding a DOCTYPE that declares nothing cost 17-29%
+instructions. `plain_token` (src/dtd_controller/content.rs) now reads the
+tokens that need nothing from the DTD as the plain loop does: a tag or
+text with no `&`, start tags only while no attribute list is declared and
+not under `RECOVER`. Everything else, every failed scan and every token
+over a ceiling goes to `scan` as before. Push also reuses each delivered
+attribute list, as the DTD-free stream already did.
+
+Baseline `3a67889cd`; instructions per document (12 runs less 4), geometric
+means of api-meta, sdef, collada-xsd, doxy-index, packages, docbook-rng:
+
+| Surface | With a DOCTYPE | Its extra cost before | after |
+|---|---:|---:|---:|
+| Reader | -13.69% | 21.72% | 5.04% |
+| Borrowed DOM | -11.68% | 20.42% | 6.20% |
+| Owned DOM | -10.14% | 17.27% | 5.36% |
+| Push | -20.32% | 29.29% | 2.90% |
+
+Best parse of 25 in ms (M1 Max), before / after / without the DOCTYPE:
+
+| Surface | api-meta | packages | docbook-rng |
+|---|---:|---:|---:|
+| Reader | 17.43 / 14.78 / 13.14 | 2.96 / 2.27 / 1.99 | 1.68 / 1.42 / 1.30 |
+| Borrowed DOM | 19.96 / 17.82 / 16.72 | 3.43 / 2.79 / 2.53 | 1.76 / 1.56 / 1.44 |
+| Owned DOM | 22.26 / 20.14 / 18.55 | 4.64 / 4.08 / 3.83 | 2.08 / 1.89 / 1.75 |
+| Push | 14.44 / 11.45 / 11.91 | 2.29 / 1.85 / 2.01 | 1.67 / 1.40 / 1.08 |
+
+DTD-free documents are unchanged; the `dtd*` fixtures move by
+-2% to +0.3% (push `dtd-attrs` -10%). Documents that declare attribute lists gain on text and
+end tags only. tests/internal/plain_tokens.rs compares events, origins and
+errors with the path on and off at every ceiling, for every frontend. One
+difference: a malformed tag with an `&` outside its values, at a
+`max_owned_bytes` too small to copy the tag's values, can report the syntax
+error where it reported the limit (it fails either way).
+
+### Allocation reuse, duplicate checks, event copies (2026-12-21, from `237f28771`)
+
+Instructions per document (difference of N- and 2N-document runs, minimum
+of 3, `/usr/bin/time -l`) of a parse-only driver linked against
+`237f28771` and this change; rustc 1.97.0, thin LTO, 1 CGU; Apple M1 Max at
+load average 8-50, so cycles are quoted only where measured back to back.
+Instruction counts were the deciding signal: every change is plain Rust
+with no target-specific code (checked to build for x86_64-unknown-linux-gnu).
+`attrs12` is 4,000 SVG-like `<path>` tags with 12 attributes each.
+
+Changes, all on paths shared by several frontends:
+
+- **Attribute lists returned to the slice reader.** Streams already gave a
+  delivered event's list back (`ParserState::recycle_attributes`); the
+  slice `Reader` did not, so the owned DOM and SAX, which copy the
+  attributes out, allocated and freed one list per element.
+  `Reader::recycle(&mut event)` hands the emptied list back.
+- **Duplicate-attribute check for 9..=128 attributes.** It allocated two
+  `Vec`s and sorted `(key, local, namespace)` tuples per tag. A stack
+  open-addressing table of `u8` indices (load <= 1/2, a multiplicative hash
+  of the namespace ID and the whole local name, 8 bytes a step) finds the
+  same result. The table is bounded, so an unkeyed hash's worst case stays
+  bounded (at most 128·127/2 comparisons). Pairwise comparison still wins
+  at 6 attributes (+4.6% / +6.8% with the table) and loses at 12 (+4.6% /
+  +6.4%), so `SMALL_ATTRIBUTES` stays 8. Above 128, sorting as before.
+- **Namespace bindings in streams.** Under `copies_names` each `xmlns` copied
+  its prefix and URI into fresh strings (the "left for namespaces" item of
+  the small-chunk series). `bind` now copies into strings kept from
+  unwound bindings (at most 32, each at most 256 bytes), charging
+  `max_owned_bytes` exactly as `Budget::copy` did, so limit acceptance is
+  unchanged.
+- **Namespace URI check.** `uri::has_scheme` (libxml2's `xmlParseURISafe`
+  warning check on every declaration) now runs over one 256-entry class
+  table, and the parser remembers the last URI (up to 64 bytes) and its
+  result. Both live in a lazily boxed `Declarations`: 56 bytes inline in
+  `ParserState` cost the tiny reader 1.4%.
+- **Event rewraps in the stream.** In `drive_chunk` (8 KiB push),
+  `parse_valid`'s `map_err` and the caller's `?` (`Try::branch`) each copied
+  the 88-byte `Result<Option<Event>>`, partly through overlapping
+  misaligned 4-byte loads of a just-stored value. One reload was 117 of the
+  158 `drive_chunk` samples, about 16% of push mixed. `match` removes both
+  copies: push mixed -4.3% instructions, -6% cycles (median of 5, back to
+  back). `drive_tokens` (small chunks) had the same `?`.
+- **Attribute lists sized once from the tag's end scan.** The slice reader
+  finds a start tag's end with `tag_close` (`memchr3` to a quote, `memchr`
+  to its partner) before parsing it, so it already passes every quoted
+  value. `tag_close_counting` returns that count with the end, and
+  `ParserState::expect_attributes` sizes a fresh list for it (exact, capped
+  at `EXPECTED_ATTRIBUTES` = 64). A list grown 4 -> 8 -> 16 had cost a
+  12-attribute tag two `realloc`s and copies of 80-byte attributes: an
+  exact lldb trace of one such tag went from 10,435 to 8,019 instructions,
+  2,257 of them allocator work. The borrowed DOM keeps the list, so it also
+  keeps no slack: peak RSS attrs12 9.13 -> 7.68 MB (-16%), flat 5.19 ->
+  4.21 MB (-19%). This is the measured form of the rejected "reserve per
+  `=`" below: that count was a second scan, this one is free. Streams
+  recycle their lists, so they need no count.
+- **`name_hash` without a loop.** The first and last 8 bytes of the local
+  name (fixed-size loads; names under 8 bytes fold bytewise) instead of an
+  8-byte-step fold over the whole name: attrs12 reader -2.8%, push -3.5%. A
+  variable-length `copy_from_slice` into a zeroed word was +4..+8% (it
+  calls `memcpy`).
+
+Combined, against `237f28771`, 20 documents (tiny: 200,000):
+
+| Fixture | DOM | Owned | Reader | Push 8 KiB | Buffered 8 KiB |
+|---|---:|---:|---:|---:|---:|
+| tiny | -0.12% | -0.05% | +0.13% | -1.62% | noise |
+| flat | +0.38% | -11.35% | +0.15% | -0.54% | +0.40% |
+| attributes (128/tag) | -15.95% | -15.19% | -16.86% | -15.06% | -13.69% |
+| attrs12 | -28.39% | -27.37% | -29.61% | -17.16% | -13.36% |
+| namespaces | -2.24% | -5.55% | -0.34% | -13.22% | -9.79% |
+| normalized | -0.35% | -7.04% | +0.17% | -1.54% | +0.52% |
+| unicode | -0.23% | -6.27% | +1.52% | -0.60% | +0.15% |
+| mixed | +1.42% | +0.51% | +1.40% | -3.03% | +0.67% |
+
+The tiny column is against the previous step of this change (the last two
+items), at 200,000 documents. Reader unicode's +1.5% is unexplained: exact
+traces of single tags of that fixture, allocator included, are 2,953
+instructions without the sizing and 2,868 with it, so neither the tag path
+nor the allocator accounts for it. Mixed (no attributes) is within
+the spread of repeated runs (+0.23..+1.4%).
+
+Small chunks: push namespaces/7 -9.99%, mixed/7 -1.20%, normalized/7
+-1.08%, buffered mixed/7 +0.08%. NOENT DTD rows: dom dtd-attrs -0.40%,
+push dtd -0.37%, owned dtd-refs +0.77% (within its run-to-run spread).
+Owned tiny's +1.18% (about 110 instructions) is the one recycle per
+23-byte document.
+
+Measured and not kept:
+
+| Change | Result |
+|---|---|
+| Borrowed DOM keeps exact-size lists (reader reuses its scratch list, the DOM gets an exact copy) | 160,000 two-attribute elements: peak RSS 115.6 -> 89.8 MB (-22%), but DOM instructions +1.7..+2.5%, tiny +9% |
+| The same copy moved element by element instead of `append` | flat +5.4% |
+| Fresh lists reserve exactly one slot | flat -2.9%, RSS -19%, but namespaces +13% (regrowth 1 -> 4) |
+| Fresh lists reserve one slot per `=` left in the tag (capped at 16) | attributes +6.5%, namespaces +2.8% (a second scan; the kept count comes free from `tag_close`) |
+| `tag_close` over 64-byte blocks of a quote/`>` bitmask (`[u8; 64]` compare flags folded 8 at a time by a multiply: about 1.2 instructions a byte with SSE2, AVX2 or NEON; safe Rust has no movemask) | attributes -2.5%, flat +1.7%, others ±0.6%: values in real tags are short, so `memchr` calls already skip them; a structural index pays off only for long tags |
+| Hash table from 5 attributes / pairwise up to 12 | +4.6..+6.8% (see above) |
+
+#### One attribute store per borrowed document
+
+`dom::NodeKind::Element` held an `Element` with its own `Vec`: one
+allocation per element with attributes. `Document` now keeps every
+attribute in one `Vec` in document order; a record holds its `u32` range,
+and the reader gets its emptied list back, so elements allocate nothing.
+This is a breaking API change: `NodeKind::Element` carries the `Name`,
+`Node::attributes()` is unchanged, and `Node::element()` returns a borrowed
+`Element` (what `Writer` events take) without copying.
+
+Against the previous step (counted sizing), and all of this change against
+`237f28771`; DOM instructions per document, then peak RSS:
+
+| Fixture | Store alone | Total | RSS `237f28771` | RSS sizing | RSS store |
+|---|---:|---:|---:|---:|---:|
+| tiny | +2.24% | +2.09% | | | |
+| flat | -9.70% | -9.54% | 5.14 MB | 4.21 MB | 4.21 MB |
+| attributes (128/tag) | -0.58% | -15.81% | 4.10 MB | 3.98 MB | 3.93 MB |
+| attrs3 | -7.65% | -6.91% | 6.54 MB | 6.19 MB | 6.13 MB |
+| attrs6 | -6.06% | -22.04% | 7.67 MB | 6.82 MB | 6.65 MB |
+| attrs12 | -3.30% | -30.80% | 9.11 MB | 7.68 MB | 7.45 MB |
+| namespaces | -3.93% | -6.45% | 5.28 MB | 4.73 MB | 4.77 MB |
+| normalized | -6.57% | -6.26% | 5.39 MB | 4.46 MB | 4.46 MB |
+| unicode | -5.96% | -6.79% | 5.28 MB | 4.39 MB | 4.41 MB |
+| mixed | +1.27% | +0.58% | 6.13 MB | 6.21 MB | 6.23 MB |
+| text | noise | noise | 2.70 MB | 2.75 MB | 2.77 MB |
+
+160,000 two-attribute elements: 115.54 -> 89.74 -> 89.55 MB. The memory
+came from the sizing; the store's gain is instructions.
+
+- The store must be reserved up front. Grown by doubling, it held the old
+  and new buffers at once: attrs12 9.50 MB, attrs6 8.70 MB.
+- The reserve is the `=` count, taken in one pass with the `<` count that
+  sizes the nodes (`escape::count_pair`), at most one per five input bytes
+  (` a=''`). One `memchr2` loop over both cost mixed +2.7%; `u8` counters
+  summed per 64-byte block cost text +18%; per-lane `u8` counters summed
+  every 255 blocks cost nothing measurable.
+- When the first list already holds the counted attributes it becomes the
+  store; allocating one anyway cost tiny +9%.
+
+Not attempted, with reasons:
+
+- `str` boundary checks on every token slice (`is_char_boundary`, about 5%
+  of DOM mixed/unicode samples) and `from_utf8` per buffered token: with
+  `forbid(unsafe_code)` they are the only safe ways to get a `&str`.
+- The DOM record size (`NodeKind` is public and inline in every record).
+
 ### Safe SIMD kernels (2026-10-26, from `bdb4788e0`)
 
 `#![forbid(unsafe_code)]` rules out `core::arch` intrinsics: calling a
