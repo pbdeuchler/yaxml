@@ -9,6 +9,7 @@ use super::parse::{
 };
 use super::tree::{self, Item, Navigate};
 use super::{Context, Error, ErrorKind, Limit, Node, Value};
+use crate::chars::is_blank;
 use crate::fallible::{TryPush, collected, copied};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -68,10 +69,6 @@ pub(crate) fn evaluate<T: Navigate>(
     let value = (eval.checked(Value::NodeSet(vec![node]))).and_then(|_| eval.expr(ast.root, focus));
     *budget -= eval.operations.min(*budget);
     value
-}
-
-fn is_blank(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
 pub(crate) fn truthy<Id>(value: &Value<Id>) -> bool {

@@ -113,17 +113,17 @@ impl DtdScanner {
             // Bytes that leave the state as it is are taken as one run.
             let run = self.run(&input[index..]);
             if run != 0 {
-                self.append_run(&input[index..index + run])?;
+                self.append(&input[index..index + run], true)?;
                 index += run;
-                continue;
             }
-            let byte = input[index];
-            if matches!(self.state, State::Whitespace) && !space(byte) {
+            // The run already located the next transition.
+            let Some(&byte) = input.get(index) else { break };
+            if matches!(self.state, State::Whitespace) {
                 self.ready = Some(ScanKind::Whitespace);
                 self.state = State::Between;
                 return Ok(index);
             }
-            self.append(byte)?;
+            self.append(&input[index..index + 1], false)?;
             self.consume(byte)?;
             index += 1;
             if self.ready.is_some() {
@@ -156,17 +156,13 @@ impl DtdScanner {
         }
     }
 
-    /// `append`s a run of bytes that `run` found leave the state as it is.
-    fn append_run(&mut self, run: &[u8]) -> Result<(), Error> {
-        // The first byte past either ceiling fails as `append` fails it.
+    /// Charge runs and transition bytes identically. Keep the accepted
+    /// prefix on failure, with work taking precedence when both limits bind.
+    #[inline(always)]
+    fn append(&mut self, bytes: &[u8], run_only: bool) -> Result<(), Error> {
         let work = self.max_work.saturating_sub(self.position);
         let unit = self.max_unit_bytes.saturating_sub(self.buffer.len());
-        if run.len() > work.min(unit) {
-            let fits = work.min(unit);
-            self.append_run(&run[..fits])?;
-            let byte = run[fits];
-            return self.append(byte);
-        }
+        let run = &bytes[..bytes.len().min(work).min(unit)];
         if self.buffer.len() + run.len() > self.buffer.capacity() {
             let needed = self.buffer.len() + run.len();
             let target = self
@@ -180,16 +176,26 @@ impl DtdScanner {
                 .try_reserve_exact(target - self.buffer.len())
                 .map_err(|_| self.error(ErrorKind::Allocation))?;
         }
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && (run_only || !run.is_empty()) {
             self.start = self.position;
         }
         self.buffer.extend_from_slice(run);
         self.position += run.len();
-        self.state = match self.state {
-            State::Comment(_) => State::Comment(0),
-            State::Instruction(_) => State::Instruction(false),
-            state => state,
-        };
+        if run_only {
+            self.state = match self.state {
+                State::Comment(_) => State::Comment(0),
+                State::Instruction(_) => State::Instruction(false),
+                state => state,
+            };
+        }
+        if run.len() != bytes.len() {
+            let limit = if work <= unit {
+                Limit::EntityExpansion
+            } else {
+                Limit::TokenBytes
+            };
+            return Err(self.error(ErrorKind::LimitExceeded(limit)));
+        }
         Ok(())
     }
 
@@ -217,49 +223,13 @@ impl DtdScanner {
         Error::new(kind, self.position)
     }
 
-    fn append(&mut self, byte: u8) -> Result<(), Error> {
-        let next = self
-            .position
-            .checked_add(1)
-            .filter(|position| *position <= self.max_work)
-            .ok_or_else(|| self.error(ErrorKind::LimitExceeded(Limit::EntityExpansion)))?;
-        let needed = self
-            .buffer
-            .len()
-            .checked_add(1)
-            .filter(|length| *length <= self.max_unit_bytes)
-            .ok_or_else(|| self.error(ErrorKind::LimitExceeded(Limit::TokenBytes)))?;
-        if needed > self.buffer.capacity() {
-            let target = self
-                .buffer
-                .capacity()
-                .saturating_mul(2)
-                .max(64)
-                .max(needed)
-                .min(self.max_unit_bytes);
-            self.buffer
-                .try_reserve_exact(target - self.buffer.len())
-                .map_err(|_| self.error(ErrorKind::Allocation))?;
-        }
-        if self.buffer.is_empty() {
-            self.start = self.position;
-        }
-        self.buffer.push(byte);
-        self.position = next;
-        Ok(())
-    }
-
     fn consume(&mut self, byte: u8) -> Result<(), Error> {
         self.state = match self.state {
             State::Header(Some(quote)) if byte == quote => State::Header(None),
             State::Header(Some(quote)) => State::Header(Some(quote)),
             State::Header(None) => match byte {
                 b'\'' | b'"' => State::Header(Some(byte)),
-                b'[' => {
-                    self.mark(ScanKind::Header)?;
-                    State::Between
-                }
-                b'>' => {
+                b'[' | b'>' => {
                     self.mark(ScanKind::Header)?;
                     State::Between
                 }

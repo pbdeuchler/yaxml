@@ -108,6 +108,12 @@ impl TextCoordinator {
             _ => None,
         }
     }
+    /// No reference, prefix or end-of-input action can publish a token
+    /// until more bytes arrive. A saved `<` alone cannot do so either.
+    pub(crate) fn needs_input(&self) -> bool {
+        matches!(self.pending, Pending::Scanning) && !self.finalizing
+    }
+
     /// Resumes an idle coordinator at `position`, past UTF-8 input read in
     /// place.
     pub(crate) fn resume_at(&mut self, position: usize) {
@@ -377,7 +383,9 @@ fn validate_input(work: &mut Work, tokenizer: &Tokenizer) -> Result<(), Error> {
     }
     let raw = std::str::from_utf8(bytes)
         .map_err(|e| Error::new(ErrorKind::InvalidUtf8, span.source.start + e.valid_up_to()))?;
-    if let Some(offset) = invalid_char(raw) {
+    if !tokenizer.screened()
+        && let Some(offset) = invalid_char(raw)
+    {
         return Err(span.map_error(
             raw,
             Error::new(ErrorKind::InvalidCharacter, span.decoded.start + offset),

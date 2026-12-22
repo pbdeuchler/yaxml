@@ -843,3 +843,53 @@ fn dtd_text_consumes_its_terminating_reference_and_stops_after_entity_errors() {
         }
     }
 }
+
+#[test]
+fn dtd_windows_agree_with_bytewise_delivery_including_lookahead_and_errors() {
+    for body in [
+        "<p:a p:v='1'>α&amp;β&e;after</p:a><t/>",
+        "<p:a xmlns:p='urn:b' p:v='1'><!-- hi -->t&lt;x</p:a><p:x/>",
+        "abc&e;def&#10;ghi<q/>",
+        "abc&unknown;def<q/>",
+        "é<q a='x\u{1}'/>",
+        "<a p:v='1' p:v='2'/>",
+    ] {
+        let input = format!(
+            "<!DOCTYPE r [<!ENTITY e 'value<s/>more'>]><r xmlns:p='urn:a'>{body}<longer_element to_keep_the_window_open='yes'/></r>"
+        );
+        for limits in [
+            Limits::DEFAULT,
+            Limits::DEFAULT.max_owned_bytes(60),
+            Limits::DEFAULT.max_token_bytes(24),
+            Limits::DEFAULT.max_events(6),
+        ] {
+            let trace = |capacity, boundary| {
+                let mut reader = BufferedReader::with_limits(
+                    Window::new(input.as_bytes(), capacity, boundary),
+                    limits,
+                );
+                let mut out = Vec::new();
+                loop {
+                    let result = reader.read_event();
+                    let more = matches!(result, Ok(Some(_)));
+                    let event = format!("{result:?}");
+                    drop(result);
+                    assert_eq!(reader.position(), reader.get_ref().offset);
+                    out.push((event, reader.position(), reader.errors().to_vec()));
+                    if !more {
+                        break;
+                    }
+                }
+                out
+            };
+            let expected = trace(1, 0);
+            for boundary in 0..input.len() {
+                assert_eq!(
+                    trace(input.len(), boundary),
+                    expected,
+                    "{body:?} {limits:?} {boundary}"
+                );
+            }
+        }
+    }
+}

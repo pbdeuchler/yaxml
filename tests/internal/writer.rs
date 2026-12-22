@@ -65,8 +65,8 @@ fn escaping_preserves_logical_values_and_bounds_expansion() {
         ("&<>\r\n\t\"", true, "&amp;&lt;>&#13;&#10;&#9;&quot;"),
     ] {
         let mut actual = buffer(expected.len());
-        actual.escaped(value, attribute).unwrap();
-        assert_eq!(actual.text, expected);
+        let direct = actual.escaped(value, attribute).unwrap();
+        assert_eq!(direct.unwrap_or(&actual.text), expected);
         if !expected.is_empty() {
             let mut short = buffer(expected.len() - 1);
             assert_eq!(
@@ -249,5 +249,248 @@ fn complete_document_flush_failure_and_panic_stay_terminal() {
         let sink = writer.into_inner();
         assert_eq!(sink.bytes, b"<r/>");
         assert_eq!(sink.flushes, 1);
+    }
+}
+
+/// Compare the direct state transitions to the full encoded-token parser.
+/// Even a rejected event has a precise prospective output offset.
+fn compare_reparse(events: &[Event<'_>], limits: WriterLimits) {
+    let make = || Writer::with_limits(Vec::new(), limits);
+    let (mut actual, mut oracle) = (make(), make());
+    // Exercise the independent, copying parser including its original
+    // per-name URI charges and allocation order.
+    oracle.state.stop_lending();
+    for event in events {
+        oracle.reset_buffer();
+        let expected = oracle.encode_event(event).and_then(|encoded| {
+            let kind = match encoded {
+                Encoded::Buffered(kind, _) => kind,
+                Encoded::Text(text) => {
+                    oracle.buffer.push(text)?;
+                    TokenKind::Text
+                }
+            };
+            oracle.validate_characters(&oracle.buffer.text)?;
+            let raw = &oracle.buffer.text;
+            let start = oracle.position;
+            let kept = oracle.state.errors().len();
+            let parsed = oracle.state.process_token(
+                kind,
+                raw,
+                start..start + raw.len(),
+                |raw, offset, budget| budget.copy(raw, offset),
+            )?;
+            check_event(event, parsed.as_ref(), start).map_err(|error| {
+                oracle.state.errors()[kept..]
+                    .iter()
+                    .copied()
+                    .find(|e| e.kind == ErrorKind::Namespace)
+                    .unwrap_or(error)
+            })
+        });
+        let result = actual.prepare(event);
+        assert_eq!(result.map(drop), expected, "{event:?} {limits:?}");
+        if expected.is_err() {
+            return;
+        }
+        assert_eq!(actual.state.headroom(), oracle.state.headroom());
+        assert_eq!(actual.state.errors(), oracle.state.errors());
+        let output = result.unwrap().unwrap_or(&actual.buffer.text);
+        assert_eq!(output, oracle.buffer.text);
+        actual.position += output.len();
+        oracle.position += oracle.buffer.text.len();
+    }
+    assert_eq!(
+        actual.state.validate_finish(actual.position()),
+        oracle.state.validate_finish(oracle.position())
+    );
+}
+
+#[test]
+fn direct_validation_matches_reparsing_at_every_budget_boundary() {
+    for input in [
+        "<r a='&amp;' b='q' c='&quot;&#9;'><child/>é&amp;]]&gt;&#13;</r>",
+        "<r><é a='&#10;'/><n a='x' b='y'>x</n></r>",
+        "<r><a xmlns='urn:a'><b a='v'/></a><b/></r>",
+        "<r xmlns:p='urn:x'><p:s p:a='v'>text</p:s></r>",
+        "<r xml:id='test'>a<!-- c --><![CDATA[b]]>c</r>",
+    ] {
+        let mut reader = crate::Reader::new(input.as_bytes()).unwrap();
+        let mut events = vec![Event::Text(Cow::Borrowed(" \r\n"))];
+        while let Some(event) = reader.read_event().unwrap() {
+            events.push(event);
+            events.push(Event::Text(Cow::Borrowed("")));
+        }
+        let limits = WriterLimits::DEFAULT;
+        for n in 0..=input.len() + 16 {
+            compare_reparse(&events, limits.max_owned_bytes(n));
+            compare_reparse(&events, limits.max_output_bytes(n));
+            compare_reparse(&events, limits.max_token_bytes(n));
+        }
+        for n in 0..=events.len() {
+            compare_reparse(&events, limits.max_events(n));
+            compare_reparse(&events, limits.max_attributes(n));
+            compare_reparse(&events, limits.max_depth(n));
+        }
+    }
+}
+
+#[test]
+fn direct_validation_rejects_forged_metadata_duplicates_and_invalid_characters() {
+    let name = |key| Name::new(key, None).unwrap();
+    let start = || {
+        Event::Start(Element {
+            name: name("r"),
+            attributes: Default::default(),
+        })
+    };
+    let attribute = crate::Attribute {
+        name: name("a"),
+        value: Cow::Borrowed("&"),
+    };
+    for bad in [
+        Event::End(Name::new("r", Some(Cow::Borrowed("urn:wrong"))).unwrap()),
+        Event::End(name("s")),
+        Event::Text(Cow::Borrowed("a&\u{0}")),
+        Event::Text(Cow::Borrowed("a\u{ffff}")),
+        Event::Empty(Element {
+            name: name("a"),
+            attributes: vec![attribute.clone(), attribute.clone()].into(),
+        }),
+        Event::Empty(Element {
+            name: name("a"),
+            attributes: vec![crate::Attribute {
+                name: Name::new("a", Some(Cow::Borrowed(""))).unwrap(),
+                value: Cow::Borrowed("v"),
+            }]
+            .into(),
+        }),
+    ] {
+        let mut writer = Writer::new(Vec::new());
+        writer.write_event(&start()).unwrap();
+        assert!(matches!(writer.write_event(&bad), Err(WriteError::Xml(_))));
+        assert_eq!(writer.into_inner(), b"<r>");
+        compare_reparse(&[start(), bad], WriterLimits::DEFAULT);
+    }
+}
+
+#[test]
+fn byte_escape_matches_scalar_spelling_across_blocks() {
+    let input: String = (0..=127)
+        .map(char::from)
+        .chain("é中🙂\u{fffe}".chars())
+        .collect();
+    for attribute in [false, true] {
+        for pad in 0..=33 {
+            let text = format!("{}{input}&&<>\r\n\"'{}", "x".repeat(pad), "界".repeat(80));
+            let mut expected = String::new();
+            for c in text.chars() {
+                match c {
+                    '&' => expected.push_str("&amp;"),
+                    '<' => expected.push_str("&lt;"),
+                    '>' if !attribute => expected.push_str("&gt;"),
+                    '"' if attribute => expected.push_str("&quot;"),
+                    '\r' => expected.push_str("&#13;"),
+                    '\n' if attribute => expected.push_str("&#10;"),
+                    '\t' if attribute => expected.push_str("&#9;"),
+                    _ => expected.push(c),
+                }
+            }
+            let mut out = buffer(expected.len());
+            let direct = out.escaped(&text, attribute).unwrap();
+            assert_eq!(direct.unwrap_or(&out.text), expected);
+        }
+    }
+}
+
+#[test]
+fn lent_writer_bindings_match_copied_uri_costs_and_failure_offsets() {
+    let bindings: String = (0..20).map(|i| format!(" xmlns:p{i}='urn:{i}'")).collect();
+    for input in [
+        "<r xmlns='urn:one'><x xmlns='urn:two'><i xmlns=''/></x><y/></r>".to_owned(),
+        "<p:r xmlns:p='urn:a&amp;b'><p:x p:v='&quot;'/><p:x xmlns:p='urn:next' p:v='q'>text</p:x></p:r>".to_owned(),
+        format!("<r{bindings}><p0:a p1:k='&amp;'><p19:b xmlns:p0='urn:other' p0:z='v'/></p0:a></r>"),
+    ] {
+        let mut reader=crate::Reader::new(input.as_bytes()).unwrap();
+        let mut events=Vec::new();
+        while let Some(event)=reader.read_event().unwrap() {events.push(event);}
+        for n in 0..=input.len()*2 {
+            compare_reparse(&events, WriterLimits::DEFAULT.max_owned_bytes(n));
+        }
+        let mut forged = events;
+        let Some(Event::Empty(element)) = forged.iter_mut().find(|e|matches!(e,Event::Empty(_))) else {unreachable!()};
+        element.name.set_namespace(Some(Cow::Borrowed("urn:forged")));
+        compare_reparse(&forged, WriterLimits::DEFAULT);
+        let mut writer=Writer::new(Vec::new());
+        for event in &forged {
+            let start=writer.position();
+            if matches!(event,Event::Empty(_)) {
+                assert!(matches!(writer.write_event(event),Err(WriteError::Xml(Error{kind:ErrorKind::Namespace,..}))));
+                assert_eq!(writer.into_inner().len(),start);
+                break;
+            }
+            writer.write_event(event).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unchanged_text_borrows_output_but_still_validates_before_writing() {
+    let mut writer = Writer::new(Vec::new());
+    writer
+        .write_event(&Event::Start(Element {
+            name: Name::new("r", None).unwrap(),
+            attributes: Default::default(),
+        }))
+        .unwrap();
+    let capacity = writer.buffer.text.capacity();
+    let text = "é🌳\t\n".repeat(1024);
+    writer
+        .write_event(&Event::Text(Cow::Borrowed(&text)))
+        .unwrap();
+    assert_eq!(writer.buffer.text.capacity(), capacity);
+    let bad = format!("{text}\u{ffff}");
+    assert!(
+        matches!(writer.write_event(&Event::Text(Cow::Borrowed(&bad))), Err(WriteError::Xml(Error{kind:ErrorKind::InvalidCharacter, offset})) if offset == 3 + 2 * text.len())
+    );
+    assert_eq!(writer.into_inner(), format!("<r>{text}").as_bytes());
+}
+
+#[test]
+fn checked_leaf_output_preserves_charges_reserved_targets_and_phase_errors() {
+    let root = || {
+        Event::Start(Element {
+            name: Name::new("r", None).unwrap(),
+            attributes: Default::default(),
+        })
+    };
+    for leaf in [
+        Event::Cdata(Cow::Borrowed("abc")),
+        Event::Cdata(Cow::Borrowed("a\rb")),
+        Event::Comment(Cow::Borrowed("a-b")),
+        Event::Comment(Cow::Borrowed("a\rb")),
+        Event::Comment(Cow::Borrowed("bad-")),
+        Event::Cdata(Cow::Borrowed("]]>")),
+    ]
+    .into_iter()
+    .chain(
+        ["ok", "a b", "xml", "XMLabc", "oasis-xml-catalog", "é"]
+            .into_iter()
+            .flat_map(|target| {
+                ["", "a\rb", "data", "?>"].map(|data| Event::ProcessingInstruction {
+                    target: Cow::Borrowed(target),
+                    data: Cow::Borrowed(data),
+                })
+            }),
+    ) {
+        let events = [root(), leaf];
+        for limits in [
+            WriterLimits::DEFAULT,
+            WriterLimits::DEFAULT.max_owned_bytes(2),
+            WriterLimits::DEFAULT.max_events(1),
+        ] {
+            compare_reparse(&events[1..], limits);
+            compare_reparse(&events, limits);
+        }
     }
 }

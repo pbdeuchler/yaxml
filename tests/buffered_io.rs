@@ -478,3 +478,43 @@ fn syntax_failure_stops_io_and_preserves_the_unread_suffix() {
         assert_eq!(&source.bytes[source.offset..], b"DO-NOT-CONSUME");
     }
 }
+
+#[test]
+fn interrupted_reads_and_quotas_survive_the_doctype_handoff() {
+    let input = b"<?p?><!DOCTYPE r [<!ELEMENT r EMPTY>]><r/>";
+    for capacity in [1, 9, input.len()] {
+        for quota in 0..=input.len() {
+            let (source, trace) = Source::new(
+                input.to_vec(),
+                capacity,
+                Faults {
+                    interrupt: true,
+                    ..Faults::default()
+                },
+            );
+            let mut reader =
+                BufferedReader::with_limits(source, Limits::default().max_input_bytes(quota));
+            let mut events = 0;
+            let terminal = loop {
+                match reader.read_event() {
+                    Ok(Some(_)) => events += 1,
+                    Ok(None) => break None,
+                    Err(error) => break Some(xml(error)),
+                }
+            };
+            assert_eq!(trace.borrow().consumed, quota);
+            assert_eq!(reader.position(), quota);
+            let before = trace.borrow().clone();
+            if quota == input.len() {
+                assert_eq!(events, 3);
+                assert!(terminal.is_none());
+                assert!(reader.read_event().unwrap().is_none());
+            } else {
+                let error = terminal.unwrap();
+                assert_eq!(error.kind, ErrorKind::LimitExceeded(Limit::InputBytes));
+                assert_eq!(xml(reader.read_event().unwrap_err()), error);
+            }
+            assert_eq!(*trace.borrow(), before);
+        }
+    }
+}

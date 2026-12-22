@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use super::pattern::is_whitespace;
 use super::{Limits, RNG_NS, SchemaCode, SchemaError};
+use crate::chars::is_blank as is_space;
 use crate::fallible::TryPush;
 use crate::xpath::tree::{Item, Navigate, QName, XML_NAMESPACE, attributes, namespaces};
 use crate::{OwnedDocument, Request, Resolver, ResourceKind, Uri};
@@ -528,10 +529,6 @@ impl<'l> Loader<'l> {
             ..grammar
         })
     }
-}
-
-fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 fn rng(item: Item<'_>) -> Option<QName<'_>> {

@@ -708,3 +708,54 @@ fn node_reservation_follows_markup_not_length() {
         assert!(document.nodes.capacity() <= (1 + expected).max(nodes) * 2);
     }
 }
+
+#[cfg(feature = "xinclude")]
+#[test]
+fn copied_tree_keeps_its_declaration_and_rebinds_ids_to_the_new_document() {
+    let source = OwnedDocument::parse("<?xml version='1.0'?><root xml:id='one'/>").unwrap();
+    let mut copy = TreeBuilder::new(Limits::DEFAULT, source.declaration()).unwrap();
+    let mut reader = Reader::new(b"<root xml:id='one'/>").unwrap();
+    let event = reader.read_event().unwrap().unwrap();
+    let root = copy.append(TreeBuilder::ROOT, event, &[0]).unwrap();
+    copy.close(root);
+    let copy = copy.finish(None).unwrap();
+    assert_eq!(copy.declaration(), source.declaration());
+    assert_eq!(
+        copy.element_by_id("one").unwrap().id(),
+        copy.root_element().id()
+    );
+    assert!(copy.node(source.root_element().id()).is_none());
+    assert!(copy.element_by_id("absent").is_none());
+
+    let empty = TreeBuilder::new(Limits::DEFAULT, None).unwrap();
+    assert_eq!(empty.finish(None).unwrap_err().kind, ErrorKind::MissingRoot);
+}
+
+#[test]
+fn owned_doctype_pool_preserves_optional_fields_and_byte_limits() {
+    let doctype = Doctype {
+        name: "r",
+        public_id: Some("p"),
+        system_id: Some("test"),
+        internal_subset: Some("<!--x-->"),
+    };
+    // Pool growth charges each replacement buffer (1 + 2 + 6 + 14).
+    for max in [0, 1, 3, 9, 22, 23] {
+        let mut budget = Budget::new(Limits::DEFAULT.max_owned_bytes(max));
+        let mut pool = Pool::default();
+        match pool.doctype(doctype, 17, &mut budget) {
+            Ok(Content::DocumentType(stored)) => {
+                assert_eq!(max, 23);
+                assert_eq!(stored.view(&pool.0), doctype);
+            }
+            Ok(_) => panic!("unexpected content"),
+            Err(error) => {
+                assert!(max < 23);
+                assert_eq!(
+                    error,
+                    Error::new(ErrorKind::LimitExceeded(Limit::OwnedBytes), 17)
+                );
+            }
+        }
+    }
+}

@@ -408,30 +408,56 @@ fn declaration_prefix<'a>(name: &'a Name<'_>) -> Option<Option<&'a str>> {
     (name.namespace() == Some(XMLNS)).then(|| name.prefix().map(|_| name.local()))
 }
 
-fn lookup<'a, A: Allocator>(
-    document: &'a OwnedDocument<A>,
-    parent: Option<usize>,
-    prefix: Option<&'a str>,
+fn local_bindings<'a>(
     local: &'a [LocalBinding<'a>],
     generated: &'a [GeneratedBinding],
+) -> impl Iterator<Item = LocalBinding<'a>> {
+    local
+        .iter()
+        .copied()
+        .chain(generated.iter().map(|binding| LocalBinding {
+            prefix: binding.prefix.as_deref(),
+            uri: &binding.uri,
+        }))
+}
+
+fn lookup_local<'a>(
+    local: &'a [LocalBinding<'a>],
+    generated: &'a [GeneratedBinding],
+    prefix: Option<&str>,
     work: &mut Work,
 ) -> Result<Option<&'a str>, EditError> {
-    for binding in local {
+    for binding in local_bindings(local, generated) {
         work.charge(1)?;
-        let candidate = binding.prefix.unwrap_or("");
-        let wanted = prefix.unwrap_or("");
-        if work.compare(candidate, wanted)? {
+        if work.compare(binding.prefix.unwrap_or(""), prefix.unwrap_or(""))? {
             return Ok(Some(binding.uri));
         }
     }
-    for binding in generated {
-        work.charge(1)?;
-        let candidate = binding.prefix.as_deref().unwrap_or("");
-        let wanted = prefix.unwrap_or("");
-        if work.compare(candidate, wanted)? {
-            return Ok(Some(&binding.uri));
-        }
+    Ok(None)
+}
+
+/// Binding a prefix checks for a local conflict before resolving scope.
+/// Both steps charge local probes. Reuse a miss without rescanning names.
+fn check_local<'a>(
+    local: &'a [LocalBinding<'a>],
+    generated: &'a [GeneratedBinding],
+    prefix: Option<&str>,
+    work: &mut Work,
+) -> Result<Option<&'a str>, EditError> {
+    let before = work.used;
+    let found = lookup_local(local, generated, prefix, work)?;
+    if found.is_none() {
+        work.charge(work.used - before)?;
     }
+    Ok(found)
+}
+
+fn search_ancestors<'a, A: Allocator, T>(
+    document: &'a OwnedDocument<A>,
+    parent: Option<usize>,
+    work: &mut Work,
+    mut visit: impl FnMut(Option<&str>, &'a str, &mut Work) -> Result<Option<T>, EditError>,
+) -> Result<Option<T>, EditError> {
     let mut current = parent;
     while let Some(index) = current {
         let record = &document.nodes[index];
@@ -447,9 +473,12 @@ fn lookup<'a, A: Allocator>(
                 continue;
             };
             work.charge(1)?;
-            if work.compare(candidate_prefix.unwrap_or(""), prefix.unwrap_or(""))? {
-                let uri = &document.pool.0[attribute.value.clone()];
-                return Ok(Some(uri));
+            if let Some(found) = visit(
+                candidate_prefix,
+                &document.pool.0[attribute.value.clone()],
+                work,
+            )? {
+                return Ok(Some(found));
             }
         }
         current = record.parent.get().map(|node| node.index());
@@ -457,35 +486,31 @@ fn lookup<'a, A: Allocator>(
     Ok(None)
 }
 
-fn lookup_explicit<'a>(
-    local: &'a [LocalBinding<'a>],
+fn inherited_uri<'a, A: Allocator>(
+    document: &'a OwnedDocument<A>,
+    parent: Option<usize>,
     prefix: Option<&str>,
     work: &mut Work,
 ) -> Result<Option<&'a str>, EditError> {
-    for binding in local {
-        work.charge(1)?;
-        if work.compare(binding.prefix.unwrap_or(""), prefix.unwrap_or(""))? {
-            return Ok(Some(binding.uri));
-        }
-    }
-    Ok(None)
+    search_ancestors(document, parent, work, |candidate, uri, work| {
+        Ok(work
+            .compare(candidate.unwrap_or(""), prefix.unwrap_or(""))?
+            .then_some(uri))
+    })
 }
 
-fn lookup_generated<'a>(
+fn lookup<'a, A: Allocator>(
+    document: &'a OwnedDocument<A>,
+    parent: Option<usize>,
+    prefix: Option<&'a str>,
+    local: &'a [LocalBinding<'a>],
     generated: &'a [GeneratedBinding],
-    prefix: Option<&str>,
     work: &mut Work,
 ) -> Result<Option<&'a str>, EditError> {
-    for binding in generated {
-        work.charge(1)?;
-        if work.compare(
-            binding.prefix.as_deref().unwrap_or(""),
-            prefix.unwrap_or(""),
-        )? {
-            return Ok(Some(&binding.uri));
-        }
+    match lookup_local(local, generated, prefix, work)? {
+        Some(uri) => Ok(Some(uri)),
+        None => inherited_uri(document, parent, prefix, work),
     }
-    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,19 +526,13 @@ fn ensure_binding<A: Allocator>(
     supplied_items: usize,
     max_attributes: usize,
 ) -> Result<(), EditError> {
-    if let Some(current) = lookup_explicit(local, prefix, work)? {
+    if let Some(current) = check_local(local, generated, prefix, work)? {
         if work.compare(current, uri)? {
             return Ok(());
         }
         return Err(namespace_error(error_location));
     }
-    if let Some(current) = lookup_generated(generated, prefix, work)? {
-        if work.compare(current, uri)? {
-            return Ok(());
-        }
-        return Err(namespace_error(error_location));
-    }
-    if let Some(current) = lookup(document, parent, prefix, local, generated, work)? {
+    if let Some(current) = inherited_uri(document, parent, prefix, work)? {
         // An exact prefix rebinds the inherited one; a generated prefix
         // was chosen unbound.
         if work.compare(current, uri)? {
@@ -528,20 +547,6 @@ fn ensure_binding<A: Allocator>(
         uri: clone_string(uri)?,
     });
     Ok(())
-}
-
-fn declaration_exists(
-    local: &[LocalBinding<'_>],
-    prefix: Option<&str>,
-    work: &mut Work,
-) -> Result<bool, EditError> {
-    for binding in local {
-        work.charge(1)?;
-        if work.compare(binding.prefix.unwrap_or(""), prefix.unwrap_or(""))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn exact_prefix_reserved(
@@ -614,12 +619,11 @@ fn generated_prefix_available<A: Allocator>(
     work: &mut Work,
 ) -> Result<bool, EditError> {
     if exact_prefix_reserved(spec, prefix, work)?
-        || declaration_exists(local, Some(prefix), work)?
-        || lookup_generated(generated, Some(prefix), work)?.is_some()
+        || check_local(local, generated, Some(prefix), work)?.is_some()
     {
         return Ok(false);
     }
-    Ok(lookup(document, parent, Some(prefix), local, generated, work)?.is_none())
+    Ok(inherited_uri(document, parent, Some(prefix), work)?.is_none())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,7 +679,7 @@ fn find_matching_prefix<'a, A: Allocator>(
     limits: EditLimits,
     error_location: EditLocation,
 ) -> Result<Option<String>, EditError> {
-    for binding in local {
+    for binding in local_bindings(local, generated) {
         work.charge(1)?;
         if binding.prefix.is_none() && !include_default {
             continue;
@@ -690,57 +694,20 @@ fn find_matching_prefix<'a, A: Allocator>(
                 .transpose();
         }
     }
-    for binding in generated {
-        work.charge(1)?;
-        if binding.prefix.is_none() && !include_default {
-            continue;
-        }
-        if work.compare(&binding.uri, uri)?
-            && (binding.prefix.is_none()
-                || exact_prefix_is_compatible(
-                    spec,
-                    binding.prefix.as_deref().unwrap_or(""),
-                    uri,
-                    work,
-                )?)
+    search_ancestors(document, parent, work, |prefix, _, work| {
+        if (include_default || prefix.is_some())
+            && let Some(effective) = lookup(document, parent, prefix, local, generated, work)?
+            && work.compare(effective, uri)?
+            && exact_prefix_is_compatible(spec, prefix.unwrap_or(""), uri, work)?
         {
-            return binding
-                .prefix
-                .as_deref()
-                .map(|prefix| selected_prefix(prefix, limits, work, error_location))
-                .transpose();
+            return prefix
+                .map(|value| selected_prefix(value, limits, work, error_location))
+                .transpose()
+                .map(Some);
         }
-    }
-    let mut current = parent;
-    while let Some(index) = current {
-        let record = &document.nodes[index];
-        let Content::Element { attributes, .. } = &record.content else {
-            break;
-        };
-        work.charge(1)?;
-        for attribute_index in attributes.clone() {
-            work.charge(1)?;
-            let attribute = &document.attributes[attribute_index];
-            let name = attribute.name.view(&document.pool.0);
-            let Some(prefix) = declaration_prefix(&name) else {
-                continue;
-            };
-            work.charge(1)?;
-            if prefix.is_none() && !include_default {
-                continue;
-            }
-            if let Some(effective) = lookup(document, parent, prefix, local, generated, work)?
-                && work.compare(effective, uri)?
-                && exact_prefix_is_compatible(spec, prefix.unwrap_or(""), uri, work)?
-            {
-                return prefix
-                    .map(|value| selected_prefix(value, limits, work, error_location))
-                    .transpose();
-            }
-        }
-        current = record.parent.get().map(|node| node.index());
-    }
-    Ok(None)
+        Ok(None)
+    })
+    .map(Option::flatten)
 }
 
 fn selected_prefix(
@@ -926,7 +893,7 @@ fn resolve_name<A: Allocator>(
     let prefix = match (name.prefix, namespace) {
         (PrefixPolicy::Exact(None) | PrefixPolicy::Automatic, None) => {
             if is_element {
-                let explicit_default = declaration_exists(local, None, work)?;
+                let explicit_default = lookup_local(local, &[], None, work)?.is_some();
                 if let Some(current) = lookup(document, parent, None, local, generated, work)?
                     && !work.compare(current, "")?
                 {
@@ -1003,7 +970,7 @@ fn resolve_name<A: Allocator>(
                 {
                     return make_name(scratch, name.local, namespace, None, scratch_limit);
                 }
-                if is_element && !declaration_exists(local, None, work)? {
+                if is_element && lookup_local(local, &[], None, work)?.is_none() {
                     ensure_binding(
                         document,
                         parent,
@@ -1133,17 +1100,14 @@ fn stage<A: Allocator>(
                 prefix: declaration.prefix,
                 uri: declaration.uri,
             };
-            for previous in &local {
-                work.charge(1)?;
-                if work.compare(previous.prefix.unwrap_or(""), binding.prefix.unwrap_or(""))? {
-                    return Err(located_item(
-                        EditErrorKind::DuplicateAttribute,
-                        index,
-                        true,
-                        None,
-                        None,
-                    ));
-                }
+            if lookup_local(&local, &[], binding.prefix, &mut work)?.is_some() {
+                return Err(located_item(
+                    EditErrorKind::DuplicateAttribute,
+                    index,
+                    true,
+                    None,
+                    None,
+                ));
             }
             local.push(binding);
         }

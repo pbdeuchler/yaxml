@@ -164,9 +164,19 @@ impl Tokenizer {
     /// counted in the positions is replayed from constant lookahead storage.
     #[inline(always)]
     pub(crate) fn advance(&mut self, input: &[u8]) -> Result<usize, Error> {
+        // A fragmented text run can arrive one byte at a time. The
+        // delimiter and a pending '<' still require the full state machine.
+        if let [byte] = input
+            && *byte != b'<'
+            && matches!(self.scan, Scan::Text)
+            && self.lookahead.is_none()
+        {
+            self.extend(input)?;
+            return Ok(1);
+        }
         // Short inputs rarely hold a whole token; scanning them once is cheaper.
         if input.len() >= ADOPT_WINDOW
-            && let Some(consumed) = self.adopt(input)?
+            && let Some(consumed) = self.adopt::<false>(input)?
         {
             return Ok(consumed);
         }
@@ -176,12 +186,19 @@ impl Tokenizer {
 
     /// Copies a token that is complete in `input` in one step, with the
     /// same span, counters and lookahead the byte-wise scan would produce.
-    fn adopt(&mut self, input: &[u8]) -> Result<Option<usize>, Error> {
+    #[inline(never)]
+    fn adopt<const REFERENCES: bool>(&mut self, input: &[u8]) -> Result<Option<usize>, Error> {
         let Some((next, replay)) = self.idle_utf8() else {
             return Ok(None);
         };
         let found = if replay {
             markup_after_lt(input).map(|(kind, used)| (kind, used, used + 1))
+        } else if REFERENCES && !input.starts_with(b"<") {
+            // In DTD content an ampersand in text transfers control to
+            // the reference coordinator, even before the next '<'.
+            memchr2(b'<', b'&', input)
+                .filter(|&i| input[i] == b'<')
+                .map(|i| (TokenKind::Text, i, i))
         } else {
             complete_token(input).map(|(kind, used)| (kind, used, used))
         };
@@ -344,16 +361,11 @@ impl Tokenizer {
                 _ => Scan::Tag { quote: None },
             });
         }
-        let (family, kind, marker): (&[u8], _, _) = match self
+        let third = self
             .buffer
             .get(2)
-            .unwrap_or_else(|| &input[2 - self.buffer.len()])
-        {
-            b'-' => (b"<!--", TokenKind::Comment, b'-'),
-            b'[' => (b"<![CDATA[", TokenKind::Cdata, b']'),
-            b'D' => (b"<!DOCTYPE", TokenKind::Dtd, 0),
-            _ => (b"", TokenKind::InvalidMarkup, 0),
-        };
+            .unwrap_or_else(|| &input[2 - self.buffer.len()]);
+        let (family, kind, marker) = declaration(*third);
         if family.get(length - 1) != Some(&byte) {
             ControlFlow::Break(TokenKind::InvalidMarkup)
         } else if length < family.len() {
@@ -611,28 +623,109 @@ pub(crate) fn complete_token(input: &[u8]) -> Option<(TokenKind, usize)> {
     }
 }
 
-/// Complete markup whose `<` immediately precedes `rest`; the length excludes it.
-pub(crate) fn markup_after_lt(rest: &[u8]) -> Option<(TokenKind, usize)> {
-    let delimited = |kind, prefix: usize, end: &[u8]| {
-        find(&rest[prefix..], end).map(|at| (kind, prefix + at + end.len()))
-    };
-    match rest {
-        [] => None,
-        [b'!', b'-', b'-', ..] => delimited(TokenKind::Comment, 3, b"-->"),
-        [b'!', b'[', b'C', b'D', b'A', b'T', b'A', b'[', ..] => {
-            delimited(TokenKind::Cdata, 8, b"]]>")
-        }
-        [b'!', ..] => None,
-        [b'?', ..] => delimited(TokenKind::Instruction, 1, b"?>"),
-        [first, ..] => {
-            let kind = if *first == b'/' {
-                TokenKind::End
-            } else {
-                TokenKind::Start
-            };
-            tag_close(rest).map(|length| (kind, length))
+/// A token ceiling: its bytes and the limit reported beyond them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TokenLimit {
+    pub(crate) bytes: usize,
+    kind: Limit,
+}
+
+impl TokenLimit {
+    /// The tighter of the source and decoded ceilings of UTF-8 text.
+    pub(crate) fn new(source: usize, decoded: usize) -> Self {
+        match decoded < source {
+            true => Self {
+                bytes: decoded,
+                kind: Limit::DecodedTokenBytes,
+            },
+            false => Self {
+                bytes: source,
+                kind: Limit::TokenBytes,
+            },
         }
     }
+    pub(crate) fn error(self, offset: usize) -> Error {
+        Error::new(ErrorKind::LimitExceeded(self.kind), offset)
+    }
+
+    /// Only hand the delimiter search bytes inside both token ceilings.
+    pub(crate) fn markup(
+        self,
+        kind: TokenKind,
+        tail: &[u8],
+        at: usize,
+    ) -> Result<(usize, usize), Error> {
+        let window = &tail[..tail.len().min(self.bytes)];
+        if let Some((length, values)) = window.get(1..).and_then(|rest| markup_end(kind, rest)) {
+            return Ok((at + 1 + length, values));
+        }
+        Err(if tail.len() > self.bytes {
+            self.error(at)
+        } else {
+            Error::new(ErrorKind::UnexpectedEof, at)
+        })
+    }
+}
+
+pub(crate) const COMMENT: &[u8] = b"<!--";
+pub(crate) const CDATA: &[u8] = b"<![CDATA[";
+const DOCTYPE: &[u8] = b"<!DOCTYPE";
+
+/// The only markup families beginning with `<!`.
+fn declaration(third: u8) -> (&'static [u8], TokenKind, u8) {
+    match third {
+        b'-' => (COMMENT, TokenKind::Comment, b'-'),
+        b'[' => (CDATA, TokenKind::Cdata, b']'),
+        b'D' => (DOCTYPE, TokenKind::Dtd, 0),
+        _ => (b"", TokenKind::InvalidMarkup, 0),
+    }
+}
+
+/// Classify markup following a consumed `<`. For invalid declarations,
+/// return the extent through the mismatch, including the opening `<`.
+#[inline(always)]
+pub(crate) fn markup_kind(rest: &[u8]) -> (TokenKind, usize) {
+    match rest {
+        [b'!', third, ..] => {
+            let (family, kind, _) = declaration(*third);
+            if family.is_empty() {
+                return (TokenKind::InvalidMarkup, 3);
+            }
+            if rest.starts_with(&family[1..]) {
+                return (kind, family.len());
+            }
+            let matched = rest
+                .iter()
+                .zip(&family[1..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            (TokenKind::InvalidMarkup, 1 + rest.len().min(matched + 1))
+        }
+        [b'!'] => (TokenKind::InvalidMarkup, 2),
+        [b'?', ..] => (TokenKind::Instruction, 2),
+        [b'/', ..] => (TokenKind::End, 2),
+        _ => (TokenKind::Start, 1),
+    }
+}
+
+/// Length after `<` and number of quoted values, within the caller's
+/// bounded window. Classification may have read a longer prefix.
+#[inline]
+fn markup_end(kind: TokenKind, rest: &[u8]) -> Option<(usize, usize)> {
+    let (prefix, delimiter): (usize, &[u8]) = match kind {
+        TokenKind::Comment => (3, b"-->"),
+        TokenKind::Cdata => (8, b"]]>"),
+        TokenKind::Instruction => (1, b"?>"),
+        TokenKind::Start | TokenKind::End => return tag_close_counting(rest),
+        _ => return None,
+    };
+    let at = find(rest.get(prefix..)?, delimiter)?;
+    Some((prefix + at + delimiter.len(), 0))
+}
+
+fn markup_after_lt(rest: &[u8]) -> Option<(TokenKind, usize)> {
+    let (kind, _) = markup_kind(rest);
+    markup_end(kind, rest).map(|(length, _)| (kind, length))
 }
 
 /// Smallest input worth checking for a whole token to adopt in one copy.
@@ -645,16 +738,9 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     memchr_iter(needle[0], haystack).find(|at| haystack[*at..].starts_with(needle))
 }
 
-/// Length through the first `>` outside quoted attribute values.
+/// Length through the first unquoted `>` and number of quoted values.
 #[inline]
-pub(crate) fn tag_close(bytes: &[u8]) -> Option<usize> {
-    tag_close_counting(bytes).map(|(length, _)| length)
-}
-
-/// [`tag_close`] and the number of quoted values it passed: a start tag's
-/// attribute count when well-formed, known before its list is built.
-#[inline]
-pub(crate) fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
+fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
     let (mut at, mut values) = (0, 0);
     loop {
         at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
@@ -664,25 +750,6 @@ pub(crate) fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
         let quote = bytes[at];
         at += 1;
         at += memchr(quote, &bytes[at..])? + 1;
-        values += 1;
-    }
-}
-
-/// [`tag_close_counting`] for a tag with no `&` in its quoted values.
-#[inline]
-pub(crate) fn plain_tag_close(bytes: &[u8]) -> Option<(usize, usize)> {
-    let (mut at, mut values) = (0, 0);
-    loop {
-        at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
-        let quote = bytes[at];
-        at += 1;
-        if quote == b'>' {
-            return Some((at, values));
-        }
-        at += memchr2(quote, b'&', &bytes[at..])? + 1;
-        if bytes[at - 1] == b'&' {
-            return None;
-        }
         values += 1;
     }
 }

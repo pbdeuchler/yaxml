@@ -728,3 +728,129 @@ fn counted_attribute_lists_are_sized_once_and_stay_complete() {
     let mut reader = crate::Reader::new(b"<e a='v' b='".as_slice()).unwrap();
     assert!(reader.read_event().is_err());
 }
+
+#[test]
+fn attribute_delimiter_and_normalization_agree_with_scalar_search() {
+    for quote in *b"'\"" {
+        for pad in (0..=33).chain([63, 64, 65, 127, 128, 255, 256]) {
+            for byte in 0..=255 {
+                let mut bytes = vec![quote; 3];
+                bytes.extend(std::iter::repeat_n(b'x', pad));
+                bytes.push(byte);
+                bytes.extend_from_slice(b"more");
+                for closed in [false, true] {
+                    if closed {
+                        bytes.push(quote);
+                        bytes.extend_from_slice(b"<&\r");
+                    }
+                    let expected = (3..bytes.len()).find(|&i| bytes[i] == quote).map(|end| {
+                        let plain = bytes[3..end]
+                            .iter()
+                            .all(|&b| b >= b' ' && !matches!(b, b'<' | b'&'));
+                        (end, plain)
+                    });
+                    assert_eq!(
+                        value_end(&bytes, 3, quote),
+                        expected,
+                        "{quote} {pad} {byte}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn contiguous_recognition_requires_a_complete_unambiguous_token() {
+    let state = physical("<p:r xmlns:p='urn:p'>", Limits::DEFAULT);
+    for (token, kind) in [
+        ("<a/>", TokenKind::Start),
+        ("<item a='>' b=\"&amp;\" c='é'>", TokenKind::Start),
+        ("<r xmlns='urn:r'/>", TokenKind::Start),
+        ("<p:r>", TokenKind::Start),
+        ("<p:r xmlns:p='urn:p' p:a='v'/>", TokenKind::Start),
+        ("<path\r\n  id='p'\n\td=\"M0 0L2 4\"   />", TokenKind::Start),
+        ("<g \t>", TokenKind::Start),
+        ("<g\n/>", TokenKind::Start),
+        ("</p:r>", TokenKind::End),
+        ("a&amp;\r\n", TokenKind::Text),
+    ] {
+        let input = format!("{token}<next/>");
+        let extent = |n| {
+            state
+                .scan_plain(&input, n, false)
+                .map(|token| token.extent())
+        };
+        assert_eq!(extent(input.len()), Some((kind, token.len())));
+        for n in 0..token.len() {
+            assert_eq!(extent(n), None, "{token} {n}");
+        }
+    }
+    for input in [
+        "",
+        "<",
+        "<x a='abc",
+        "<r xmlns:p:='urn:r'/>",
+        "<p::r>",
+        "<r xml:id='a'/>",
+        "<x a='<'/>",
+        "<x a='1'b='2'/>",
+        "<x a='1' / >",
+        "<x\u{a0}a='1'/>",
+        "<é/>",
+        "</p:x>",
+        "</p:r >",
+        "abc]]><",
+        "&amp;]]><",
+        "no delimiter",
+    ] {
+        assert!(
+            state.scan_plain(input, usize::MAX, false).is_none(),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn tree_window_spends_only_complete_tokens_including_a_failed_append() {
+    use crate::tokenizer::text::Work;
+    let input = "<r>abc<x/></r>";
+    let start = 3;
+    for available in 0..=24 {
+        let mut state = physical("<r>", Limits::DEFAULT);
+        let mut work = Work::new(5 + available, 5);
+        let end = state
+            .drain_tree(
+                input,
+                start,
+                usize::MAX,
+                Some(&mut work),
+                |state, token, at, _| state.read_tree(token, at, &mut Vec::new(), 0).map(drop),
+            )
+            .unwrap();
+        let bytes = match available {
+            0..6 => 0,
+            6..14 => 3,
+            14..22 => 7,
+            _ => 11,
+        };
+        assert_eq!(end, start + bytes);
+        assert_eq!(work.remaining(), available - bytes * 2);
+    }
+    let mut state = physical("<r>", Limits::DEFAULT.max_events(2));
+    let mut work = Work::new(22, 0);
+    let error = state
+        .drain_tree(
+            input,
+            start,
+            usize::MAX,
+            Some(&mut work),
+            |state, token, at, _| state.read_tree(token, at, &mut Vec::new(), 0).map(drop),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Error::new(ErrorKind::LimitExceeded(Limit::Events), 6)
+    );
+    assert_eq!(work.remaining(), 8);
+}

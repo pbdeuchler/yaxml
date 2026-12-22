@@ -1002,6 +1002,37 @@ impl<'raw> ValueProcessor<'_, 'raw> {
             EXPANSION,
             root,
         )?;
+        let mut output = ValueOutput {
+            owned: String::new(),
+            matching: self.request.borrow_physical.then_some((self.raw, 0)),
+        };
+        // A literal without references or physical line-end folding
+        // never needs an entity frame. Both walks use the same emitter
+        // for whitespace, storage, work and exact error offsets.
+        if matches!(self.mode, ValueMode::Attribute { .. })
+            && memchr::memchr2(b'&', b'\r', self.raw.as_bytes()).is_none()
+        {
+            let mut pending_space = false;
+            for (at, c) in self.raw.char_indices() {
+                self.emit(
+                    &mut output,
+                    &mut pending_space,
+                    attribute_space(c),
+                    Some(self.offset + at),
+                )?;
+            }
+        } else {
+            self.process_frames(&mut output)?;
+        }
+        match output.matching {
+            Some((raw, matched)) if matched == raw.len() => Ok(Cow::Borrowed(raw)),
+            Some(matching) => Ok(Cow::Owned(self.materialize(matching, root)?)),
+            None => Ok(Cow::Owned(output.owned)),
+        }
+    }
+
+    fn process_frames(&mut self, output: &mut ValueOutput<'raw>) -> Result<(), Stop> {
+        let root = Some(self.offset);
         self.frames
             .try_reserve(1)
             .map_err(|_| DtdError::new(ALLOCATION, root))?;
@@ -1009,10 +1040,6 @@ impl<'raw> ValueProcessor<'_, 'raw> {
             entity: None,
             cursor: 0,
         });
-        let mut output = ValueOutput {
-            owned: String::new(),
-            matching: self.request.borrow_physical.then_some((self.raw, 0)),
-        };
         let mut pending_space = false;
         while let Some(frame) = self.frames.last().copied() {
             let text = match frame.entity {
@@ -1052,17 +1079,17 @@ impl<'raw> ValueProcessor<'_, 'raw> {
                 self.frames.last_mut().expect("active value frame").cursor += consumed;
                 match reference {
                     Reference::Character(character) => {
-                        self.emit(&mut output, &mut pending_space, character, at)?
+                        self.emit(output, &mut pending_space, character, at)?
                     }
                     Reference::Named(_) if is_entity && character == '&' => {
                         // Every GE, including predefined names, is bypassed in EntityValue.
                         for character in spelling.chars() {
-                            self.emit(&mut output, &mut pending_space, character, at)?;
+                            self.emit(output, &mut pending_space, character, at)?;
                         }
                     }
                     Reference::Named(name) => {
                         if !is_entity && let Some(character) = predefined(name) {
-                            self.emit(&mut output, &mut pending_space, character, at)?;
+                            self.emit(output, &mut pending_space, character, at)?;
                             continue;
                         }
                         let table = if is_entity {
@@ -1155,19 +1182,15 @@ impl<'raw> ValueProcessor<'_, 'raw> {
             if !is_entity && character == '<' && frame.entity.is_some() {
                 return Err(fail(ErrorKind::Syntax));
             }
-            let character = if !is_entity && matches!(character, '\r' | '\n' | '\t') {
-                ' '
-            } else {
+            let character = if is_entity {
                 character
+            } else {
+                attribute_space(character)
             };
             self.frames.last_mut().expect("active value frame").cursor += consumed;
-            self.emit(&mut output, &mut pending_space, character, at)?;
+            self.emit(output, &mut pending_space, character, at)?;
         }
-        match output.matching {
-            Some((raw, matched)) if matched == raw.len() => Ok(Cow::Borrowed(raw)),
-            Some(matching) => Ok(Cow::Owned(self.materialize(matching, root)?)),
-            None => Ok(Cow::Owned(output.owned)),
-        }
+        Ok(())
     }
 
     fn emit(
@@ -1279,6 +1302,15 @@ impl<'raw> ValueProcessor<'_, 'raw> {
             increment(&mut self.request.requested, bytes, ceiling, OWNED, at)?;
         }
         Ok(())
+    }
+}
+
+/// Only literal whitespace folds to a space. Character references
+/// reach the emitter without this conversion.
+fn attribute_space(character: char) -> char {
+    match character {
+        '\r' | '\n' | '\t' => ' ',
+        c => c,
     }
 }
 

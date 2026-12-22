@@ -126,7 +126,7 @@ impl<'input> ContentControllerCore<'input> {
                 #[cfg(test)]
                 tests::TEMPLATES.set((true, tests::TEMPLATES.get().1 + 1));
                 let reference = ByteSpan::new(reference).expect("ordered");
-                self.replaying = Some(Replay {
+                self.replaying = (!template.entries.is_empty()).then_some(Replay {
                     entity: id,
                     next: 0,
                     invocation,
@@ -312,10 +312,9 @@ impl<'input> ContentControllerCore<'input> {
         let Slot::Recorded(template) = &self.templates[replay.entity.0] else {
             unreachable!("replayed templates are recorded")
         };
-        let Some(entry) = template.entries.get(replay.next) else {
-            self.replaying = None;
-            return Ok(None);
-        };
+        // Install a cursor only for nonempty templates and retire it
+        // with the last event. An empty entity still spends its full cost.
+        let entry = &template.entries[replay.next];
         replay.next += 1;
         let origin = match entry.origin {
             FragmentOrigin::Replacement {
@@ -334,6 +333,9 @@ impl<'input> ContentControllerCore<'input> {
             },
             origin => origin,
         };
+        if replay.next == template.entries.len() {
+            self.replaying = None;
+        }
         let offset = origin.error_offset();
         self.parser
             .owned_budget()

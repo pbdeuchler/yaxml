@@ -1,0 +1,19 @@
+[package]
+name = "yaxml-peers"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Keep comparison libraries out of both the crate and the oracle build.
+[workspace]
+
+[dependencies]
+quick-xml = "=0.42.0"
+roxmltree = "=0.21.3"
+yaxml = { path = "../.." }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

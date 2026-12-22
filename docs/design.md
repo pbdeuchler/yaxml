@@ -57,21 +57,21 @@ also explains the read-only choice and input-borrowing strategy.
 
 ## One parser with several consumers
 
-Start with concrete internal functions and a small state machine:
+The parser uses a small state machine and two internal destinations.
 
 ```text
-bytes -> encoding boundary -> XML scanner + document state + namespaces
-                                                |
-                                      validated logical events
-                                   /            |             \
-                               pull          DOM builder      SAX
+bytes -> decoder -> scan one token -> ParserState
+                                         |
+                               +---------+----------+
+                               |                    |
+                            Events                 Tree
+                       pull / push / SAX     borrowed / owned
 ```
 
-The scanner finds delimiters with safe slice operations and `memchr`. XML name,
-character, reference, declaration, and namespace rules remain explicit. An ASCII
-fast path must have the same semantics as the Unicode path. Share those rules
-between text and attribute processing where their normalization rules agree;
-keep their differences visible.
+The scanner finds delimiters with safe slice operations and `memchr`.
+The parser and validators share the ASCII name table and Unicode rules
+in `name.rs`. A Name requires a valid first character, an NCName also
+excludes colons, and an Nmtoken can start with any name character.
 
 The parser owns document phase, element stack, namespace scope, and limits.
 Parsing is iterative; input depth must not become Rust call-stack depth. Every
@@ -80,21 +80,111 @@ error. Errors terminate strict parsing; repeated calls must have a documented
 terminal result. EOF validates the final state rather than merely exhausting
 bytes.
 
-The pull API comes first. Build the DOM directly from its validated events. This
-makes streaming and DOM normalization agree and gives us a differential test
-inside the crate. Avoid constructing a DOM to implement SAX or a reader. If
-temporary event allocation becomes a measured DOM bottleneck, add a concrete
-internal event-consumer path that shares the same state transitions. Do not
-create a public generic parser framework in anticipation of that result.
+The public event stream remains the reference for both tree builders. For
+complete contiguous tokens, `ParserState::resolve_plain` applies the same
+transition for all three consumers. Rust specializes it at compile time.
+`Events` produces a public event with its own attributes. `Tree` supplies
+the builder's attribute storage and needs only a marker for a matched
+close. Closing still runs namespace accounting when a prefix or default
+binding is active. Each token is consumed immediately, so the intermediate
+representation takes constant space regardless of document length.
 
 `Reader` over a complete byte slice emits borrowed events while retaining the
-supplied input. `PushParser` implements incremental `feed`/`finish` with a separate
-bounded lexical scanner. It retains a raw token until its delimiter arrives,
+supplied input. Both DOMs preserve the UTF-8 guarantee of a caller's `&str`
+through encoding detection. Byte input still requires validation, and every
+input goes through the XML character and declaration checks. The borrowed
+DOM estimates capacity only after the reader accepts the input. The slice
+reader and DTD content scanner share markup classification, delimiter
+search and token ceilings. Malformed declarations have different recovery
+positions. The slice reader resumes after `<!`, while the DTD scanner
+consumes through the first mismatching byte.
+
+`PushParser` implements incremental `feed`/`finish`. Its bounded scanner
+retains a raw token until its delimiter arrives,
 including text until the next `<` or final EOF, so event boundaries and token
 limits are independent of chunking. The lexer carries quote/delimiter state
 instead of rescanning an accumulated prefix. Safe `memchr` searches copy ordinary
-byte runs in bulk, and a token complete within one UTF-8 chunk is adopted in a
-single copy with identical spans and counters. A four-byte preamble handles split encoding signatures.
+byte runs in bulk. Push callbacks can borrow complete tokens from a validated
+UTF-8 chunk. A four-byte preamble handles split encoding signatures.
+
+In strict mode, the slice reader and push callbacks first try to recognize
+one complete token in place (`src/parser/plain.rs`). The scanner records
+the start and end of each attribute name and the end of each quoted value.
+This accommodates indentation and line breaks without rescanning spaces.
+Two masks flag normalization and namespace work. An unprefixed `<e>` or
+`<e/>` needs just the name and an empty-element flag.
+The scanner checks an end tag against the open name. It checks short text
+byte by byte and continues longer runs with block searches. For a known
+text extent a single search for `]`, `&` or CR can rule out both a forbidden
+terminator and normalization. A hit leaves only the suffix to check.
+A forbidden `]]>` goes to the general grammar for its diagnostic.
+
+The normalizer recognizes the five predefined entity names together with
+their semicolons. For other references it remembers the next semicolon's
+offset or the end of the run. Recovery may consume only part of a malformed
+reference, so multiple ampersands can share this search result. Each new
+delimiter search starts beyond the preceding result. This keeps delimiter
+search work linear and preserves the distinction between an unknown name
+and a missing semicolon.
+
+Delimited markup has a 256-byte lookahead. Within element content,
+comments, CDATA and processing instructions
+can borrow their bodies directly when their first possible terminator is
+unambiguous and the payload needs no normalization. Reserved PI targets,
+declarations and catalog instructions still use the full parser.
+The scanner has no side effects.
+On a miss, the general grammar starts at the original byte. This includes
+split tokens, long delimited markup and input requiring recovery. Both scanners check
+`xml:lang` and `xml:space` on the normalized value. The general grammar
+handles `xml:id` so it can defer warnings until after namespace checks
+and attribute defaults. The small array of offsets limits speculation to eight attributes
+and 16-bit tag offsets. Neither bound limits accepted documents.
+
+Once recognized, a token goes through the shared namespace, normalization,
+duplicate, stack and budget operations. There is no speculative publication
+or retry after those operations begin. Push tracks the end and kind of the
+current token while the decoder and tokenizer are idle. Leaving that window
+commits both cursors once, including the lookahead `<` for text. This also
+happens on an error, callback cancellation or unwinding.
+For short attribute lists a bit per local-name
+length modulo 64 rules out impossible duplicates. A hit always requires a
+full comparison, including namespace identity for expanded names.
+
+The two DOM builders can drain consecutive complete tokens without
+materializing public events. Each builder tracks one current parent and
+follows the node's parent link on close, including entity boundaries.
+The borrowing builder places attributes directly in the document's array.
+The owning builder reuses one scratch list and copies strings to the pool
+in the same order as event delivery. A comment, CDATA section or processing
+instruction goes directly into the pool from its scanned fields. Both resume the reader at the first
+unhandled byte.
+
+After a DOCTYPE, the same scanner and semantic transition serve slice
+events, push windows and both tree builders. Only strict physical input
+with no pending expansion or replay is eligible. Attribute declarations
+send start tags back to the controller and disable direct tree building.
+The DTD scanner stops at references, values requiring normalization
+and delimited markup. In complete tags without attribute declarations,
+an ampersand outside quotes is a name or syntax error. Only a reference
+inside a value triggers DTD normalization, preserving which error is
+reported first under a tight ownership limit.
+Each direct token costs two units of DTD work per byte. The same tree loop
+runs before and after a DOCTYPE. It bounds the run by the remaining work
+and charges the consumed prefix once, including any token whose append
+failed. An unaffordable token remains untouched so the general scanner
+reports the original error and offset. When push encounters a reference,
+it advances the replacement frames directly using the buffered reader's
+expansion and lending routines. Entity markers are delivered in order
+before the next replacement step.
+
+On stable input, replay of a recorded expansion consumes its last event
+and retires the cursor in the same step. Empty templates incur the full
+recorded cost without creating a cursor. For DTD attribute literals with
+no reference or CR, normalization can walk the characters directly.
+Both that walk and the entity stack use the same emitter to charge work,
+enforce storage limits and collapse whitespace. Literal tabs and newlines
+become spaces before emission. A character reference to a tab or newline
+keeps its value.
 
 Both frontends use `ParserState` for names, declarations, normalization, document
 phase, namespaces, and budgets. A narrow retention callback borrows slice strings
@@ -102,14 +192,24 @@ or fallibly copies streaming structural strings. Namespace IDs have scoped
 reference counts; completed scopes release inactive URI entries. Slice events
 never borrow owned parser state. Streaming events lend retained namespace URIs
 for the delivery borrow instead of copying one per name, so a closed scope is
-removed when the next token starts rather than before delivery.
+removed when the next token starts. The current default binding has a
+dedicated slot. Each declaration saves the shadowed slot for unwinding,
+including when an empty URI clears the default. An open element also
+retains the validated prefix length for the matching close.
 
 Push callbacks borrow events for their call and receive raw source ranges. A
 callback break is terminal cancellation. `read_from` is a thin buffered `Read`
 driver with explicit I/O failures. `BufferedReader` provides lending pull events
-over bounded `BufRead` input using the same incremental engine. Both preserve
-terminal I/O failures rather than allowing ambiguous resumption after an
-external error. Async runtimes remain caller concerns. Split-point tests cover
+over bounded `BufRead` input using the same incremental engine. After UTF-8
+detection it can forward the caller's window to the tokenizer directly.
+In DTD content the tokenizer can copy a complete markup token or a text
+run ending at `<` in one step. An earlier `&` in text stops this shortcut.
+One buffered loop handles source reads, interruptions and input quotas
+across the DOCTYPE handoff. Each phase drains its saved input before the
+next read. The reader consumes exactly the accepted prefix on success and
+error. Push and buffered readers share validation and publication of a
+parked token. Both keep external I/O failures terminal.
+Async runtimes remain caller concerns. Split-point tests cover
 UTF-8 sequences, CRLF, references, quotes, comments, and CDATA terminators.
 
 Whole-input slice validation and incremental token validation can choose different
@@ -160,14 +260,21 @@ repairs ends parsing and the reader closes what is open with events. Limits stay
 
 ## Output validation
 
-The first `Writer` encodes one event into a reusable bounded scratch token,
-validates its XML characters and raw delimiters, then submits it to the same
-semantic state machine as the readers. Supplied public name and declaration
-metadata must agree with the parsed token before sink I/O begins. This prevents
-caller-created events from bypassing grammar or namespace checks while keeping
-one document-state implementation. It costs an extra scan and temporary event
-allocation; measure those costs before replacing the path with direct semantic
-operations.
+`Writer` checks XML characters and raw delimiters before touching the sink.
+It can write unchanged text inside the root directly from the event. Other
+spellings use a reusable bounded scratch token. Comments, CDATA and ordinary
+processing instructions without a CR can use the encoder's delimiter checks
+directly. Reserved targets and catalog instructions go through the parser.
+For small tags with no namespace bindings, the writer can check NCNames,
+namespace metadata and
+attribute uniqueness directly and apply the reader's stack transitions.
+Every replacement grows, so the encoder knows which values would need
+normalization on reparse. It charges the same encoded lengths to the owned
+byte budget. If the attribute sum would exceed the budget, the full parser
+identifies the first failing value and its exact offset. For other events
+the writer reparses the encoded token and compares it with the caller's
+metadata before any output. This comparison borrows namespace URIs from
+the active scope and preserves the original per-name byte charges.
 
 The sink is an explicit `Write` capability. Output limits count encoded bytes;
 confirmed partial writes remain visible, and a failed or panicking operation
@@ -186,9 +293,27 @@ view borrows its document; no public reference points into a `Vec` across a
 mutation. Keep storage representation private so measurements can change it.
 
 `Document` borrows input and remains an immutable performance baseline.
-`OwnedDocument` owns a logical UTF-8 pool and stores ranges rather than references
-into itself. Names and attributes resolve to borrowed views at access time;
-prefix/local parts share one stored qualified spelling. Original source spans
+Before construction it estimates node and attribute capacity in one pass.
+Adjacent byte pairs identify opening delimiters other than end tags and
+possible text before each `<`. This counts the whitespace between siblings
+that would otherwise cause a large tree to grow late in the parse. The
+counter skips blocks containing neither `<` nor `=`, including long runs
+of text and SVG path data. Quoted markup and comments can skew both
+estimates. Document limits cap the reservations and the builder can grow
+on demand if a hint fails.
+
+XML, HTML and XInclude build into the same `OwnedBuilder`. Closing a
+subtree records its size. Finishing assigns the document identity before
+binding ID attributes to it. HTML can finish without a root element and
+move the DOCTYPE to the front. XInclude preserves copied ID positions
+and text boundaries.
+
+`OwnedDocument` stores ranges into its UTF-8 pool. Joining text at the pool
+tail appends only the suffix. A join
+elsewhere reserves the combined range once and copies the earlier range
+within the pool before appending the suffix. Names and attributes resolve
+to borrowed views at access time. Prefix and local parts share one stored
+qualified spelling. Original source spans
 are separate from pool ranges. This supports long-lived application state and
 future bindings without self-references or changing the borrowing API.
 
@@ -220,6 +345,12 @@ reservation. Namespace values are copied into owned storage; repeated-URI
 storage and other layout optimizations need adversarial size-series evidence.
 The [owned contract](owned-dom.md) records the view API, limits and remaining
 storage work.
+
+When an edit binds a prefix, the editor searches explicit declarations,
+generated declarations and ancestors in that order. A local miss answers
+both the conflict check and the local part of scope resolution. Both still
+count toward the namespace work limit, even though the names are compared
+once.
 
 The borrowing tree's `NodeId` remains document-local; checked lookup rejects
 out-of-range slots but does not detect foreign documents. Owned trees use

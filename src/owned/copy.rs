@@ -555,9 +555,10 @@ impl<A: Allocator> Editor<'_, A> {
         let unsupported = crate::options::XINCLUDE | crate::options::DTDVALID;
         let context = Some((&bindings[..], document.dtd()));
         let (parsed, _, _) =
-            OwnedDocument::parse_tree(input, options, unsupported, Global, context).map_err(
-                |error| EditError::new(EditErrorKind::Parse(error.kind), Some(error.offset)),
-            )?;
+            OwnedDocument::parse_tree(Slice::Bytes(input), options, unsupported, Global, context)
+                .map_err(|error| {
+                EditError::new(EditErrorKind::Parse(error.kind), Some(error.offset))
+            })?;
         let context = element.map_or(0, |element| element.record().id.index());
         let target = Target {
             document,

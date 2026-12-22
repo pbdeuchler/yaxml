@@ -35,6 +35,11 @@ writer finished. Any earlier event call consumes freshness, including empty
 Text. A document-call failure is terminal and preserves the same partial-output,
 position, panic, and I/O-error behavior as event writing.
 
+Both `Writer` and `save` borrow the attribute slice of a `Document` directly.
+For an `OwnedDocument` they reuse a scratch list of views into the string
+pool. Unchanged character data inside the root can go directly from an
+event to the sink after the same character, phase, size and event checks.
+
 Complete-tree output is compact UTF-8 with no BOM, indentation, inserted
 separator, or trailing newline. Declaration absence, version, and standalone are
 preserved; a present encoding is rewritten to `UTF-8`. Qualified and expanded
@@ -43,8 +48,8 @@ order, and node kinds are preserved. Every childless element becomes `<name/>`
 because the immutable DOM does not retain the source's empty-tag spelling.
 Top-level whitespace was not retained and is not reconstructed. Entity
 references kept without `NOENT`, in content and in attribute values, are
-written as their replacement: each event is reparsed without the DTD that
-declares them. `save` writes them as references, as libxml2 does.
+written as their replacement. The writer validates events independently of
+the DTD that declares them. `save` writes them as references, as libxml2 does.
 
 ## Namespaces and spelling
 
@@ -81,6 +86,12 @@ characters. A PI gets one separator space when its data is nonempty. On reparse,
 XML line-ending normalization changes raw CR/CRLF in these three value kinds;
 the reader also trims leading XML whitespace from PI data.
 
+Once the encoder checks the delimiters and characters, the writer can
+count a comment or CDATA section directly. This also applies to ordinary
+processing instructions with a validated target. CRs, reserved targets
+and catalog instructions still go through the parser for normalization
+charges, error offsets and diagnostics.
+
 Only XML whitespace is allowed as text outside the root. It is written literally,
 including CR, because character references are forbidden there. Empty Text emits
 no bytes. Empty Text and top-level whitespace do not count as semantic events.
@@ -101,15 +112,19 @@ CDATA and empty-tag spelling are preserved only when represented by those events
 Encoded expansion counts against both byte ceilings. The attribute-count limit
 is checked before serializing an attribute slice. Encoded scratch storage grows
 fallibly up to the token ceiling, and its capacity can retain a high-water mark.
-Other retained state depends on open elements and active/shadowed namespace
-bindings. Inactive interned namespace strings are released when their last
-binding leaves scope; metadata capacity can remain allocated.
+Other retained state depends on open elements and active or shadowed
+namespace bindings. The writer borrows URIs while it checks the names of
+one event, including an end tag or empty element. A closed scope can
+therefore remain until the next event. Attribute storage and normalization
+scratch can retain their high-water capacity.
 
 The owned-byte budget is cumulative allocation work, not a resident-memory quota.
 Scratch token storage is bounded separately. Caller-owned events and sink buffers
 are outside this accounting. Writer and reader budget consumption can differ:
-writer escaping adds bytes, validation may normalize references again, and
-adjacent Text events can exceed the reader's single-token ceiling after merging.
+writer escaping adds bytes, validation charges the encoded length of each
+escaped value even when it can skip reparsing, and adjacent Text events can
+exceed the reader's single-token ceiling after merging. Validation also
+charges the same per-name URI lengths as copying those URIs would cost.
 Choose reparse limits for the encoded output rather than assuming equal quotas.
 
 ## Completion and failures
@@ -299,8 +314,8 @@ context, where libxml2 reports them unbound, and the newline `end_document`
 writes becomes text (end with `flush` instead).
 
 It is a second writer, not methods on `Writer`, because the two contracts
-conflict. `Writer` accepts only complete events, validates each by reparsing
-before any byte is written, and escapes `"` literally in text. libxml2's
+conflict. `Writer` accepts only complete events, validates each before any
+of its bytes are written, and leaves `"` literal in text. libxml2's
 writer validates nothing (names, comment and PI content, `]]>`, duplicate
 attributes and nesting are written as given), accepts raw markup, builds an
 attribute or a DTD from several calls, writes unescaped strings outside

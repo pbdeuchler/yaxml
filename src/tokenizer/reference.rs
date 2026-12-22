@@ -92,6 +92,14 @@ impl ReferenceCursor {
 
 impl Tokenizer {
     pub(crate) fn advance_content(&mut self, bytes: &[u8]) -> Result<ContentStep, Error> {
+        if bytes.len() >= super::ADOPT_WINDOW
+            && let Some(consumed) = self.adopt::<true>(bytes)?
+        {
+            return Ok(ContentStep {
+                consumed,
+                stop: ContentStop::TokenReady,
+            });
+        }
         let (consumed, reference) = self.advance_inner::<true>(bytes)?;
         Ok(ContentStep {
             consumed,

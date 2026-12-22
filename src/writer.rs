@@ -110,7 +110,7 @@ impl<W: Write> Writer<W> {
                 },
                 0,
             )
-            .copying_names(),
+            .checking_output(),
             buffer: TokenBuffer {
                 text: String::new(),
                 offset: 0,
@@ -188,16 +188,9 @@ impl<W: Write> Writer<W> {
         if matches!(event, Event::EntityStart(_) | Event::EntityEnd) {
             return Ok(());
         }
-        self.prepare(event).map_err(WriteError::Xml)?;
-        self.write_buffer()
-    }
-
-    fn write_buffer(&mut self) -> Result<(), WriteError> {
-        write_all(
-            &mut self.sink,
-            self.buffer.text.as_bytes(),
-            &mut self.position,
-        )
+        let direct = self.prepare(event).map_err(WriteError::Xml)?;
+        let output = direct.unwrap_or(&self.buffer.text);
+        write_all(&mut self.sink, output.as_bytes(), &mut self.position)
     }
 
     /// Checks the document is complete and flushes the sink. Repeating it is
@@ -225,24 +218,54 @@ impl<W: Write> Writer<W> {
         WriteError::Xml(Error::new(ErrorKind::InvalidState, self.position))
     }
 
-    fn prepare(&mut self, event: &Event<'_>) -> Result<(), Error> {
+    /// The output is in scratch unless the event already holds its
+    /// complete spelling. Either way all checks precede the first write.
+    fn prepare<'a>(&mut self, event: &'a Event<'_>) -> Result<Option<&'a str>, Error> {
         self.reset_buffer();
-        let kind = self.encode_event(event)?;
-        self.validate_buffer_characters()?;
+        let (kind, normalized, direct) = match self.encode_event(event)? {
+            Encoded::Buffered(kind, normalized) => (kind, normalized, None),
+            Encoded::Text(value) => (TokenKind::Text, 0, Some(value)),
+        };
+        let raw = direct.unwrap_or(&self.buffer.text);
+        self.validate_characters(raw)?;
         if let Event::Doctype(doctype) = event {
-            return self.check_doctype(doctype);
+            self.check_doctype(doctype)?;
+        } else if !self
+            .state
+            .accept_encoded(event, self.position, raw.len(), normalized)?
+        {
+            self.reparse(event, kind, direct)?;
         }
-        let raw = &self.buffer.text;
+        Ok(direct)
+    }
+
+    fn reparse(
+        &mut self,
+        event: &Event<'_>,
+        kind: TokenKind,
+        direct: Option<&str>,
+    ) -> Result<(), Error> {
+        let raw = direct.unwrap_or(&self.buffer.text);
         let kept = self.state.errors().len();
-        let parsed = self.state.process_token(
+        let mut parsed = self.state.process_complete(
             kind,
             raw,
             self.position..self.position + raw.len(),
             |raw, offset, budget| budget.copy(raw, offset),
         )?;
+        if let Some(token) = &mut parsed {
+            self.state.lend_event(token);
+        }
+        let result = check_event(event, parsed.as_ref(), self.position);
+        if let Some(Event::Start(element) | Event::Empty(element)) = parsed
+            && let crate::Attributes::Owned(list) = element.attributes
+        {
+            let storage = crate::parser::emptied(list);
+            self.state.recycle_attributes(storage);
+        }
         // An event that does not reparse as given fails with the namespace
         // error that explains it (a declaration the parser drops), if any.
-        check_event(event, parsed.as_ref(), self.position).map_err(|error| {
+        result.map_err(|error| {
             let explained = self.state.errors()[kept..].iter();
             (explained.copied())
                 .find(|error| error.kind == ErrorKind::Namespace)
@@ -281,7 +304,10 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    fn encode_event(&mut self, event: &Event<'_>) -> Result<TokenKind, Error> {
+    fn encode_event<'a>(&mut self, event: &'a Event<'_>) -> Result<Encoded<'a>, Error> {
+        // Re-reading each escaped attribute would charge its entire encoded
+        // value. The sum cannot exceed the bounded output token length.
+        let mut normalized = 0;
         let buffer = &mut self.buffer;
         let kind = match event {
             Event::Start(element) | Event::Empty(element) => {
@@ -297,7 +323,12 @@ impl<W: Write> Writer<W> {
                     buffer.push(" ")?;
                     buffer.push(attribute.name.qualified())?;
                     buffer.push("=\"")?;
+                    let begin = buffer.text.len();
                     buffer.escaped(&attribute.value, true)?;
+                    let length = buffer.text.len() - begin;
+                    if length != attribute.value.len() {
+                        normalized += length;
+                    }
                     buffer.push("\"")?;
                 }
                 buffer.push(if matches!(event, Event::Empty(_)) {
@@ -322,14 +353,17 @@ impl<W: Write> Writer<W> {
                     // References are forbidden outside the root. Whitespace
                     // there is ignored by the shared semantic event counter.
                     buffer.push(value)?;
-                } else {
-                    buffer.escaped(value, false)?;
+                } else if let Some(text) = buffer.escaped(value, false)? {
+                    if self.state.in_content() && !text.is_empty() {
+                        return Ok(Encoded::Text(text));
+                    }
+                    buffer.push(text)?;
                 }
                 TokenKind::Text
             }
             Event::Cdata(value) => {
                 buffer.check_size(value.len())?;
-                if value.contains("]]>") {
+                if crate::tokenizer::find(value.as_bytes(), b"]]>").is_some() {
                     return Err(Error::new(ErrorKind::Syntax, self.position));
                 }
                 buffer.push("<![CDATA[")?;
@@ -339,7 +373,8 @@ impl<W: Write> Writer<W> {
             }
             Event::Comment(value) => {
                 buffer.check_size(value.len())?;
-                if value.contains("--") || value.ends_with('-') {
+                if crate::tokenizer::find(value.as_bytes(), b"--").is_some() || value.ends_with('-')
+                {
                     return Err(Error::new(ErrorKind::Syntax, self.position));
                 }
                 buffer.push("<!--")?;
@@ -349,7 +384,7 @@ impl<W: Write> Writer<W> {
             }
             Event::ProcessingInstruction { target, data } => {
                 buffer.check_size(data.len())?;
-                if data.contains("?>") {
+                if crate::tokenizer::find(data.as_bytes(), b"?>").is_some() {
                     return Err(Error::new(ErrorKind::Syntax, self.position));
                 }
                 buffer.push("<?")?;
@@ -408,11 +443,11 @@ impl<W: Write> Writer<W> {
                 TokenKind::Instruction
             }
         };
-        Ok(kind)
+        Ok(Encoded::Buffered(kind, normalized))
     }
 
-    fn validate_buffer_characters(&self) -> Result<(), Error> {
-        if let Some(relative) = invalid_char(&self.buffer.text) {
+    fn validate_characters(&self, raw: &str) -> Result<(), Error> {
+        if let Some(relative) = invalid_char(raw) {
             return Err(Error::new(
                 ErrorKind::InvalidCharacter,
                 self.position + relative,
@@ -529,6 +564,11 @@ fn check_event(
     }
 }
 
+enum Encoded<'a> {
+    Buffered(TokenKind, usize),
+    Text(&'a str),
+}
+
 struct TokenBuffer {
     text: String,
     offset: usize,
@@ -574,27 +614,46 @@ impl TokenBuffer {
         self.push(quote)
     }
 
-    fn escaped(&mut self, value: &str, attribute: bool) -> Result<(), Error> {
+    /// Append an escaped value. Unchanged character data can go straight
+    /// to the sink, while an attribute is always part of a buffered tag.
+    fn escaped<'a>(&mut self, value: &'a str, attribute: bool) -> Result<Option<&'a str>, Error> {
         // Every replacement is at least as long as its source. Reject oversized
         // logical data before scanning it for individual replacement points.
         self.check_size(value.len())?;
         let mut start = 0;
-        for (index, character) in value.char_indices() {
-            let escaped = match character {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' if !attribute => "&gt;",
-                '"' if attribute => "&quot;",
-                '\r' => "&#13;",
-                '\n' if attribute => "&#10;",
-                '\t' if attribute => "&#9;",
-                _ => continue,
+        // Replacements are ASCII. Locate whole runs without decoding
+        // Unicode or testing every scalar against the escape table.
+        let bytes = value.as_bytes();
+        let special = |b| match b {
+            b'&' | b'<' | b'\r' => true,
+            b'>' => !attribute,
+            b'"' | b'\n' | b'\t' => attribute,
+            _ => false,
+        };
+        let screen =
+            |b| (b < b' ') | (b == b'&') | (b == b'<') | (b == if attribute { b'"' } else { b'>' });
+        while let Some(index) = crate::escape::find_byte(bytes, start, special, screen) {
+            let escaped = match bytes[index] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\r' => "&#13;",
+                b'\n' => "&#10;",
+                b'\t' => "&#9;",
+                _ => unreachable!("escape marker"),
             };
-            self.push(&value[start..index])?;
+            if index != start {
+                self.push(&value[start..index])?;
+            }
             self.push(escaped)?;
-            start = index + character.len_utf8();
+            start = index + 1;
         }
-        self.push(&value[start..])
+        if !attribute && start == 0 {
+            return Ok(Some(value));
+        }
+        self.push(&value[start..])?;
+        Ok(None)
     }
 }
 

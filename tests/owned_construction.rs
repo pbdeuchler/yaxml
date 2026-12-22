@@ -1171,6 +1171,32 @@ fn looser_construction_ceilings_never_create_scratch_overflow_failures() {
 }
 
 #[test]
+fn namespace_work_charges_both_probes_for_a_local_miss() {
+    let explicit = [namespace(Some("p"), "urn:p")];
+    let generated = [attribute(exact("a", Some("urn:q"), Some("q")), "v")];
+    // Looking up q against p costs one probe and two one-byte operands
+    // for each of conflict checking and scope resolution. No ancestors.
+    for (name, items) in [
+        (exact("r", Some("urn:q"), Some("q")), &explicit),
+        (exact("r", Some("urn:p"), Some("p")), &generated),
+    ] {
+        let create = |limit| {
+            OwnedDocument::create(
+                ElementSpec { name, items },
+                EditLimits::default().max_namespace_work(limit),
+            )
+        };
+        assert_error(
+            create(5),
+            EditErrorKind::LimitExceeded(EditLimit::NamespaceWork),
+            None,
+        );
+        let document = create(6).unwrap();
+        assert!(output(&document).contains("xmlns:q=\"urn:q\""));
+    }
+}
+
+#[test]
 fn namespace_work_counts_empty_ancestors_and_every_wide_attribute() {
     assert!(
         OwnedDocument::create(empty("r"), EditLimits::default().max_namespace_work(0),).is_ok()

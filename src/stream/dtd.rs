@@ -186,51 +186,43 @@ impl StreamingSession {
     pub(crate) fn plain(&mut self) -> Option<&mut Stream> {
         self.ordinary.as_mut()
     }
-    /// Lends the plain stream's ready token, recording what a DTD session needs.
-    /// Returns the reader's own result type so the event is not rewrapped.
-    pub(crate) fn lend_plain(
+    /// Lend the parked event. Recovery may instead reread the token.
+    #[inline(always)]
+    pub(crate) fn lend_ready<const RECOVERS: bool>(
         &mut self,
     ) -> Result<Option<(Event<'_>, SourceOrigin)>, crate::ReadError> {
-        let ordinary = self.ordinary.as_mut().expect("DTD-free stream");
-        let origin = super::token_origin(&ordinary.tokenizer);
-        let event = match super::parse_event(&ordinary.tokenizer, &mut ordinary.state) {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                let at = ordinary.position();
-                return Err(crate::ReadError::Xml(Error::new(
-                    ErrorKind::InvalidState,
-                    at,
-                )));
-            }
-            Err(error) => return Err(crate::ReadError::Xml(error)),
-        };
-        let (state, standalone) = (&mut ordinary.state, &mut self.standalone);
-        Ok(Some(lent(
-            state,
-            event,
-            origin,
-            standalone,
-            &mut self.origin,
-        )))
-    }
-    /// [`Self::lend_plain`] under `RECOVER`; `None` for a token recovery
-    /// reads on as other tokens.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn lend_recovering(
-        &mut self,
-    ) -> Result<Option<(Event<'_>, SourceOrigin)>, crate::ReadError> {
-        let ordinary = self.ordinary.as_mut().expect("DTD-free stream");
+        if self.ordinary.is_none() {
+            return self.lend().map(Some).map_err(crate::ReadError::Xml);
+        }
+        let stream = self.ordinary.as_mut().expect("ordinary stream");
         // A kept undeclared reference ends where it starts.
-        if ordinary.state.take_reference_end() {
+        if RECOVERS && stream.state.take_reference_end() {
             return Ok(self.origin.map(|origin| (Event::EntityEnd, origin)));
         }
-        let recovery = ordinary.recovery.as_mut().expect("recovering stream");
-        let (event, origin) =
-            super::parse_recovering(&ordinary.tokenizer, &mut ordinary.state, recovery)
-                .map_err(crate::ReadError::Xml)?;
-        let (state, standalone) = (&mut ordinary.state, &mut self.standalone);
-        Ok(event.map(|event| lent(state, event, origin, standalone, &mut self.origin)))
+        let (event, origin) = Stream::parse_ready::<RECOVERS>(
+            &stream.tokenizer,
+            &mut stream.state,
+            &mut stream.recovery,
+        )
+        .map_err(crate::ReadError::Xml)?;
+        let Some(mut event) = event else {
+            return if RECOVERS {
+                Ok(None)
+            } else {
+                Err(crate::ReadError::Xml(Error::new(
+                    ErrorKind::InvalidState,
+                    stream.position(),
+                )))
+            };
+        };
+        publish(
+            &mut stream.state,
+            &mut event,
+            origin,
+            &mut self.standalone,
+            &mut self.origin,
+        );
+        Ok(Some((event, origin)))
     }
     /// Under `RECOVER`, where `error`, which no site repaired, stops the
     /// parse: it is recorded (as the slice reader reports it past a cut), and
@@ -283,6 +275,18 @@ impl StreamingSession {
             emit(&event, origin, budget)?;
         }
         Ok(())
+    }
+    /// Skip polling an empty input when neither the DTD nor the decoder
+    /// can make progress without another call to fill_buf.
+    pub(crate) fn needs_input(&self) -> bool {
+        !self.finalizing
+            && self.failure.is_none()
+            && self.session.first().is_some_and(|s| {
+                !s.decoder_finished
+                    && s.replay.is_empty()
+                    && s.decoder.utf8_allowance().is_some()
+                    && matches!(&s.phase,Some(Phase::Content(c)) if c.needs_input())
+            })
     }
     /// Park one source token; refeed any unconsumed transport suffix after acknowledgment.
     pub(crate) fn prepare(&mut self, input: &[u8]) -> Result<SessionStep, Error> {
@@ -658,6 +662,9 @@ impl DtdSession {
                 }
                 Phase::Content(controller) => {
                     let replayed = !self.replay.is_empty();
+                    if !replayed && !self.decoder_finished && controller.needs_input() {
+                        return Ok(SessionOutcome::NeedInput);
+                    }
                     let step = if replayed {
                         let step = controller.advance(&self.replay)?;
                         self.replay.drain(..step.consumed);
@@ -728,7 +735,7 @@ fn lend_current<'event>(
             parser.check_event_limit(range.start)?;
             parser.commit_doctype();
             let first = controller.decoded_start();
-            let raw = valid_prefix(raw);
+            let raw = utf8_prefix(raw);
             let (doctype, range) = match controller.cut() {
                 None => (Doctype::parse(raw), range),
                 Some((unit, at)) => {
@@ -763,17 +770,11 @@ fn lend_current<'event>(
     })
 }
 
-/// `raw` up to a character a recovered declaration ends inside.
-fn valid_prefix(raw: &[u8]) -> &str {
-    let valid = std::str::from_utf8(raw).map_or_else(|e| e.valid_up_to(), str::len);
-    std::str::from_utf8(&raw[..valid]).expect("valid UTF-8 prefix")
-}
-
 /// After a recovered header error, `raw`'s length if the header reads on:
 /// libxml2 rereads it from the input, where a literal the scanner closed
 /// can open and run past the scanner's end.
 fn open_header(controller: &DtdController, raw: &[u8]) -> Option<usize> {
-    let text = valid_prefix(raw);
+    let text = utf8_prefix(raw);
     let header = matches!(controller.cut(), Some((None, _)));
     (header && Doctype::header(text).1 == text.len()).then_some(raw.len())
 }
@@ -852,22 +853,4 @@ fn phase_decode(phase: &mut Phase, decoded: Decoded<'_>) -> Result<DecodeProgres
             })
         }
     }
-}
-
-/// A plain-stream event lent with its names' namespaces, recording what a
-/// DTD session needs.
-#[inline(always)]
-fn lent<'s>(
-    state: &'s mut ParserState<'static>,
-    mut event: Event<'s>,
-    origin: SourceOrigin,
-    standalone: &mut bool,
-    last: &mut Option<SourceOrigin>,
-) -> (Event<'s>, SourceOrigin) {
-    state.lend_event(&mut event);
-    if let Event::Declaration(declaration) = &event {
-        *standalone = declaration.standalone == Some(true);
-    }
-    *last = Some(origin);
-    (event, origin)
 }

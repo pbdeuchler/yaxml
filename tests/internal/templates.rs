@@ -47,7 +47,12 @@ fn parse(input: &[u8], limits: Limits, templates: bool) -> (Outcome, String, Str
 
 /// Each document references its entities often enough to be replayed,
 /// unless its expansion is ineligible.
-const DOCUMENTS: [(&str, &str, bool); 11] = [
+const DOCUMENTS: [(&str, &str, bool); 12] = [
+    (
+        "empty expansions between adjacent replays",
+        r#"<!DOCTYPE r [<!ENTITY z ""><!ENTITY q "<i/>">]><r>&z;&q;&z;&q;&z;&q;&z;&q;<t/>&z;</r>"#,
+        true,
+    ),
     (
         "text",
         r#"<!DOCTYPE r [<!ENTITY z "zz">]><r>&z;&z;&z;<p>&z;</p>&z;</r>"#,

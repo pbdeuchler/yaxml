@@ -24,6 +24,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::chars::is_blank;
 use crate::name::{name_char, name_start};
 use crate::xpath::tree::{Item, QName, XML_NAMESPACE};
 use crate::xpath::{Node, Tree};
@@ -208,10 +209,6 @@ pub struct Pattern {
 }
 
 // ---- compilation -----------------------------------------------------------
-
-const fn is_blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-}
 
 struct Parser<'a> {
     src: &'a str,
