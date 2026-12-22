@@ -3,8 +3,9 @@ use crate::parser::ParserState;
 use crate::{Limit, Limits};
 
 fn empty_document() -> Document<'static> {
-    Document {
-        nodes: vec![Record::root(NodeKind::Document, 32)],
+    let mut document = Document {
+        nodes: Vec::new(),
+        origins: Vec::new(),
         attributes: Vec::new(),
         root_element: NodeId::new(0),
         declaration: None,
@@ -15,7 +16,23 @@ fn empty_document() -> Document<'static> {
         errors: Vec::new(),
         url: None,
         flags: 0,
-    }
+    };
+    document
+        .append(
+            NodeId::new(0),
+            NodeKind::Document,
+            SourceOrigin::input(0..32),
+        )
+        .unwrap();
+    document
+}
+
+/// The first and last child of `parent`, were it to end now.
+fn links(document: &mut Document<'_>, parent: usize) -> (Option<NodeId>, Option<NodeId>) {
+    document.end_subtree(NodeId::new(parent));
+    let node = document.node(NodeId::new(parent)).unwrap();
+    let id = |node: Option<Node<'_, '_>>| node.map(|node| node.id());
+    (id(node.first_child()), id(node.last_child()))
 }
 
 fn state(max_owned_bytes: usize) -> ParserState<'static> {
@@ -53,13 +70,9 @@ fn parsed_text_merges_without_a_second_node_or_link_change() {
 
     assert_eq!(first, merged);
     assert_eq!(document.nodes.len(), 2);
-    assert_eq!(document.nodes[0].first_child, Some(first));
-    assert_eq!(document.nodes[0].last_child, Some(first));
-    assert_eq!(document.nodes[first.index()].next_sibling, None);
-    assert_eq!(
-        document.nodes[first.index()].origin.input_range(),
-        Some(3..5)
-    );
+    assert_eq!(links(&mut document, 0), (Some(first), Some(first)));
+    assert!(document.node(first).unwrap().next_sibling().is_none());
+    assert_eq!(document.origin(first).input_range(), Some(3..5));
     let NodeKind::Text(value) = &document.nodes[first.index()].kind else {
         panic!("text node changed kind")
     };
@@ -94,12 +107,8 @@ fn failed_borrowed_promotion_preserves_value_origin_and_topology() {
         Error::new(ErrorKind::LimitExceeded(Limit::OwnedBytes), 12)
     );
     assert_eq!(document.nodes.len(), before);
-    assert_eq!(document.nodes[0].first_child, Some(first));
-    assert_eq!(document.nodes[0].last_child, Some(first));
-    assert_eq!(
-        document.nodes[first.index()].origin.input_range(),
-        Some(8..9)
-    );
+    assert_eq!(links(&mut document, 0), (Some(first), Some(first)));
+    assert_eq!(document.origin(first).input_range(), Some(8..9));
     let NodeKind::Text(value) = &document.nodes[first.index()].kind else {
         panic!("text node changed kind")
     };
@@ -137,10 +146,7 @@ fn owned_text_uses_spare_capacity_without_spending_budget_or_moving() {
     assert_eq!(value, "ab");
     assert_eq!(value.as_ptr(), initial_pointer);
     assert_eq!(state.owned_budget().remaining_owned(), 0);
-    assert_eq!(
-        document.nodes[text.index()].origin.input_range(),
-        Some(2..4)
-    );
+    assert_eq!(document.origin(text).input_range(), Some(2..4));
 }
 
 #[test]
@@ -160,8 +166,7 @@ fn failed_owned_text_growth_preserves_value_origin_and_topology() {
         .unwrap()
         .unwrap();
     let before_nodes = document.nodes.len();
-    let before_first = document.nodes[0].first_child;
-    let before_last = document.nodes[0].last_child;
+    let before_links = links(&mut document, 0);
     let incoming = "b".repeat(capacity);
     let error = document
         .append_text(
@@ -178,12 +183,8 @@ fn failed_owned_text_growth_preserves_value_origin_and_topology() {
     );
     assert_eq!(state.owned_budget().remaining_owned(), capacity);
     assert_eq!(document.nodes.len(), before_nodes);
-    assert_eq!(document.nodes[0].first_child, before_first);
-    assert_eq!(document.nodes[0].last_child, before_last);
-    assert_eq!(
-        document.nodes[text.index()].origin.input_range(),
-        Some(5..6)
-    );
+    assert_eq!(links(&mut document, 0), before_links);
+    assert_eq!(document.origin(text).input_range(), Some(5..6));
     let NodeKind::Text(Cow::Owned(value)) = &document.nodes[text.index()].kind else {
         panic!("text must retain owned storage")
     };
@@ -224,10 +225,7 @@ fn many_small_text_fragments_have_linear_requested_capacity() {
     };
     assert_eq!(value, &"x".repeat(FRAGMENTS));
     assert_eq!(document.nodes.len(), 2);
-    assert_eq!(
-        document.nodes[text.index()].origin.input_range(),
-        Some(0..FRAGMENTS)
-    );
+    assert_eq!(document.origin(text).input_range(), Some(0..FRAGMENTS));
     let spent = LIMIT - state.owned_budget().remaining_owned();
     assert!(spent <= 4 * FRAGMENTS, "requested {spent} bytes");
 }
@@ -277,8 +275,8 @@ fn empty_text_is_not_published_and_cannot_hide_a_source_gap() {
         .unwrap();
 
     assert_eq!(document.nodes.len(), 2);
-    assert_eq!(document.nodes[text.index()].origin.input_range(), None);
-    assert_eq!(document.nodes[text.index()].origin.physical_context(), 3..9);
+    assert_eq!(document.origin(text).input_range(), None);
+    assert_eq!(document.origin(text).physical_context(), 3..9);
     let NodeKind::Text(value) = &document.nodes[text.index()].kind else {
         panic!("text node changed kind")
     };
@@ -362,6 +360,14 @@ fn non_text_nodes_are_parse_time_coalescing_boundaries() {
         .unwrap();
 
     assert_eq!(document.nodes.len(), 10);
+    document.end_subtree(NodeId::new(0));
+    let next = |id| {
+        document
+            .node(NodeId::new(id))
+            .unwrap()
+            .next_sibling()
+            .map(|node| node.id())
+    };
     assert!(matches!(document.nodes[1].kind, NodeKind::Text(_)));
     assert!(matches!(document.nodes[2].kind, NodeKind::Cdata(_)));
     assert!(matches!(document.nodes[3].kind, NodeKind::Text(_)));
@@ -372,9 +378,72 @@ fn non_text_nodes_are_parse_time_coalescing_boundaries() {
         NodeKind::ProcessingInstruction { .. }
     ));
     assert!(matches!(document.nodes[7].kind, NodeKind::Text(_)));
-    assert!(matches!(document.nodes[8].kind, NodeKind::Element(_)));
+    assert!(matches!(document.nodes[8].kind, NodeKind::Element { .. }));
     assert!(matches!(document.nodes[9].kind, NodeKind::Text(_)));
-    assert_eq!(document.nodes[1].next_sibling, Some(NodeId::new(2)));
-    assert_eq!(document.nodes[2].next_sibling, Some(NodeId::new(3)));
-    assert_eq!(document.nodes[8].next_sibling, Some(NodeId::new(9)));
+    assert_eq!(next(1), Some(NodeId::new(2)));
+    assert_eq!(next(2), Some(NodeId::new(3)));
+    assert_eq!(next(8), Some(NodeId::new(9)));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_input_past_32_bits_keeps_every_origin() {
+    const FAR: usize = u32::MAX as usize;
+    let mut document = empty_document();
+    document.nodes.clear();
+    let root = NodeId::new(0);
+    let input = SourceOrigin::input;
+    (document.append(root, NodeKind::Document, input(0..FAR + 100))).unwrap();
+    let element = (document.append(
+        root,
+        NodeKind::Element(Name::new(Cow::Borrowed("child"), None).unwrap()),
+        input(0..3),
+    ))
+    .unwrap();
+    let mut state = state(16);
+    for (text, range) in [("a", 3..FAR), ("b", FAR..FAR + 1)] {
+        (document.append_text(element, text.into(), input(range), state.owned_budget())).unwrap();
+    }
+    let comment = NodeKind::Comment("c".into());
+    let comment = (document.append(element, comment, input(FAR + 1..FAR + 9))).unwrap();
+    document.close(element, input(FAR + 9..FAR + 13));
+    document.end_subtree(root);
+    let ranges = [0..FAR + 100, 0..FAR + 13, 3..FAR + 1, FAR + 1..FAR + 9];
+    assert!(
+        document
+            .nodes()
+            .map(|node| node.range().unwrap())
+            .eq(ranges)
+    );
+    // Removing a node keeps the others' origins.
+    document.remove_leaves(&[NodeId::new(2)]).unwrap();
+    let ranges = [0..FAR + 100, 0..FAR + 13, FAR + 1..FAR + 9];
+    assert!(
+        document
+            .nodes()
+            .map(|node| node.range().unwrap())
+            .eq(ranges)
+    );
+    assert_eq!(
+        document
+            .node(element)
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .id()
+            .index(),
+        comment.index() - 1
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_record_index_must_fit_32_bits() {
+    let origin = SourceOrigin::input(7..8);
+    assert_eq!(stored(3, origin), Ok(3));
+    let error = Error::new(ErrorKind::LimitExceeded(Limit::Events), 7);
+    assert_eq!(stored(u32::MAX as usize, origin), Err(error));
+    // Links and spans in 32 bits: with 64-bit ones it was 176 bytes.
+    let kind = std::mem::size_of::<NodeKind<'_>>();
+    assert_eq!(std::mem::size_of::<Record<'_>>(), kind + 32);
 }

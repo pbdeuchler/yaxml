@@ -64,6 +64,113 @@ normalization in every element, so the DTD path is measured too. Set
 `YAXML_BENCH_ITERATIONS` to fix their batch size. Record this runner before and
 after the shared-stream refactor with identical fixture bytes and settings.
 
+### Other parsers on real documents (2026-12-21, `0cd0f87da`)
+
+quick-xml 0.42.0, roxmltree 0.21.3 and libxml2 2.15.4 (static, `-O2`)
+against yaxml in one throwaway driver: instructions per input byte
+(difference of 2 and 6 parses) and MB/s (best of 30, parse plus drop; M1
+Max at load 7-10). `quick-ns` is `NsReader` with every attribute split,
+duplicate-checked, resolved and unescaped, the nearest match to `Reader`;
+quick-xml still does not check characters or names. pugixml not measured.
+
+| Document | Reader | quick-ns | libxml2 reader | DOM | roxmltree | libxml2 DOM |
+|---|---:|---:|---:|---:|---:|---:|
+| api-meta | 71.9 / 215 | 62.6 / 254 | 107.5 / 152 | 78.3 / 177 | 47.3 / 389 | 141.5 / 119 |
+| collada-xsd | 45.7 / 323 | 37.9 / 352 | 73.9 / 186 | 50.5 / 285 | 45.9 / 355 | 95.1 / 161 |
+| docbook-rng | 82.6 / 192 | 53.7 / 272 | 93.5 / 144 | 84.4 / 186 | 97.2 / 175 | 125.3 / 122 |
+| doxy-code | 47.9 / 342 | 40.7 / 378 | 77.8 / 187 | 59.7 / 243 | 52.0 / 344 | 98.1 / 158 |
+| doxy-index | 45.6 / 343 | 44.3 / 382 | 80.2 / 195 | 48.9 / 345 | 38.3 / 499 | 94.6 / 183 |
+| packages | 54.6 / 267 | 42.4 / 396 | 84.5 / 185 | 70.9 / 207 | 56.1 / 320 | 107.8 / 156 |
+| sdef | 63.1 / 243 | 52.1 / 278 | 101.9 / 141 | 61.6 / 237 | 58.8 / 293 | 131.3 / 120 |
+| svg | 26.5 / 615 | 37.0 / 457 | 65.1 / 235 | 27.1 / 576 | 22.7 / 818 | 75.1 / 218 |
+
+Geometric means: Reader is 0.88x quick-ns's speed and 1.70x libxml2's
+reader; Document is 0.72x roxmltree's and 1.73x libxml2's tree.
+
+Start tags repeat: "shape" is the element name plus its attribute names, in
+order; the last column is the hit rate of 64 direct-mapped slots.
+
+| Document | Attributes/tag | Shapes | Repeated | 64 slots |
+|---|---:|---:|---:|---:|
+| api-meta | 1.57 | 14 | 99.98% | 91.28% |
+| collada-xsd | 1.05 | 53 | 99.07% | 95.98% |
+| docbook-rng | 0.76 | 16 | 99.74% | 96.26% |
+| doxy-code | 0.60 | 46 | 99.46% | 94.19% |
+| doxy-index | 1.00 | 4 | 99.98% | 99.98% |
+| packages | 0.17 | 23 | 99.84% | 99.04% |
+| sdef | 2.68 | 17 | 99.28% | 96.94% |
+| svg | 3.56 | 27 | 97.85% | 97.69% |
+
+Documents: Matter.bridgesupport, COLLADASchema.xsd, AppleScriptKit.sdef and
+apache_pb.svg from macOS; docbook.rng, comps_0.xml and the Doxygen
+index.xml and parser_8c.xml from the libxml2 2.15.4 source.
+
+#### Tag-shape cache (rejected, same day)
+
+Idea (Mison, Li et al., VLDB 2017): remember the bytes between a tag's
+values (` name='`) in 64 slots, and let a tag that repeats them skip the
+name scan, prefix split, special-name checks and duplicate check. Bar: 15%
+fewer instructions on the documents above. Instructions per document, best
+prototype against `0cd0f87da` (attrs12 and mixed are synthetic):
+
+| Document | Reader | DOM | Push (8 KiB) | Owned |
+|---|---:|---:|---:|---:|
+| api-meta | -2.50% | -2.14% | -2.00% | -2.08% |
+| collada-xsd | +0.25% | -0.17% | +1.96% | +0.06% |
+| docbook-rng | -1.84% | -0.18% | +3.10% | -1.85% |
+| doxy-code | -2.57% | -2.07% | -1.42% | -1.72% |
+| doxy-index | -3.75% | -3.74% | +0.94% | -3.24% |
+| packages | +3.54% | +1.80% | +2.73% | +2.47% |
+| sdef | -3.97% | -4.72% | -3.40% | -3.75% |
+| svg | -13.83% | -13.90% | -4.20% | -11.71% |
+| **Geometric mean** | -3.20% | -3.25% | -0.32% | -2.81% |
+| attrs12 | -37.65% | -37.39% | -32.10% | -29.76% |
+| mixed | +2.36% | +1.72% | +1.58% | +1.62% |
+
+Shapes do repeat, but real tags have few, short attributes (0.17 to 3.56 a
+tag): finding and comparing a shape costs about what the scan it replaces
+does. Only attribute-heavy input gains. A first version was slower on three
+documents (api-meta, packages, svg): its slot used the attribute count, which only the
+slice reader's DTD-free path has, and tags with prefixed or unusually
+spaced attributes were relearned every time. The table is the version with
+both fixed; it was not run through the test suite.
+
+#### Smaller borrowed-DOM nodes (same day)
+
+`Record` keeps its links, subtree end and input span in 32 bits; a first
+child is not stored (preorder: it follows its parent). Origins that are no
+32-bit input span (entity content, mixed text, everything in an input past
+4 GiB) go to a side table, so no input size limit was added; a node index
+past 32 bits is `LimitExceeded(Events)`. The public API is unchanged. A
+smaller layout was measured and rejected: 56-byte records with repeated
+names stored once and `kind()` built on every call.
+
+Baseline `0cd0f87da`; peak RSS in MB, best parse of 75 in ms (M1 Max):
+
+| Document | Peak before | Peak after | roxmltree | Parse before | after | Instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| api-meta | 48.19 | 35.08 | 27.82 | 20.96 | 19.68 | -0.38% |
+| collada-xsd | 8.04 | 6.16 | 4.95 | 1.41 | 1.41 | +3.40% |
+| docbook-rng | 7.85 | 6.05 | 5.00 | 1.44 | 1.44 | +2.08% |
+| doxy-code | 7.73 | 7.77 | 6.11 | 1.98 | 1.73 | -1.71% |
+| doxy-index | 11.57 | 8.96 | 7.32 | 3.43 | 3.66 | +5.83% |
+| packages | 11.04 | 7.90 | 6.21 | 3.04 | 2.52 | -4.34% |
+| sdef | 4.80 | 4.29 | 3.56 | 0.84 | 0.84 | +2.68% |
+| svg | 3.88 | 3.57 | 3.11 | 0.46 | 0.46 | +3.93% |
+
+Geometric means against the baseline (tree walk = names, text and attribute
+counts by recursion; XPath = `count(//*[@name])`), instructions:
+
+| Layout | Peak | Parse speed | Parse | Walk | Save | XPath |
+|---|---:|---:|---:|---:|---:|---:|
+| Kept | -18.40% | 1.04x | +1.39% | +4.11% | +0.26% | +1.97% |
+| 56 bytes | -29.43% | 1.07x | +1.53% | +29.62% | +3.83% | +15.21% |
+
+User time of the walk on four documents: kept 8-13% less, 56 bytes
+14-27% more. (The 56-byte peak and speed are from its first version,
+before its links were reworked for reads.) The kept layout parses at 0.75x
+roxmltree's speed, as before: node size is not that gap.
+
 ### Allocation reuse, duplicate checks, event copies (2026-12-21, from `237f28771`)
 
 Instructions per document (difference of N- and 2N-document runs, minimum

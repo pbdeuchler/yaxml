@@ -373,3 +373,66 @@ fn stored_attributes_match_the_owned_tree() {
         }
     }
 }
+
+#[test]
+fn links_and_origins_match_the_owned_tree() {
+    use yaxml::{OwnedDocument, OwnedNodeId, ParseOptions, options};
+    let entities = "<!DOCTYPE r [<!ENTITY t 'x'><!ENTITY e '<b>1<c/></b>y'>]>";
+    let bodies = [
+        "<r/>",
+        "<r></r><!--after--><?p d?>",
+        "<r>\n <a>\n  <b/>\n  </a>\n <c> </c>\n</r>",
+        "<r>a&t;b&e;c<d>&e;</d>&t;</r>",
+        "<r><![CDATA[a]]>b<?p?><?q d?><p:x xmlns:p='u'/><x xmlns='u'/><x/><p:x xmlns:p='v'/></r>",
+    ];
+    for (body, flags) in bodies.iter().flat_map(|body| {
+        [
+            0,
+            options::NOENT,
+            options::NOBLANKS,
+            options::NOENT | options::NOBLANKS,
+        ]
+        .map(|flags| (body, flags))
+    }) {
+        let input = format!("{entities}{body}");
+        let borrowed = Document::parse_with(input.as_bytes(), ParseOptions::new(flags)).unwrap();
+        let owned = OwnedDocument::parse_with(input.as_bytes(), ParseOptions::new(flags)).unwrap();
+        // Positions in document order: the trees number nodes differently.
+        let ids: Vec<OwnedNodeId> = owned.nodes().map(|node| node.id()).collect();
+        let place = |id| ids.iter().position(|&other| other == id).unwrap();
+        let first = borrowed.root().id();
+        let nodes: Vec<_> = borrowed.nodes().collect();
+        let at = |id| nodes.iter().position(|node| node.id() == id).unwrap();
+        assert_eq!(at(first), 0);
+        assert_eq!(nodes.len(), ids.len(), "{body} {flags:x}");
+        for (node, other) in nodes.iter().zip(owned.nodes()) {
+            let links = [
+                node.parent(),
+                node.first_child(),
+                node.last_child(),
+                node.next_sibling(),
+                node.previous_sibling(),
+            ];
+            let expected = [
+                other.parent(),
+                other.first_child(),
+                other.last_child(),
+                other.next_sibling(),
+                other.previous_sibling(),
+            ];
+            assert_eq!(
+                links.map(|node| node.map(|node| at(node.id()))),
+                expected.map(|node| node.map(|node| place(node.id()))),
+                "{body} {flags:x}: {node:?}"
+            );
+            assert_eq!(node.range(), other.range(), "{body} {flags:x}: {node:?}");
+            assert_eq!(node.text(), other.text());
+            let name = other.name();
+            assert_eq!(
+                node.name().map(|name| (name.qualified(), name.namespace())),
+                name.as_ref()
+                    .map(|name| (name.qualified(), name.namespace()))
+            );
+        }
+    }
+}
