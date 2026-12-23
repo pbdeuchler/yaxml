@@ -18,7 +18,8 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::name::{name_char, name_start};
+use crate::chars::is_blank as blank;
+use crate::name::{is_name, is_ncname, is_nmtoken};
 use crate::regexp::{self, Regex};
 
 mod decimal;
@@ -355,10 +356,10 @@ impl Type {
         Some(match self {
             AnySimpleType | String | NormalizedString | Token => Data::Text(text.into()),
             Language => return named(language(text)),
-            NmToken => return named(!text.is_empty() && text.chars().all(|c| name_char(c, true))),
-            Name => return named(is_name(text, true)),
-            NCName | Id | IdRef => return named(is_name(text, false)),
-            Entity => return named(is_name(text, false) && context?.has_unparsed_entity(text)),
+            NmToken => return named(is_nmtoken(text)),
+            Name => return named(is_name(text)),
+            NCName | Id | IdRef => return named(is_ncname(text)),
+            Entity => return named(is_ncname(text) && context?.has_unparsed_entity(text)),
             NmTokens | IdRefs | Entities => {
                 let item = self.item()?;
                 let mut count = 0;
@@ -429,11 +430,6 @@ impl Type {
     }
 }
 
-fn is_name(text: &str, colon: bool) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| name_start(c, colon)) && chars.all(|c| name_char(c, colon))
-}
-
 /// `xmlSchemaCheckLanguageType`: `[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*`.
 fn language(text: &str) -> bool {
     let mut parts = text.split('-');
@@ -453,7 +449,7 @@ fn qname(ty: Type, text: &str, context: Option<&dyn Context>) -> Option<Data> {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, text),
     };
-    if !prefix.is_none_or(|prefix| is_name(prefix, false)) || !is_name(local, false) {
+    if !prefix.is_none_or(is_ncname) || !is_ncname(local) {
         return None;
     }
     let Some(context) = context else {
@@ -618,10 +614,6 @@ impl From<Ordering> for Comparison {
             Ordering::Greater => Self::Greater,
         }
     }
-}
-
-fn blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// libxml2's `xmlSchemaCompare{Preserve,Replace}CollapseStrings`: `x`

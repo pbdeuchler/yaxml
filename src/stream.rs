@@ -2,7 +2,7 @@ use crate::encoding::{DecodeProgress, Decoded, Decoder, SourceEncoding, TokenSpa
 use crate::escape::invalid_char;
 use crate::parser::{Budget, ParserState};
 use crate::tokenizer::{TokenKind, Tokenizer, complete_token};
-use crate::{Attributes, DecodeLimits, Error, ErrorKind, Event, Limits, SourceOrigin};
+use crate::{DecodeLimits, Error, ErrorKind, Event, Limits, SourceOrigin};
 
 pub(crate) mod dtd;
 
@@ -122,12 +122,29 @@ impl Stream {
         })
     }
 
-    pub(crate) fn has_token(&self) -> bool {
-        self.tokenizer.current().is_some()
+    /// Once the preamble is drained, UTF-8 has no decoder carry. The
+    /// decoder and tokenizer advance by the same amount on success.
+    #[inline]
+    pub(crate) fn forwarding(&self) -> Option<(usize, usize)> {
+        self.decoder
+            .utf8_allowance()
+            .map(|n| (self.decoder.position(), n))
     }
 
-    pub(crate) fn token_kind(&self) -> Option<TokenKind> {
-        self.tokenizer.current().map(|(kind, _, _)| kind)
+    #[inline(always)]
+    pub(crate) fn forward_utf8(&mut self, input: &[u8]) -> Result<usize, Error> {
+        debug_assert!(
+            self.decoder
+                .utf8_allowance()
+                .is_some_and(|n| input.len() <= n)
+        );
+        let consumed = self.tokenizer.advance(input)?;
+        self.decoder.skip_utf8(consumed);
+        Ok(consumed)
+    }
+
+    pub(crate) fn has_token(&self) -> bool {
+        self.tokenizer.current().is_some()
     }
 
     pub(crate) fn is_non_event(&self) -> bool {
@@ -139,7 +156,8 @@ impl Stream {
     /// Whether a ready DOCTYPE token starts the DTD session: recovery reads
     /// one inside the root as invalid markup.
     pub(crate) fn hands_over(&self) -> bool {
-        !(self.state.recovers() && self.state.in_content())
+        matches!(self.tokenizer.current(), Some((TokenKind::Dtd, ..)))
+            && !(self.state.recovers() && self.state.in_content())
     }
 
     /// Under `RECOVER`, whether a kept undeclared reference ends next.
@@ -168,6 +186,7 @@ impl Stream {
 
     /// Releases the token; a declaration that selected a byte charset or an
     /// EBCDIC code page takes effect here, before any byte after it is decoded.
+    #[inline]
     pub(crate) fn release(&mut self) {
         self.tokenizer.release();
         let encoding = self.state.encoding();
@@ -226,9 +245,7 @@ impl Stream {
             if input.is_empty() {
                 return Ok(0);
             }
-            let consumed = self.tokenizer.advance(input)?;
-            self.decoder.skip_utf8(consumed);
-            return Ok(consumed);
+            return self.forward_utf8(input);
         }
         let tokenizer = &mut self.tokenizer;
         let state = &mut self.state;
@@ -353,11 +370,35 @@ impl Stream {
     #[cfg(test)]
     pub(crate) fn event(&mut self) -> Result<(Event<'_>, SourceOrigin), Error> {
         let position = self.position();
-        let origin = token_origin(&self.tokenizer);
-        let mut event = parse_event(&self.tokenizer, &mut self.state)?
-            .ok_or_else(|| Error::new(ErrorKind::InvalidState, position))?;
+        let (event, origin) =
+            Self::parse_ready::<false>(&self.tokenizer, &mut self.state, &mut self.recovery)?;
+        let mut event = event.ok_or_else(|| Error::new(ErrorKind::InvalidState, position))?;
         self.state.lend_event(&mut event);
         Ok((event, origin))
+    }
+
+    /// Shared by callback and lending delivery. Only recovery can shorten
+    /// the origin of a token by replaying part of it.
+    #[inline(always)]
+    fn parse_ready<'a, const REREADS: bool>(
+        tokenizer: &'a Tokenizer,
+        state: &mut ParserState<'static>,
+        recovery: &mut Option<Box<Recovery>>,
+    ) -> Result<(Option<Event<'a>>, SourceOrigin), Error> {
+        if REREADS {
+            let recovery = recovery.as_mut().expect("recovering stream");
+            return parse_recovering(tokenizer, state, recovery);
+        }
+        let Some((kind, bytes, span)) = tokenizer.current() else {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                tokenizer.source_position(),
+            ));
+        };
+        let raw = validate(kind, bytes, span, tokenizer.screened())
+            .map_err(|error| declaration_first(kind, bytes, span, state, error))?;
+        parse_valid(kind, raw, span, state)
+            .map(|event| (event, SourceOrigin::input(span.source.clone())))
     }
 
     /// Callback delivery for the DTD-free token loop. Returns the accepted
@@ -372,28 +413,13 @@ impl Stream {
         emit: &mut impl FnMut(&Event<'_>, SourceOrigin, &mut Budget) -> Result<(), Error>,
     ) -> Result<(usize, Option<bool>), Error> {
         if self.recovery.is_some() {
-            return self.drive_recovering(input, finalizing, standalone, last_origin, emit);
+            return self.drive_tokens::<true>(input, finalizing, standalone, last_origin, emit);
         }
         self.drive_tokens::<false>(input, finalizing, standalone, last_origin, emit)
     }
 
-    /// [`Stream::drive`] under `RECOVER`, out of the strict path.
-    #[cold]
-    #[inline(never)]
-    fn drive_recovering(
-        &mut self,
-        input: &[u8],
-        finalizing: bool,
-        standalone: &mut bool,
-        last_origin: &mut Option<SourceOrigin>,
-        emit: &mut impl FnMut(&Event<'_>, SourceOrigin, &mut Budget) -> Result<(), Error>,
-    ) -> Result<(usize, Option<bool>), Error> {
-        self.drive_tokens::<true>(input, finalizing, standalone, last_origin, emit)
-    }
-
     /// [`Stream::drive`]; `REREADS` is recovery ([`Recovery`]), so strict
     /// parsing compiles without its checks.
-    #[inline(always)]
     fn drive_tokens<const REREADS: bool>(
         &mut self,
         input: &[u8],
@@ -404,27 +430,15 @@ impl Stream {
     ) -> Result<(usize, Option<bool>), Error> {
         let mut consumed = 0;
         loop {
-            if let Some((kind, bytes, span)) = self.tokenizer.current() {
-                if kind == TokenKind::Dtd && self.hands_over() {
+            if self.has_token() {
+                if self.hands_over() {
                     return Ok((consumed, None));
                 }
-                let (event, origin) = if REREADS {
-                    let recovery = self.recovery.as_mut().expect("recovering stream");
-                    parse_recovering(&self.tokenizer, &mut self.state, recovery)?
-                } else {
-                    let raw = validate(kind, bytes, span, self.tokenizer.screened()).map_err(
-                        |error| declaration_first(kind, bytes, span, &mut self.state, error),
-                    )?;
-                    #[allow(
-                        clippy::question_mark,
-                        reason = "`?` rewraps the event through `Try::branch`: a copy per token"
-                    )]
-                    let event = match parse_valid(kind, raw, span, &mut self.state) {
-                        Ok(event) => event,
-                        Err(error) => return Err(error),
-                    };
-                    (event, SourceOrigin::input(span.source.clone()))
-                };
+                let (event, origin) = Self::parse_ready::<REREADS>(
+                    &self.tokenizer,
+                    &mut self.state,
+                    &mut self.recovery,
+                )?;
                 deliver(
                     &mut self.state,
                     event,
@@ -469,6 +483,7 @@ impl Stream {
     /// once, and tokenizer and decoder counters (including a text token's
     /// consumed `<`) advance exactly as buffering each token would. Stops
     /// before anything the incremental tokenizer must classify or diagnose.
+    #[inline(never)]
     fn drive_chunk(
         &mut self,
         input: &[u8],
@@ -490,30 +505,41 @@ impl Stream {
         let window = &input[*consumed..*consumed + allowance.min(input.len() - *consumed)];
         let text = valid_prefix(window);
         let limit = self.tokenizer.borrow_limit();
-        // `at` starts the next token; `used` counts consumed window bytes,
-        // which include a text token's terminating `<`.
-        let (mut at, mut used) = (0, 0);
-        while let Some((kind, length)) = complete_token(&text.as_bytes()[at..]) {
-            if length > limit {
-                break;
-            }
+        let mut progress = Progress {
+            tokenizer: &mut self.tokenizer,
+            decoder: &mut self.decoder,
+            consumed,
+            base,
+            end: 0,
+            kind: TokenKind::Start,
+        };
+        let mut at = 0;
+        while at < text.len() {
+            let tail = &text[at..];
+            let plain = self.state.scan_plain(tail, limit, false);
+            let (kind, length) = match &plain {
+                Some(token) => token.extent(),
+                None => match complete_token(tail.as_bytes()) {
+                    Some(extent) if extent.1 <= limit => extent,
+                    _ => break,
+                },
+            };
             let end = at + length;
-            let through = end + usize::from(kind == TokenKind::Text);
-            self.tokenizer.skip_borrowed(kind, base + end);
-            self.decoder.skip_utf8(through - used);
-            *consumed += through - used;
-            used = through;
+            progress.end = end;
+            progress.kind = kind;
             let range = base + at..base + end;
-            let span = TokenSpan {
-                decoded: range.clone(),
-                source: range.clone(),
-                encoding: SourceEncoding::Utf8,
+            let copy = |raw, offset, budget: &mut Budget| budget.copy(raw, offset);
+            let result = match &plain {
+                Some(token) => self.state.read_plain(token, range.start, copy),
+                None => self
+                    .state
+                    .process_token(kind, &tail[..length], range.clone(), copy),
             };
             #[allow(
                 clippy::question_mark,
                 reason = "`?` rewraps the event through `Try::branch`: a copy per token"
             )]
-            let event = match parse_valid(kind, &text[at..end], &span, &mut self.state) {
+            let event = match result {
                 Ok(event) => event,
                 Err(error) => return Err(error),
             };
@@ -526,8 +552,11 @@ impl Stream {
                 last_origin,
                 emit,
             )?;
-            self.release();
-            if self.state.encoding() != SourceEncoding::Utf8 {
+            // Nothing is held by the tokenizer. Only a declaration can
+            // change how to decode the rest of the input.
+            if kind == TokenKind::Instruction && self.state.encoding() != SourceEncoding::Utf8 {
+                drop(progress);
+                self.release();
                 break;
             }
             at = end;
@@ -537,7 +566,7 @@ impl Stream {
 
     /// Processes the ready token, which `is_non_event` classified.
     pub(crate) fn skip_non_event(&mut self) -> Result<(), Error> {
-        parse_event(&self.tokenizer, &mut self.state).map(drop)
+        Self::parse_ready::<false>(&self.tokenizer, &mut self.state, &mut self.recovery).map(drop)
     }
 }
 
@@ -583,6 +612,29 @@ fn decode(
     }
 }
 
+/// The decoder and tokenizer are idle while a validated UTF-8 run
+/// is delivered. Commit its cursor once, even on error or callback panic.
+struct Progress<'a> {
+    tokenizer: &'a mut Tokenizer,
+    decoder: &'a mut Decoder,
+    consumed: &'a mut usize,
+    base: usize,
+    end: usize,
+    kind: TokenKind,
+}
+
+impl Drop for Progress<'_> {
+    fn drop(&mut self) {
+        if self.end != 0 {
+            let used = self.end + usize::from(self.kind == TokenKind::Text);
+            self.tokenizer
+                .skip_borrowed(self.kind, self.base + self.end);
+            self.decoder.skip_utf8(used);
+            *self.consumed += used;
+        }
+    }
+}
+
 /// Smallest remaining chunk worth scanning for complete tokens in place.
 const MIN_CHUNK_WINDOW: usize = 32;
 
@@ -601,56 +653,39 @@ fn deliver(
     let Some(mut event) = event else {
         return Ok(());
     };
-    if let Event::Declaration(declaration) = &event {
-        *standalone = declaration.standalone == Some(true);
-    }
-    *last_origin = Some(origin);
-    let budget = state.lend_event(&mut event);
+    let budget = publish(state, &mut event, origin, standalone, last_origin);
     emit(&event, origin, budget)?;
-    if let Event::Start(element) | Event::Empty(element) = event
-        && let Attributes::Owned(list) = element.attributes
-    {
-        // Only the allocation returns; it no longer borrows the state.
-        let list = crate::parser::emptied(list);
+    if let Some(list) = crate::parser::released_attributes(event) {
         state.recycle_attributes(list);
     }
     Ok(())
 }
 
+#[inline(always)]
+fn publish<'a>(
+    state: &'a mut ParserState<'static>,
+    event: &mut Event<'a>,
+    origin: SourceOrigin,
+    standalone: &mut bool,
+    last_origin: &mut Option<SourceOrigin>,
+) -> &'a mut Budget {
+    if let Event::Declaration(declaration) = event {
+        *standalone = declaration.standalone == Some(true);
+    }
+    *last_origin = Some(origin);
+    state.lend_event(event)
+}
+
+fn utf8_prefix(input: &[u8]) -> &str {
+    std::str::from_utf8(input).unwrap_or_else(|error| {
+        std::str::from_utf8(&input[..error.valid_up_to()]).expect("validated prefix")
+    })
+}
+
 /// The longest prefix of `input` that is valid UTF-8 made of XML characters.
 pub(crate) fn valid_prefix(input: &[u8]) -> &str {
-    let text = std::str::from_utf8(input).unwrap_or_else(|error| {
-        std::str::from_utf8(&input[..error.valid_up_to()]).expect("validated prefix")
-    });
+    let text = utf8_prefix(input);
     &text[..invalid_char(text).unwrap_or(text.len())]
-}
-
-/// Origin of the ready token; the input span when none is ready.
-fn token_origin(tokenizer: &Tokenizer) -> SourceOrigin {
-    let position = tokenizer.source_position();
-    SourceOrigin::input(
-        tokenizer
-            .current()
-            .map_or(position..position, |(_, _, span)| span.source.clone()),
-    )
-}
-
-/// The ready token's event. Hot callers take the origin separately so the
-/// event is returned in place instead of being rewrapped with it.
-#[inline(always)]
-fn parse_event<'token>(
-    tokenizer: &'token Tokenizer,
-    state: &mut ParserState<'static>,
-) -> Result<Option<Event<'token>>, Error> {
-    let Some((kind, bytes, span)) = tokenizer.current() else {
-        return Err(Error::new(
-            ErrorKind::InvalidState,
-            tokenizer.source_position(),
-        ));
-    };
-    let raw = validate(kind, bytes, span, tokenizer.screened())
-        .map_err(|error| declaration_first(kind, bytes, span, state, error))?;
-    parse_valid(kind, raw, span, state)
 }
 
 /// A character outside `Char` in the XML declaration is reported after the
@@ -687,13 +722,10 @@ fn parse_valid<'token>(
     if span.encoding != SourceEncoding::Utf8 {
         return parse_decoded(kind, raw, span, state);
     }
-    // `match`, not `map_err`: each rewrap of the event is a copy.
-    match state.process_token(kind, raw, span.decoded.clone(), |raw, offset, budget| {
+    // UTF-8 token offsets are already source offsets.
+    state.process_complete(kind, raw, span.decoded.clone(), |raw, offset, budget| {
         budget.copy(raw, offset)
-    }) {
-        Ok(event) => Ok(event),
-        Err(error) => Err(span.map_error(raw, error)),
-    }
+    })
 }
 
 /// [`parse_valid`] for a decoded token: kept errors count source bytes, as
@@ -724,8 +756,7 @@ fn parse_recovering<'token>(
 ) -> Result<(Option<Event<'token>>, SourceOrigin), Error> {
     let (kind, bytes, span) = tokenizer.current().expect("a ready token");
     // Screened: only invalid markup can end inside a character.
-    let valid = std::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len);
-    let raw = std::str::from_utf8(&bytes[..valid]).expect("valid prefix");
+    let raw = utf8_prefix(bytes);
     let recorded = state.errors().len();
     let event =
         state.read_token::<true, _>(kind, raw, span.decoded.clone(), |raw, offset, budget| {

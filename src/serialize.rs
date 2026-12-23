@@ -48,12 +48,12 @@ fn write<'document, W: Write>(
     while let Some(mut node) = current {
         let child = node.first_child();
         if let Some(name) = node.name() {
-            node.attributes(&mut attributes, max_attributes, writer.position())
+            let items = node
+                .attributes(&mut attributes, max_attributes, writer.position())
                 .map_err(WriteError::Xml)?;
-            // The attribute metadata vector is reused for every element.
             let element = Element {
                 name,
-                attributes: Attributes::Borrowed(&attributes),
+                attributes: Attributes::Borrowed(items),
             };
             let event = if child.is_some() {
                 Event::Start(element)

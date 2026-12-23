@@ -61,29 +61,44 @@ pub(crate) fn find_byte(
     search(tail, from + blocks.len() * 16)
 }
 
-/// Occurrences of `a` and of `b` in `bytes`, without a branch per byte:
-/// per-lane `u8` counters over 32-byte blocks (vector compares and
-/// subtracts with SSE2, AVX2 or NEON alike), reduced every 255 blocks before
-/// a lane can wrap. A `memchr` loop costs an iteration per match; this costs
-/// the same at any density.
-pub(crate) fn count_pair(bytes: &[u8], a: u8, b: u8) -> (usize, usize) {
-    let lanes = |lanes: &[u8; 32]| lanes.iter().map(|&n| usize::from(n)).sum::<usize>();
-    let (blocks, tail) = bytes.as_chunks::<32>();
-    let mut sums = (0, 0);
-    for run in blocks.chunks(255) {
+/// One node for each opening delimiter except end tags, and one for
+/// each gap between tags. Quoted delimiters can skew the estimate.
+/// Count adjacent pairs in overlapping windows. Each lane can add
+/// two nodes per step, so reduce before the 128th step.
+pub(crate) fn tree_capacity(bytes: &[u8]) -> (usize, usize) {
+    let Some((_, rest)) = bytes.split_first() else {
+        return (0, 0);
+    };
+    let lanes = |v: &[u8; 32]| v.iter().map(|&n| usize::from(n)).sum::<usize>();
+    let (prior, _) = bytes.as_chunks::<32>();
+    let (blocks, tail) = rest.as_chunks::<32>();
+    let mut sums = (0, usize::from(bytes[0] == b'='));
+    let mut pos = 0;
+    for (run, preceding) in blocks.chunks(127).zip(prior.chunks(127)) {
+        // Text and long attribute values often occupy whole runs. Check
+        // both ends of the overlapping pairs before skipping a run.
+        let end = pos + run.len() * 32;
+        if run.len() >= 8 && memchr2(b'<', b'=', &bytes[pos..=end]).is_none() {
+            pos = end;
+            continue;
+        }
         let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
-        for block in run {
-            for ((x, y), &byte) in x.iter_mut().zip(&mut y).zip(block) {
-                *x += u8::from(byte == a);
-                *y += u8::from(byte == b);
+        for (block, prior) in run.iter().zip(preceding) {
+            for i in 0..32 {
+                x[i] += u8::from((prior[i] == b'<') & (block[i] != b'/'))
+                    + u8::from((prior[i] != b'>') & (block[i] == b'<'));
+                y[i] += u8::from(block[i] == b'=');
             }
         }
-        sums = (sums.0 + lanes(&x), sums.1 + lanes(&y));
+        pos = end;
+        sums.0 += lanes(&x);
+        sums.1 += lanes(&y);
     }
-    let tail = (tail.iter()).fold((0, 0), |(x, y), &byte| {
-        (x + usize::from(byte == a), y + usize::from(byte == b))
-    });
-    (sums.0 + tail.0, sums.1 + tail.1)
+    for (&prev, &b) in bytes[pos..].iter().zip(tail) {
+        sums.0 += usize::from(prev == b'<' && b != b'/') + usize::from(prev != b'>' && b == b'<');
+        sums.1 += usize::from(b == b'=');
+    }
+    (sums.0.min(bytes.len() / 2), sums.1)
 }
 
 /// Byte offset of the first character outside `xml_char`. In valid UTF-8
@@ -291,6 +306,9 @@ fn normalize_runs(
     // Unchanged runs between special bytes are copied whole; every special
     // byte is ASCII, so run boundaries are character boundaries.
     let (mut run, mut i) = (0, 0);
+    // Recovery can leave another ampersand before the same semicolon.
+    // Keep its offset (or the end of the input) to bound total search work.
+    let mut terminator = 0;
     while let Some(&byte) = bytes.get(i) {
         let special = match byte {
             b'&' => references,
@@ -302,21 +320,19 @@ fn normalize_runs(
             i += 1;
             continue;
         }
-        out.push_str(&raw[run..i]);
+        if run != i {
+            out.push_str(&raw[run..i]);
+        }
         match byte {
             b'&' => {
                 let start = i + 1;
-                let value = memchr(b';', &bytes[start..])
-                    .map(|n| start + n)
-                    .ok_or(Error::new(ErrorKind::InvalidReference, offset + i))
-                    .and_then(|end| Ok((reference(&raw[start..end], offset + i)?, end + 1)));
-                match value {
+                match reference(raw, start, &mut terminator) {
                     Ok((value, end)) => {
                         out.push(value);
                         i = end;
                     }
-                    Err(error) => {
-                        recover(error)?;
+                    Err(kind) => {
+                        recover(Error::new(kind, offset + i))?;
                         let (value, end) = malformed_reference(&raw[start..]);
                         if attribute && value.is_none() && bytes.get(start) == Some(&b'#') {
                             let at = offset + start + end;
@@ -368,25 +384,45 @@ fn malformed_reference(rest: &str) -> (Option<char>, usize) {
     (value, end + usize::from(closed))
 }
 
-/// The character named by a predefined or numeric reference body.
-fn reference(entity: &str, offset: usize) -> Result<char, Error> {
-    match entity.strip_prefix('#') {
-        Some(number) => numeric_reference(number).ok_or(ErrorKind::InvalidReference),
-        None => predefined(entity).ok_or(ErrorKind::UnknownEntity),
+/// Resolve the reference immediately after an ampersand, returning the
+/// offset after its semicolon. A missing delimiter takes precedence over
+/// an unknown name, even when recovery consumes only part of that name.
+#[inline(always)]
+fn reference(raw: &str, start: usize, terminator: &mut usize) -> Result<(char, usize), ErrorKind> {
+    let bytes = &raw.as_bytes()[start..];
+    if let Some((value, [b';', tail @ ..])) = predefined_prefix(bytes) {
+        return Ok((value, raw.len() - tail.len()));
     }
-    .map_err(|kind| Error::new(kind, offset))
+    if start > *terminator {
+        *terminator = memchr(b';', bytes).map_or(raw.len(), |n| start + n);
+    }
+    if *terminator == raw.len() {
+        return Err(ErrorKind::InvalidReference);
+    }
+    let number = raw[start..*terminator]
+        .strip_prefix('#')
+        .ok_or(ErrorKind::UnknownEntity)?;
+    let value = numeric_reference(number).ok_or(ErrorKind::InvalidReference)?;
+    Ok((value, *terminator + 1))
 }
 
-/// The character of a predefined entity.
-pub(crate) fn predefined(name: &str) -> Option<char> {
-    Some(match name {
-        "lt" => '<',
-        "gt" => '>',
-        "amp" => '&',
-        "apos" => '\'',
-        "quot" => '"',
+/// Match the five fixed names once. Raw XML requires a semicolon next;
+/// callers with an isolated entity name require the end of the slice.
+#[inline(always)]
+fn predefined_prefix(bytes: &[u8]) -> Option<(char, &[u8])> {
+    Some(match bytes {
+        [b'l', b't', rest @ ..] => ('<', rest),
+        [b'g', b't', rest @ ..] => ('>', rest),
+        [b'a', b'm', b'p', rest @ ..] => ('&', rest),
+        [b'a', b'p', b'o', b's', rest @ ..] => ('\'', rest),
+        [b'q', b'u', b'o', b't', rest @ ..] => ('"', rest),
         _ => return None,
     })
+}
+
+pub(crate) fn predefined(name: &str) -> Option<char> {
+    let (value, tail) = predefined_prefix(name.as_bytes())?;
+    tail.is_empty().then_some(value)
 }
 
 /// The character named by the digits of a character reference after `&#`,
@@ -408,6 +444,64 @@ pub(crate) fn numeric_reference(number: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predefined_names_require_the_exact_boundary() {
+        for (name, value) in [
+            ("amp", '&'),
+            ("lt", '<'),
+            ("gt", '>'),
+            ("quot", '"'),
+            ("apos", '\''),
+        ] {
+            assert_eq!(predefined(name), Some(value));
+            assert_eq!(predefined(&format!("{name};")), None);
+            for (suffix, expected) in [
+                (";é", Ok((value, name.len() + 2))),
+                ("", Err(ErrorKind::InvalidReference)),
+                ("x;", Err(ErrorKind::UnknownEntity)),
+                ("é;", Err(ErrorKind::UnknownEntity)),
+            ] {
+                let raw = format!("&{name}{suffix}");
+                assert_eq!(super::reference(&raw, 1, &mut 0), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_recovery_keeps_semicolon_and_error_precedence() {
+        use ErrorKind::{InvalidReference as Invalid, UnknownEntity as Unknown};
+        for (raw, expected, errors) in [
+            (
+                "&&amp;&x&#65;&lt;",
+                "&A<",
+                &[(Unknown, 0), (Unknown, 6)][..],
+            ),
+            ("&a&&z", "", &[(Invalid, 0), (Invalid, 2), (Invalid, 3)]),
+            ("&#x&é;&amp;&#x41;", "&A", &[(Invalid, 0), (Unknown, 3)]),
+        ] {
+            let mut found = Vec::new();
+            let mut out = String::new();
+            normalize_text(raw, 8, (false, true, true), &mut out, |error| {
+                found.push((error.kind, error.offset - 8));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(found, errors);
+            assert_eq!(out, expected);
+        }
+        let input = "&".repeat(65536);
+        let mut count = 0;
+        let mut out = String::new();
+        normalize_text(&input, 0, (false, true, true), &mut out, |error| {
+            assert_eq!(error, Error::new(Invalid, count));
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, input.len());
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn malformed_references_are_dropped_as_far_as_libxml2_reads_them() {
@@ -455,11 +549,12 @@ mod tests {
             .map(|(i, _)| i)
     }
 
-    /// Every tail length, and runs past the 255 blocks a `u8` lane holds.
+    /// Include pairs across vector and reduction boundaries. A run of
+    /// opening delimiters increments the same lane twice per block.
     #[test]
-    fn count_pair_matches_a_bytewise_count() {
-        let mixed = |i: usize| b"<=a<\0=\xff"[(i * i + i / 3) % 7];
-        for length in (0..100).chain([8159, 8160, 8161, 8192, 20_000]) {
+    fn tree_capacity_matches_scalar_windows() {
+        let mixed = |i: usize| b"<=a</>\0=\xff><"[(i * i + i / 3) % 11];
+        for length in (0..100).chain([4064, 4065, 4066, 8129, 8192, 20_000]) {
             let sources: [Vec<u8>; 4] = [
                 vec![b'<'; length],
                 vec![b'='; length],
@@ -467,9 +562,38 @@ mod tests {
                 (0..length).map(mixed).collect(),
             ];
             for bytes in sources {
-                let count = |wanted| bytes.iter().filter(|&&byte| byte == wanted).count();
-                let expected = (count(b'<'), count(b'='));
-                assert_eq!(count_pair(&bytes, b'<', b'='), expected, "{length}");
+                let starts = bytes
+                    .windows(2)
+                    .filter(|w| w[0] == b'<' && w[1] != b'/')
+                    .count();
+                let gaps = bytes
+                    .windows(2)
+                    .filter(|w| w[0] != b'>' && w[1] == b'<')
+                    .count();
+                let attributes = bytes.iter().filter(|&&byte| byte == b'=').count();
+                let expected = ((starts + gaps).min(length / 2), attributes);
+                assert_eq!(tree_capacity(&bytes), expected, "{length}");
+            }
+        }
+    }
+
+    #[test]
+    fn tree_capacity_counts_text_between_elements_but_skips_end_tags() {
+        assert_eq!(tree_capacity(b"<r><x a='b'/><y/></r>"), (3, 1));
+        assert_eq!(tree_capacity(b"<r>\n<x a='b'/>\n<y>v</y>\n</r>"), (7, 1));
+    }
+
+    #[test]
+    fn tree_capacity_preserves_pairs_at_both_edges_of_sparse_runs() {
+        for boundary in [256, 4064, 8128, 12_192] {
+            for at in boundary - 1..=boundary + 1 {
+                let mut input = vec![b'x'; 16_257];
+                input[at] = b'<';
+                assert_eq!(tree_capacity(&input), (2, 0));
+                input[at + 1] = b'/';
+                assert_eq!(tree_capacity(&input), (1, 0));
+                input[at] = b'=';
+                assert_eq!(tree_capacity(&input), (0, 1));
             }
         }
     }

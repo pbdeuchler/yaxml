@@ -12,9 +12,9 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::allocator::{self, Allocator, Global};
-use crate::fallible::collected;
 use crate::options::Flags;
-use crate::parser::Budget;
+use crate::parser::{Budget, Leaf};
+use crate::reader::Slice;
 use crate::xpath::tree::{self, NamespaceBinding};
 use crate::{
     Attribute, Declaration, Doctype, Error, ErrorKind, Event, Limit, Limits, Name, NodeId, Reader,
@@ -427,8 +427,20 @@ impl Pool {
         offset: usize,
         budget: &mut Budget,
     ) -> Result<Range<usize>, Error> {
+        let range = self.reserve(value.len(), offset, budget)?;
+        self.0.push_str(value);
+        Ok(range)
+    }
+
+    #[inline]
+    fn reserve(
+        &mut self,
+        additional: usize,
+        offset: usize,
+        budget: &mut Budget,
+    ) -> Result<Range<usize>, Error> {
         let start = self.0.len();
-        let needed = start + value.len();
+        let needed = start.saturating_add(additional);
         if needed > self.0.capacity() {
             let target = self
                 .0
@@ -449,7 +461,6 @@ impl Pool {
                 .try_reserve_exact(target - start)
                 .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
         }
-        self.0.push_str(value);
         Ok(start..needed)
     }
 
@@ -462,10 +473,50 @@ impl Pool {
         budget: &mut Budget,
     ) -> Result<Range<usize>, Error> {
         if range.end != self.0.len() {
-            return self.store(&[&self.0[range], value].concat(), offset, budget);
+            // HTML can append to earlier text after another node has
+            // written to the pool. Reserve the whole join before copying.
+            let joined = self.reserve(range.len() + value.len(), offset, budget)?;
+            self.0.extend_from_within(range);
+            self.0.push_str(value);
+            return Ok(joined);
         }
         let added = self.store(value, offset, budget)?;
         Ok(range.start..added.end)
+    }
+
+    #[inline]
+    fn doctype(
+        &mut self,
+        doctype: Doctype<'_>,
+        offset: usize,
+        budget: &mut Budget,
+    ) -> Result<Content, Error> {
+        let name = self.store(doctype.name, offset, budget)?;
+        let mut store =
+            |value: Option<&str>| value.map(|v| self.store(v, offset, budget)).transpose();
+        Ok(Content::DocumentType(StoredDoctype {
+            name,
+            public_id: store(doctype.public_id)?,
+            system_id: store(doctype.system_id)?,
+            internal_subset: store(doctype.internal_subset)?,
+        }))
+    }
+
+    #[inline]
+    fn leaf(
+        &mut self,
+        leaf: Leaf<'_>,
+        offset: usize,
+        budget: &mut Budget,
+    ) -> Result<Content, Error> {
+        Ok(match leaf {
+            Leaf::Cdata(value) => Content::Cdata(self.store(value, offset, budget)?),
+            Leaf::Comment(value) => Content::Comment(self.store(value, offset, budget)?),
+            Leaf::Instruction(target, data) => Content::ProcessingInstruction {
+                target: self.store(target, offset, budget)?,
+                data: self.store(data, offset, budget)?,
+            },
+        })
     }
 
     fn name(
@@ -583,7 +634,7 @@ impl OwnedDocument {
 
     /// Parses UTF-8 XML with default options.
     pub fn parse(input: &str) -> Result<Self, Error> {
-        Self::parse_bytes(input.as_bytes())
+        Self::parse_slice(Slice::Text(input), ParseOptions::default())
     }
 
     /// Parses UTF-8, UTF-16 or a declared single-byte encoding with default
@@ -622,6 +673,10 @@ impl OwnedDocument {
     /// [`xinclude::process`](crate::xinclude::process) with the same
     /// resolver, and its failures are [`ErrorKind::XInclude`].
     pub fn parse_with(input: &[u8], options: ParseOptions) -> Result<Self, Error> {
+        Self::parse_slice(Slice::Bytes(input), options)
+    }
+
+    fn parse_slice(input: Slice<'_>, options: ParseOptions) -> Result<Self, Error> {
         // Without `xinclude` the flag is rejected, so there is nothing to include.
         #[cfg_attr(not(feature = "xinclude"), allow(unused_mut, unused_variables))]
         let (mut document, flags, include) = Self::parse_tree(input, options, 0, Global, None)?;
@@ -680,8 +735,13 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn parse_in(input: &[u8], options: ParseOptions, allocator: A) -> Result<Self, Error> {
-        let (document, flags, _) =
-            Self::parse_tree(input, options, crate::options::XINCLUDE, allocator, None)?;
+        let (document, flags, _) = Self::parse_tree(
+            Slice::Bytes(input),
+            options,
+            crate::options::XINCLUDE,
+            allocator,
+            None,
+        )?;
         Ok(document.validated(flags))
     }
 
@@ -706,12 +766,13 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
     /// (the document's top-level nodes). XInclude, whose result is a
     /// global-heap document, is left to the caller.
     pub(crate) fn parse_tree(
-        input: &[u8],
+        source: Slice<'_>,
         mut options: ParseOptions,
         unsupported: u32,
         allocator: A,
         context: Option<Context<'_>>,
     ) -> Result<(Self, Flags, Option<Include>), Error> {
+        let input = source.bytes();
         let flags = options.check(true, unsupported)?;
         let (limits, decode) = options.effective_limits();
         if input.len() > limits.max_input_bytes {
@@ -759,8 +820,10 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                 .recovers()
                 .then(|| crate::encoding::repair_utf8(input));
             let repaired = repaired.flatten().transpose()?;
-            let source = repaired.as_ref().map_or(input, |(text, _)| text.as_bytes());
-            let max_input_bytes = limits.max_input_bytes.max(source.len());
+            let source = repaired
+                .as_ref()
+                .map_or(source, |(text, _)| Slice::Text(text));
+            let max_input_bytes = limits.max_input_bytes.max(source.bytes().len());
             let read = Limits {
                 max_input_bytes,
                 ..limits
@@ -772,8 +835,40 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
             if let Some((_, error)) = repaired {
                 reader.owned_budget().recover(error)?;
             }
+            // One scratch list for contiguous tags. Copy its values to the
+            // owned pool in source order, preserving all growth charges.
+            let mut attributes = Vec::new();
             let end = loop {
-                let mut event = match reader.read_event() {
+                reader.drain_tree(
+                    #[inline(always)]
+                    |state, token, start, origin| {
+                        use crate::parser::Resolved;
+                        let token = state.read_tree(token, start, &mut attributes, 0)?;
+                        let budget = state.owned_budget();
+                        match token {
+                            Resolved::Leaf(value) => {
+                                let content = builder.pool.leaf(value, start, budget)?;
+                                builder.append(content, origin, false)?;
+                            }
+                            Resolved::End => builder.close(Some(origin)),
+                            Resolved::Element(name, empty) => {
+                                let content = store_element(
+                                    &mut builder.pool,
+                                    &mut builder.attributes,
+                                    &name,
+                                    &attributes,
+                                    start,
+                                    budget,
+                                )?;
+                                attributes.clear();
+                                builder.append(content, origin, !empty)?;
+                            }
+                            Resolved::Text(value) => builder.text(&value, origin, budget)?,
+                        }
+                        Ok(())
+                    },
+                )?;
+                let mut event = match reader.read_general() {
                     Ok(Some(event)) => event,
                     Ok(None) => break Ok(()),
                     Err(error) => break Err(error),
@@ -807,6 +902,28 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
 }
 
 impl<A: Allocator> OwnedDocument<A> {
+    /// Convert the builder's ID slots once the finished tree has an identity.
+    fn bind_ids(
+        &self,
+        ids: Vec<(NodeId, usize)>,
+        at: usize,
+    ) -> Result<Vec<(OwnedNodeId, usize)>, Error> {
+        let mut bound = Vec::new();
+        bound
+            .try_reserve_exact(ids.len())
+            .map_err(|_| Error::new(ErrorKind::Allocation, at))?;
+        bound.extend(ids.into_iter().map(|(slot, index)| {
+            (
+                OwnedNodeId {
+                    document: self.identity,
+                    slot: slot.index(),
+                },
+                index,
+            )
+        }));
+        Ok(bound)
+    }
+
     /// Unlinks the node at `index` from its parent and siblings, keeping its
     /// subtree; a detached root stays as it is.
     fn detach(&mut self, index: usize) {
@@ -1939,7 +2056,8 @@ struct OwnedBuilder<A: Allocator = Global> {
     pool: Pool,
     root_element: NodeId,
     declaration: Option<StoredDeclaration>,
-    parents: Vec<NodeId>,
+    /// The node links already form the stack of open elements and entities.
+    parent: NodeId,
 }
 
 impl<A: Allocator + Clone> OwnedBuilder<A> {
@@ -1958,7 +2076,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
             pool: Pool::default(),
             root_element: NodeId::new(0),
             declaration: None,
-            parents: Vec::new(),
+            parent: NodeId::new(0),
         })
     }
 
@@ -1971,13 +2089,8 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         let starts = matches!(event, Event::Start(_) | Event::EntityStart(_));
 
         let offset = origin.error_offset();
-        let parent = self.parents.last().copied().unwrap_or(NodeId::new(0));
-        if let Event::Text(value) = event
-            && (value.is_empty() || self.merge_text(parent, value, origin, budget)?)
-        {
-            return Ok(());
-        }
         let content = match event {
+            Event::Text(value) => return self.text(value, origin, budget),
             Event::Declaration(declaration) => {
                 self.declaration = Some(store_declaration(
                     &mut self.pool,
@@ -1991,13 +2104,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
             // Parsing still appends in preorder. Closing an element gives
             // its count directly, without updating every open ancestor.
             Event::EntityEnd | Event::End(_) => {
-                let end = self.nodes.len();
-                let record = &mut self.nodes[parent.index()];
-                if let Event::End(_) = event {
-                    record.source = record.source.map(|opening| opening.close_element(origin));
-                }
-                self.parents.pop();
-                record.subtree_size = end - parent.index();
+                self.close(matches!(event, Event::End(_)).then_some(origin));
                 return Ok(());
             }
             event => {
@@ -2008,40 +2115,64 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
                 store_content(&mut self.pool, &mut self.attributes, event, offset, budget)?
             }
         };
+        self.append(content, origin, starts)
+    }
+
+    #[inline]
+    fn end_subtree(&mut self, id: NodeId) {
+        self.nodes[id.index()].subtree_size = self.nodes.len() - id.index();
+    }
+
+    fn close(&mut self, origin: Option<SourceOrigin>) {
+        let parent = self.parent;
+        self.end_subtree(parent);
+        let record = &mut self.nodes[parent.index()];
+        if let Some(origin) = origin {
+            record.source = record.source.map(|opening| opening.close_element(origin));
+        }
+        self.parent = record.parent.get().expect("open element or entity");
+    }
+
+    fn append(
+        &mut self,
+        content: Content,
+        origin: SourceOrigin,
+        starts: bool,
+    ) -> Result<(), Error> {
+        let offset = origin.error_offset();
+        let parent = self.parent;
         let id = append_record(&mut self.nodes, parent, content, Some(origin), offset)?;
-        let element = matches!(self.nodes[id.index()].content, Content::Element { .. });
-        if element && parent == NodeId::new(0) {
+        if parent == NodeId::new(0)
+            && matches!(self.nodes[id.index()].content, Content::Element { .. })
+        {
             self.root_element = id;
         }
         if starts {
-            crate::parser::reserve_frame(&mut self.parents, offset)?;
-            self.parents.push(id);
+            self.parent = id;
         }
         Ok(())
     }
 
-    fn merge_text(
+    fn text(
         &mut self,
-        parent: NodeId,
         value: &str,
         origin: SourceOrigin,
         budget: &mut Budget,
-    ) -> Result<bool, Error> {
-        let Some(last) = self.nodes[parent.index()].last_child.get() else {
-            return Ok(false);
-        };
-        let record = &self.nodes[last.index()];
-        let (Content::Text(range), Some(source)) = (&record.content, record.source) else {
-            return Ok(false);
-        };
-        let joined = source.join_text(origin);
-        let extended = self
-            .pool
-            .extend(range.clone(), value, origin.error_offset(), budget)?;
-        let record = &mut self.nodes[last.index()];
-        record.content = Content::Text(extended);
-        record.source = Some(joined);
-        Ok(true)
+    ) -> Result<(), Error> {
+        if value.is_empty() {
+            return Ok(());
+        }
+        let offset = origin.error_offset();
+        if let Some(last) = self.nodes[self.parent.index()].last_child.get()
+            && let record = &mut self.nodes[last.index()]
+            && let (Content::Text(range), Some(source)) = (&mut record.content, record.source)
+        {
+            *range = self.pool.extend(range.clone(), value, offset, budget)?;
+            record.source = Some(source.join_text(origin));
+            return Ok(());
+        }
+        let stored = self.pool.store(value, offset, budget)?;
+        self.append(Content::Text(stored), origin, false)
     }
 
     /// Stores the kept-reference forms of the element about to be appended.
@@ -2111,18 +2242,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
             crate::xpath::tree::find_ids(&document, document.dtd())
                 .map_err(|_| Error::new(ErrorKind::Allocation, position))?
         } else {
-            let document = document.identity;
-            let ids = xml_ids.into_iter();
-            collected(ids.map(|(slot, index)| {
-                (
-                    OwnedNodeId {
-                        document,
-                        slot: slot.index(),
-                    },
-                    index,
-                )
-            }))
-            .map_err(|_| Error::new(ErrorKind::Allocation, position))?
+            document.bind_ids(xml_ids, position)?
         };
         if flags.drops_blanks() {
             let blanks = crate::xpath::tree::blanks(&document, content)
@@ -2185,6 +2305,33 @@ fn store_declaration(
 }
 
 /// Stores a node event's strings; declarations and end tags are not nodes.
+#[inline]
+fn store_element<A: Allocator>(
+    pool: &mut Pool,
+    attributes: &mut allocator::Vec<StoredAttribute, A>,
+    element_name: &crate::Name<'_>,
+    list: &[crate::Attribute<'_>],
+    offset: usize,
+    budget: &mut Budget,
+) -> Result<Content, Error> {
+    budget.charge_attributes(list.len(), offset)?;
+    let name = pool.name(element_name, offset, budget)?;
+    let start = attributes.len();
+    attributes
+        .try_reserve(list.len())
+        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+    for attribute in list.iter() {
+        attributes.push(StoredAttribute {
+            name: pool.name(&attribute.name, offset, budget)?,
+            value: pool.store(&attribute.value, offset, budget)?,
+        });
+    }
+    Ok(Content::Element {
+        name,
+        attributes: start..attributes.len(),
+    })
+}
+
 fn store_content<A: Allocator>(
     pool: &mut Pool,
     attributes: &mut allocator::Vec<StoredAttribute, A>,
@@ -2193,44 +2340,21 @@ fn store_content<A: Allocator>(
     budget: &mut Budget,
 ) -> Result<Content, Error> {
     Ok(match event {
-        Event::Doctype(doctype) => {
-            let mut store = |value: Option<&str>| {
-                value
-                    .map(|value| pool.store(value, offset, budget))
-                    .transpose()
-            };
-            Content::DocumentType(StoredDoctype {
-                name: store(Some(doctype.name))?.expect("present name"),
-                public_id: store(doctype.public_id)?,
-                system_id: store(doctype.system_id)?,
-                internal_subset: store(doctype.internal_subset)?,
-            })
-        }
-        Event::Start(element) | Event::Empty(element) => {
-            budget.charge_attributes(element.attributes.len(), offset)?;
-            let name = pool.name(&element.name, offset, budget)?;
-            let start = attributes.len();
-            attributes
-                .try_reserve(element.attributes.len())
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-            for attribute in element.attributes.iter() {
-                attributes.push(StoredAttribute {
-                    name: pool.name(&attribute.name, offset, budget)?,
-                    value: pool.store(&attribute.value, offset, budget)?,
-                });
-            }
-            Content::Element {
-                name,
-                attributes: start..attributes.len(),
-            }
-        }
+        Event::Doctype(doctype) => pool.doctype(*doctype, offset, budget)?,
+        Event::Start(element) | Event::Empty(element) => store_element(
+            pool,
+            attributes,
+            &element.name,
+            &element.attributes,
+            offset,
+            budget,
+        )?,
         Event::Text(value) => Content::Text(pool.store(value, offset, budget)?),
-        Event::Cdata(value) => Content::Cdata(pool.store(value, offset, budget)?),
-        Event::Comment(value) => Content::Comment(pool.store(value, offset, budget)?),
-        Event::ProcessingInstruction { target, data } => Content::ProcessingInstruction {
-            target: pool.store(target, offset, budget)?,
-            data: pool.store(data, offset, budget)?,
-        },
+        Event::Cdata(value) => pool.leaf(Leaf::Cdata(value), offset, budget)?,
+        Event::Comment(value) => pool.leaf(Leaf::Comment(value), offset, budget)?,
+        Event::ProcessingInstruction { target, data } => {
+            pool.leaf(Leaf::Instruction(target, data), offset, budget)?
+        }
         Event::EntityStart(name) => Content::EntityRef(pool.store(name, offset, budget)?),
         Event::Declaration(_) | Event::End(_) | Event::EntityEnd => {
             return Err(Error::new(ErrorKind::InvalidState, offset));
@@ -2243,12 +2367,7 @@ fn store_content<A: Allocator>(
 /// each element is closed after its subtree.
 #[cfg(feature = "xinclude")]
 pub(crate) struct TreeBuilder {
-    nodes: allocator::Vec<OwnedRecord, Global>,
-    attributes: allocator::Vec<StoredAttribute, Global>,
-    pool: Pool,
-    root_element: NodeId,
-    declaration: Option<StoredDeclaration>,
-    ids: Vec<(NodeId, usize)>,
+    tree: OwnedBuilder,
     budget: Budget,
 }
 
@@ -2262,15 +2381,10 @@ impl TreeBuilder {
         let declaration = declaration
             .map(|declaration| store_declaration(&mut pool, declaration, 0, &mut budget))
             .transpose()?;
-        Ok(Self {
-            nodes: OwnedBuilder::new(0, 0, Global)?.nodes,
-            attributes: allocator::Vec::new_in(Global),
-            pool,
-            root_element: NodeId::new(0),
-            declaration,
-            ids: Vec::new(),
-            budget,
-        })
+        let mut tree = OwnedBuilder::new(0, 0, Global)?;
+        tree.pool = pool;
+        tree.declaration = declaration;
+        Ok(Self { tree, budget })
     }
 
     /// Appends a node event as `parent`'s last child; `ids` are the positions
@@ -2281,64 +2395,43 @@ impl TreeBuilder {
         event: Event<'_>,
         ids: &[usize],
     ) -> Result<NodeId, Error> {
-        if self.nodes.len() > self.budget.max_events() {
+        if self.tree.nodes.len() > self.budget.max_events() {
             return Err(Error::new(ErrorKind::LimitExceeded(Limit::Events), 0));
         }
         let content = store_content(
-            &mut self.pool,
-            &mut self.attributes,
+            &mut self.tree.pool,
+            &mut self.tree.attributes,
             &event,
             0,
             &mut self.budget,
         )?;
         let element = matches!(content, Content::Element { .. });
-        let id = append_record(&mut self.nodes, parent, content, None, 0)?;
+        let id = append_record(&mut self.tree.nodes, parent, content, None, 0)?;
         if element && parent == Self::ROOT {
-            self.root_element = id;
+            self.tree.root_element = id;
         }
-        self.ids
+        self.tree
+            .xml_ids
             .try_reserve(ids.len())
             .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
-        self.ids.extend(ids.iter().map(|&index| (id, index)));
+        self.tree
+            .xml_ids
+            .extend(ids.iter().map(|&index| (id, index)));
         Ok(id)
     }
 
     /// Ends an element: everything appended since it is its subtree.
     pub(crate) fn close(&mut self, id: NodeId) {
-        self.nodes[id.index()].subtree_size = self.nodes.len() - id.index();
+        self.tree.end_subtree(id);
     }
 
     /// The built document, with `dtd` as its declarations.
-    pub(crate) fn finish(self, dtd: Option<crate::valid::Dtd>) -> Result<OwnedDocument, Error> {
-        let document = OwnedBuilder {
-            nodes: self.nodes,
-            xml_ids: Vec::new(),
-            attributes: self.attributes,
-            kept: allocator::Vec::new_in(Global),
-            pool: self.pool,
-            root_element: self.root_element,
-            declaration: self.declaration,
-            parents: Vec::new(),
-        }
-        .finish_with_counter(0, &LAST_DOCUMENT_ID, false)?;
-        let document_id = document.identity;
-        let ids = self
-            .ids
-            .into_iter()
-            .map(|(slot, index)| {
-                let element = OwnedNodeId {
-                    document: document_id,
-                    slot: slot.index(),
-                };
-                (element, index)
-            })
-            .collect();
-        let dtd = dtd.map(Box::new);
-        Ok(OwnedDocument {
-            ids,
-            dtd,
-            ..document
-        })
+    pub(crate) fn finish(mut self, dtd: Option<crate::valid::Dtd>) -> Result<OwnedDocument, Error> {
+        let ids = std::mem::take(&mut self.tree.xml_ids);
+        let mut document = self.tree.finish_with_counter(0, &LAST_DOCUMENT_ID, false)?;
+        document.ids = document.bind_ids(ids, 0)?;
+        document.dtd = dtd.map(Box::new);
+        Ok(document)
     }
 }
 
@@ -2403,10 +2496,7 @@ pub(crate) enum LastChild<'a> {
 /// the caller supplies offsets.
 #[cfg(feature = "html")]
 pub(crate) struct HtmlBuilder {
-    nodes: allocator::Vec<OwnedRecord, Global>,
-    attributes: allocator::Vec<StoredAttribute, Global>,
-    pool: Pool,
-    root_element: NodeId,
+    tree: OwnedBuilder,
     valueless: Vec<usize>,
     budget: Budget,
     flags: Option<u32>,
@@ -2416,13 +2506,9 @@ pub(crate) struct HtmlBuilder {
 impl HtmlBuilder {
     /// `flags`: the parse's `html::Options::flags`, `None` for `html::create`.
     pub(crate) fn new(flags: Option<u32>, limits: Limits) -> Result<Self, Error> {
-        let OwnedBuilder { nodes, .. } = OwnedBuilder::new(0, 0, Global)?;
         Ok(Self {
             flags,
-            nodes,
-            attributes: allocator::Vec::new_in(Global),
-            pool: Pool::default(),
-            root_element: NodeId::new(0),
+            tree: OwnedBuilder::new(0, 0, Global)?,
             valueless: Vec::new(),
             budget: Budget::new(limits),
         })
@@ -2436,16 +2522,16 @@ impl HtmlBuilder {
         content: Content,
         mark: Option<usize>,
     ) -> Result<NodeId, Error> {
-        if self.nodes.len() > self.budget.max_events() {
+        if self.tree.nodes.len() > self.budget.max_events() {
             return Err(Error::new(ErrorKind::LimitExceeded(Limit::Events), 0));
         }
         let origin = mark.map(|mark| SourceOrigin::input(mark..mark));
-        append_record(&mut self.nodes, parent, content, origin, 0)
+        append_record(&mut self.tree.nodes, parent, content, origin, 0)
     }
 
     fn name(&mut self, name: &str) -> Result<StoredName, Error> {
         Ok(StoredName {
-            qualified: self.pool.store(name, 0, &mut self.budget)?,
+            qualified: self.tree.pool.store(name, 0, &mut self.budget)?,
             prefix_length: None,
             namespace: None,
         })
@@ -2460,8 +2546,9 @@ impl HtmlBuilder {
     ) -> Result<NodeId, Error> {
         let allocation = Error::new(ErrorKind::Allocation, 0);
         let name = self.name(name)?;
-        let start = self.attributes.len();
-        self.attributes
+        let start = self.tree.attributes.len();
+        self.tree
+            .attributes
             .try_reserve(attributes.len())
             .map_err(|_| allocation)?;
         for (attribute, value) in attributes {
@@ -2471,18 +2558,18 @@ impl HtmlBuilder {
                 None if crate::html::boolean_attribute(attribute) => attribute,
                 None => {
                     self.valueless.try_reserve(1).map_err(|_| allocation)?;
-                    self.valueless.push(self.attributes.len());
+                    self.valueless.push(self.tree.attributes.len());
                     ""
                 }
             };
             let name = self.name(attribute)?;
-            let value = self.pool.store(value, 0, &mut self.budget)?;
-            self.attributes.push(StoredAttribute { name, value });
+            let value = self.tree.pool.store(value, 0, &mut self.budget)?;
+            self.tree.attributes.push(StoredAttribute { name, value });
         }
-        let attributes = start..self.attributes.len();
+        let attributes = start..self.tree.attributes.len();
         let id = self.append(parent, Content::Element { name, attributes }, Some(mark))?;
-        if parent == NodeId::new(0) && self.root_element == NodeId::new(0) {
-            self.root_element = id;
+        if parent == NodeId::new(0) && self.tree.root_element == NodeId::new(0) {
+            self.tree.root_element = id;
         }
         Ok(id)
     }
@@ -2497,14 +2584,14 @@ impl HtmlBuilder {
         limit: usize,
         mark: usize,
     ) -> Result<bool, Error> {
-        let last = self.nodes[parent.index()].last_child.get();
-        let merge = last.and_then(|last| match &self.nodes[last.index()].content {
+        let last = self.tree.nodes[parent.index()].last_child.get();
+        let merge = last.and_then(|last| match &self.tree.nodes[last.index()].content {
             Content::Text(range) if !cdata => Some((last, range.clone())),
             Content::Cdata(range) if cdata => Some((last, range.clone())),
             _ => None,
         });
         let Some((last, range)) = merge else {
-            let range = self.pool.store(value, 0, &mut self.budget)?;
+            let range = self.tree.pool.store(value, 0, &mut self.budget)?;
             let content = if cdata {
                 Content::Cdata(range)
             } else {
@@ -2516,12 +2603,12 @@ impl HtmlBuilder {
         if value.len() > limit || range.len() > limit - value.len() {
             return Ok(false);
         }
-        let range = self.pool.extend(range, value, 0, &mut self.budget)?;
-        self.nodes[last.index()].content = if cdata {
+        let range = self.tree.pool.extend(range, value, 0, &mut self.budget)?;
+        self.tree.nodes[last.index()].content = if cdata {
             Content::Cdata(range)
         } else {
             // xmlSAX2Text moves a merged text node's line forward.
-            self.nodes[last.index()].source = Some(SourceOrigin::input(mark..mark));
+            self.tree.nodes[last.index()].source = Some(SourceOrigin::input(mark..mark));
             Content::Text(range)
         };
         Ok(true)
@@ -2533,25 +2620,25 @@ impl HtmlBuilder {
         value: &str,
         mark: usize,
     ) -> Result<(), Error> {
-        let range = self.pool.store(value, 0, &mut self.budget)?;
+        let range = self.tree.pool.store(value, 0, &mut self.budget)?;
         self.append(parent, Content::Comment(range), Some(mark))
             .map(drop)
     }
 
     /// Ends an element: everything appended since it is its subtree.
     pub(crate) fn close(&mut self, id: NodeId) {
-        self.nodes[id.index()].subtree_size = self.nodes.len() - id.index();
+        self.tree.end_subtree(id);
     }
 
     pub(crate) fn last_child(&self, parent: NodeId) -> LastChild<'_> {
-        let mut child = self.nodes[parent.index()].last_child.get();
+        let mut child = self.tree.nodes[parent.index()].last_child.get();
         while let Some(id) = child {
-            let record = &self.nodes[id.index()];
+            let record = &self.tree.nodes[id.index()];
             match &record.content {
                 Content::Comment(_) => child = record.previous_sibling.get(),
                 Content::Text(_) => return LastChild::Text,
                 Content::Element { name, .. } => {
-                    return LastChild::Element(&self.pool.0[name.qualified.clone()]);
+                    return LastChild::Element(&self.tree.pool.0[name.qualified.clone()]);
                 }
                 _ => return LastChild::Other,
             }
@@ -2570,61 +2657,38 @@ impl HtmlBuilder {
     ) -> Result<OwnedDocument, Error> {
         let mut preorder = true;
         if let Some(doctype) = doctype {
-            let mut store = |value: Option<&str>| {
-                value
-                    .map(|value| self.pool.store(value, 0, &mut self.budget))
-                    .transpose()
-            };
-            let content = Content::DocumentType(StoredDoctype {
-                name: store(Some(doctype.name))?.unwrap_or_default(),
-                public_id: store(doctype.public_id)?,
-                system_id: store(doctype.system_id)?,
+            let html = Doctype {
                 internal_subset: None,
-            });
-            let first = self.nodes[0].first_child;
+                ..doctype
+            };
+            let content = self.tree.pool.doctype(html, 0, &mut self.budget)?;
+            let first = self.tree.nodes[0].first_child;
             let id = self.append(NodeId::new(0), content, None)?;
             if let Some(first) = first.get() {
                 // Move the new last child to the front.
                 let link = Link(id.index());
-                let previous = self.nodes[id.index()].previous_sibling;
-                self.nodes[previous.0].next_sibling = Link::NONE;
-                self.nodes[0].last_child = previous;
-                self.nodes[id.index()].previous_sibling = Link::NONE;
-                self.nodes[id.index()].next_sibling = Link(first.index());
-                self.nodes[first.index()].previous_sibling = link;
-                self.nodes[0].first_child = link;
+                let previous = self.tree.nodes[id.index()].previous_sibling;
+                self.tree.nodes[previous.0].next_sibling = Link::NONE;
+                self.tree.nodes[0].last_child = previous;
+                self.tree.nodes[id.index()].previous_sibling = Link::NONE;
+                self.tree.nodes[id.index()].next_sibling = Link(first.index());
+                self.tree.nodes[first.index()].previous_sibling = link;
+                self.tree.nodes[0].first_child = link;
                 preorder = false;
             }
         }
-        self.nodes[0].subtree_size = self.nodes.len();
-        let mut document = OwnedDocument {
-            identity: document_identity(&LAST_DOCUMENT_ID)?,
-            nodes: self.nodes,
-            attributes: self.attributes,
-            kept: allocator::Vec::new_in(Global),
-            pool: self.pool,
-            root_element: self.root_element,
-            declaration: None,
-            edit_owned_bytes: 0,
-            edit_created_nodes: 0,
-            edit_created_attributes: 0,
-            slots_are_preorder: preorder,
-            html: Some(Box::new(HtmlMeta {
-                encoding,
-                valueless: self.valueless,
-                decoding,
-            })),
-            ids: Vec::new(),
-            dtd: None,
-            validity: Vec::new(),
-            errors: Vec::new(),
-            url: None,
-            marks: (self.flags).map_or(
-                crate::properties::HTML | crate::properties::USERBUILT,
-                |_| 0,
-            ),
-            flags: self.flags.unwrap_or(0),
-        };
+        let mut document = self.tree.finish_with_counter(0, &LAST_DOCUMENT_ID, true)?;
+        document.slots_are_preorder = preorder;
+        document.html = Some(Box::new(HtmlMeta {
+            encoding,
+            valueless: self.valueless,
+            decoding,
+        }));
+        if let Some(flags) = self.flags {
+            document.flags = flags;
+        } else {
+            document.marks = crate::properties::HTML | crate::properties::USERBUILT;
+        }
         // xmlIsID for HTML: any valued `id` attribute, and `name` on `a`.
         document.ids = document
             .nodes()

@@ -64,6 +64,499 @@ normalization in every element, so the DTD path is measured too. Set
 `YAXML_BENCH_ITERATIONS` to fix their batch size. Record this runner before and
 after the shared-stream refactor with identical fixture bytes and settings.
 
+### Shared scanners and owned builders (2026-12-22)
+
+This pass removes 397 lines under `src` relative to the shared tree loop
+below. The release parser benchmark's `__text` section shrank 5.1% on the
+M1 Max. A trial using a single output representation lost 4.7% in borrowed
+DOM throughput and 7.2% in owned DOM throughput across 16 inputs. The two
+destinations still share parsing and keep their own attribute storage.
+
+Each cell divides the reference time by the revised time. The 130 cases
+cover 26 inputs in five modes using the same three-way rotation as below.
+
+| Geometric mean | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| 26 inputs vs preceding | 0.999× | 0.988× | 1.003× | 1.003× | 1.002× |
+| 26 inputs vs `6deb8d371` | 1.110× | 1.437× | 1.350× | 1.136× | 1.082× |
+| Original eight vs preceding | 1.000× | 1.000× | 0.990× | 1.003× | 1.002× |
+
+In 24 alternating pairs, mixed Reader and push reached 1.038× and 1.008×
+against the preceding build. Five losses repeated against that build.
+Borrowed DOM reached 0.878× on namespaces and 0.936× on drawing.svg,
+owned DOM 0.958× on DocBook, push 0.963× on api-meta and buffered input
+0.954× on mixed. The api-meta push result also trailed `6deb8d371` at
+0.971× in the three-way comparison. Allocation counts and peak requested
+bytes were unchanged in 42 checks covering both trees and the writer.
+
+In the separate peer workload, Reader won 34 of 36 mixed pairs against
+quick-xml 0.42.0 NsReader (1.029×). Document won all 36 pairs on api-meta
+(1.180× against roxmltree 0.21.3) and averaged 1.219× over five SVGs.
+Local samples and reproduction scripts are in
+`harness/results/consolidate-6deb8d371/`.
+
+### Shared tree loop and reference scanning (2026-12-22)
+
+The two DOMs now use one tree loop per destination before and after a DOCTYPE.
+Both follow existing parent links on close. They preserve the UTF-8 guarantee
+of a string input and still check XML characters. The owned builder stores
+comments, CDATA and processing instructions directly. See the
+[scanner and accounting rules](design.md#one-parser-with-several-consumers).
+
+**Peer comparison.** The [peer runner](../harness/README.md#compare-borrowed-trees-and-streaming-readers)
+used three processes with 12 alternating batches each on an Apple M1 Max
+with Rust 1.97.0. Ratios divide each peer's median by yaxml's median.
+The grouped rows are geometric means.
+
+| Input | Reader vs quick-xml 0.42.0 NsReader | Document vs roxmltree 0.21.3 |
+|---|---:|---:|
+| Mixed | 1.016× | 1.670× |
+| api-meta | 1.212× | 1.176× |
+| apache_pb.svg | 2.204× | 1.200× |
+| Five SVGs | 2.043× | 1.221× |
+| Original eight real files | 1.472× | 1.290× |
+
+Both yaxml APIs had lower medians on all 13 inputs. On mixed content,
+Reader took 258.0 µs against 262.1 µs and won 29 of 36 pairs. The individual
+process ratios were 1.023×, 1.014× and 1.005×. This is a narrow lead on the
+namespace-aware workload. The preceding build's run had a larger margin.
+Document won all 36 pairs on api-meta. The closest tree result among the
+SVGs was drawing.svg at 1.058×.
+
+**Changes within yaxml.** The preceding build is the streaming revision
+in the next section. The three-way comparison rotates the six orderings
+of the original, preceding and revised binaries. It uses the same inputs,
+8 KiB chunks, logical observations and destruction costs as that section.
+The parser harness passes bytes to the DOMs. The peer comparison calls
+`Document::parse` with a string.
+
+| Workload and reference | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| Original eight vs `6deb8d371` | 1.127× | 1.636× | 1.489× | 1.137× | 1.106× |
+| Original eight vs preceding | 0.998× | 1.033× | 1.035× | 1.008× | 1.015× |
+| api-meta vs preceding | 0.984× | 1.023× | 1.050× | 0.983× | 1.005× |
+| Five SVGs vs preceding | 0.988× | 1.002× | 1.016× | 1.003× | 1.003× |
+| Mixed vs `6deb8d371` | 1.228× | 1.753× | 1.497× | 1.452× | 1.063× |
+| Mixed vs preceding | 0.932× | 1.033× | 1.112× | 1.017× | 1.021× |
+
+**Repeat measurements.** All 60 real-file medians beat `6deb8d371`.
+The initial push losses against that commit were long text and DTD
+attributes. In 24 alternating pairs they reached 1.004× (14 wins)
+and 1.002× (13 wins). Declarations reached 1.001× (13 wins). Treat
+all three as ties. Push on DTD references and nested entities reached
+1.153× and 1.321× respectively, winning all 24 pairs each. Long text
+through the buffered reader was still close at 0.998× (15 wins).
+
+A separate 24-pair run compared the preceding streaming revision with
+the current build. The following ratios use that revision as the reference.
+
+| Workload | API | Speedup | Revised wins |
+|---|---|---:|---:|
+| api-meta | Borrowed DOM | 1.021× | 22/24 |
+| api-meta | Owned DOM | 1.051× | 24/24 |
+| apache_pb.svg | Borrowed DOM | 1.004× | 14/24 |
+| apache_pb.svg | Push | 0.990× | 5/24 |
+| Tiny | Borrowed DOM | 0.928× | 0/24 |
+| Deep | Owned DOM | 0.847× | 0/24 |
+| Deep | Push | 0.927× | 0/24 |
+| Namespaces | Owned DOM | 0.931× | 0/24 |
+| Mixed | Reader | 0.924× | 0/24 |
+| DTD attributes | Buffered | 1.004× | 19/24 |
+
+In particular, the mixed Reader regression held across all 24 pairs
+when observing every logical value. Its median rose from 384.1 to
+415.7 µs. The peer benchmark above has a different consumer and uses
+quick-xml as the reference.
+
+All 65 matched comparisons against libxml2 2.15.4 passed their logical
+observation preflights. Over ten alternating samples of two parses each,
+yaxml had lower medians in 64. Buffered api-meta measured 0.987×.
+
+Across the original eight files, geometric mean retired instructions fell
+0.4% for Reader, 2.2% for borrowed DOM, 6.6% for owned DOM, 0.9% for push and
+2.0% for buffered compared with the preceding build. These macOS `time -l`
+counts include logical observation. On mixed content, owned DOM retired
+17.6% fewer instructions.
+
+**Reference recovery.** Each search for a semicolon now starts beyond
+the previous search result. The probe parses one root containing a run
+of bare ampersands with `RECOVER`. It checks the final position and
+100 retained errors. These are medians per document over 12 alternating
+pairs of five parses in release builds without default features.
+
+| Ampersands | Preceding | Revised | Speedup |
+|---:|---:|---:|---:|
+| 4,096 | 0.412 ms | 0.294 ms | 1.405× |
+| 16,384 | 3.075 ms | 1.170 ms | 2.628× |
+| 65,536 | 33.375 ms | 4.685 ms | 7.123× |
+
+**Allocation and output.** A counting allocator wrapped the system
+allocator in debug builds without default features. Three repetitions
+agreed on each of 12 real files, mixed and long text. The owned DOM made
+one fewer allocation on each. Borrowed DOM allocation counts were
+unchanged. Writing a prebuilt borrowed DOM to `std::io::sink()` took
+one to five fewer allocation or reallocation calls on each real file.
+On the 500,000-byte text run, peak additional bytes requested by Writer
+fell from 501,536 to 1,600. The sink and source tree are outside that count.
+
+On the counting sink, the writer was 1.282–1.305× as fast as the
+preceding build on the four workloads combining comments, CDATA and
+processing instructions. The four text workloads improved by 1.050–1.092×.
+The smallest ratio was 0.987× on the owned namespace workload at a
+1,024-byte payload setting. All 20 writer medians beat `6deb8d371`.
+
+**Correctness.** All 9,810 required XML conformance pairs passed. The
+catalog still lists 12 known gaps and 611 unscored cases per API.
+Fuzz-seed replay and structural comparisons reported no disagreements.
+The differential drivers matched the original revision on 426,307 cases.
+Another 82,944 Reader traces matched the preceding build on combinations
+of references, malformed input, recovery and entity substitution.
+
+### Streaming with and without a DTD (2026-12-22)
+
+On the mixed-content fixture, `Reader` took **254.5 µs** per document
+against **261.1 µs** for quick-xml 0.42.0 `NsReader`. The ratio rose from
+0.801× in the preceding run to **1.026×**. Reader won 35 of 36 pairs.
+The three process-level median ratios were 1.024×, 1.022× and 1.025×.
+The fixture repeats text, CDATA, an entity reference, a comment, a
+processing instruction and an empty element. This small lead applies
+to the namespace-aware event workload and this machine.
+
+The [peer runner](../harness/README.md#compare-borrowed-trees-and-streaming-readers)
+used the same versions, release settings, checks and three runs of 12
+alternating batches described below. Ratios divide the peer median by
+the yaxml median. The two grouped rows are geometric means.
+
+| Input | Reader vs NsReader | Document vs roxmltree 0.21.3 |
+|---|---:|---:|
+| Mixed | 1.026× | 1.643× |
+| api-meta | 1.254× | 1.147× |
+| apache_pb.svg | 2.271× | 1.176× |
+| Five SVGs | 2.099× | 1.191× |
+| Original eight real files | 1.476× | 1.235× |
+
+Both APIs had lower medians on all 13 inputs. Document won 35 of 36
+pairs on api-meta and 177 of 180 across the five SVGs. The closest
+DOM comparison was drawing.svg at 1.028× with 33 of 36 wins.
+
+The [shared scanner](design.md#one-parser-with-several-consumers) now
+handles common comments, CDATA and processing instructions directly.
+Push commits the decoder and tokenizer positions once per contiguous
+window. The DTD controller uses the same scanner for eligible physical
+tokens and advances replacement frames directly during push callbacks.
+Replay now finishes with the last recorded event. Across the eight real
+files, instructions retired including logical observation fell by 16.5%
+for Reader, 24.5% for borrowed DOM, 18.3% for owned DOM, 15.7% for push
+and 11.0% for buffered compared with `6deb8d371`.
+
+**Within yaxml**, `parse_bench` observes all logical values. This extra
+work gives different absolute times from the peer runner. The previous
+build is the shared token resolution revision in the next section.
+Each case rotates all six orderings of the three binaries. Real files
+use 12 rounds per file, mixed uses 24 and the other synthetic inputs use
+six. Push and buffered input use 8 KiB chunks.
+
+| Workload and reference | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| Original eight vs `6deb8d371` | 1.126× | 1.572× | 1.429× | 1.122× | 1.085× |
+| Original eight vs previous | 0.983× | 0.989× | 0.975× | 1.027× | 1.005× |
+| Mixed vs `6deb8d371` | 1.325× | 1.689× | 1.357× | 1.422× | 1.043× |
+| Mixed vs previous | 1.173× | 1.395× | 1.209× | 1.255× | 1.011× |
+
+All 60 real-file medians beat `6deb8d371`. Relative to the previous build,
+push improved on average but lost 2.3% throughput on collada-xsd and
+1.4% on apache_pb.svg. Reader and both DOMs lost ground on average
+across the original eight. The largest real-file loss was borrowed DOM on
+collada-xsd at 0.919×. All 20 writer workloads beat `6deb8d371`, with
+ratios from 1.023× to 3.485×.
+
+**Push retest against `6deb8d371`.** The initial run favored the new
+build on 24 of 26 inputs. A separate run repeated cases below 1.03×
+and the two previously slower entity workloads. It used 24 alternating
+pairs with twice the byte target, capped at 5,000 documents per batch.
+
+| Input | Original µs | Revised µs | Speedup | Revised wins |
+|---|---:|---:|---:|---:|
+| DTD references | 3,579.2 | 3,140.4 | 1.140× | 24/24 |
+| Nested entities | 5,569.3 | 4,326.9 | 1.287× | 23/24 |
+| DTD attributes | 2,151.7 | 2,099.7 | 1.025× | 17/24 |
+| DTD declarations | 1,864.5 | 1,863.9 | 1.000× | 10/24 |
+| Long text | 732.5 | 731.7 | 1.001× | 13/24 |
+| Tiny | 0.630 | 0.620 | 1.017× | 20/24 |
+
+The initial losses were tiny and DTD declarations. The retest leaves
+declarations and long text effectively tied. Two owned DOM measurements
+also warranted retesting. Long text reached 0.993× and DTD declarations
+reached 0.999×. These measurements do not establish a lead on every input.
+
+The earlier namespace and direct tree build was especially fast on
+compact tags. In 24 alternating pairs against that build, push still
+trailed on packages (0.951×), flat (0.979×) and api-meta (0.985×).
+Deep nesting reached 1.030×, apache_pb.svg 1.152× and mixed 1.367×.
+
+All 65 matched libxml2 2.15.4 comparisons passed the logical observation
+preflight. Over ten alternating samples of two parses each, yaxml had
+lower medians in 64. Buffered api-meta measured 0.976×. Input ownership
+and validation differ between APIs as described above.
+
+### Shared token resolution, SVG and mixed content (2026-12-22)
+
+The [standalone comparison runner](../harness/README.md#compare-borrowed-trees-and-streaming-readers)
+measured the following results on an Apple M1 Max with rustc 1.97.0,
+default features, thin LTO and one codegen unit. Each speedup divides
+the other library's median by yaxml's median. DOM times include drop.
+
+| Input | Document, µs | roxmltree 0.21.3, µs | DOM speedup | Reader vs quick-xml 0.42.0 NsReader |
+|---|---:|---:|---:|---:|
+| api-meta | 9,061.5 | 9,865.3 | 1.089× | 1.210× |
+| apache_pb.svg | 289.9 | 333.6 | 1.151× | 2.269× |
+| 3d-plot.svg | 470.6 | 571.6 | 1.214× | 1.945× |
+| boxplot.svg | 83.4 | 110.1 | 1.320× | 2.096× |
+| surface_series_xoy.svg | 462.1 | 564.5 | 1.222× | 1.906× |
+| drawing.svg | 25.8 | 26.4 | 1.025× | 2.345× |
+| mixed | 422.2 | 483.9 | 1.146× | 0.801× |
+
+Across [the eight original real files](#other-parsers-on-real-documents-2026-12-21-0cd0f87da),
+Document averaged 1.240× roxmltree's speed and Reader averaged 1.505×
+NsReader's, with lower median times for yaxml on every file. The corresponding
+geometric means across the five SVGs were 1.182× and 2.105×. The added
+files are three Plotters examples and macOS BiometricKitUI's drawing.svg.
+The smallest margin was on drawing.svg. NsReader led on synthetic mixed
+content, which interleaves text, CDATA, references, comments, processing
+instructions and empty elements.
+
+Each of three processes ran one warmup and 12 measured batches in
+alternating order per API. The batch size was 1,500,000 divided by file
+size, rounded down and clamped to 2–2,000. Document won all 36 pairs
+on api-meta and 179 of 180 across the SVGs. The runner checks element
+and attribute counts across readers. For the trees it also compares
+expanded element names, ordinary attributes and concatenated text.
+These checks run before timing. The APIs differ in validation and DTD
+handling. These local results apply to the tested workloads and versions.
+
+The [shared transition](design.md#one-parser-with-several-consumers) accepts
+line breaks between attributes and handles unprefixed empty tags without
+building an attribute table. Counting likely text nodes before construction
+saved one more borrowed DOM allocation or reallocation on each original
+file. Peak live requested bytes fell from 31,709,146 to 28,683,890 on
+api-meta and from 1,722,848 to 1,296,240 on mixed content versus the
+preceding build. On apache_pb.svg the owned tree made three more allocation
+calls and used 640 more peak bytes. The allocation method is described below.
+
+**Comparison across yaxml revisions.** These are separate `parse_bench`
+runs with the full observation contract. The previous build is the
+namespace and direct tree implementation in the next section. The first
+three rows are geometric means. Timings include destruction and exclude
+the separately measured DOM walk.
+
+| Workload and reference | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| Original eight vs 6deb8d371 | 1.149× | 1.589× | 1.483× | 1.096× | 1.082× |
+| Original eight vs previous | 1.014× | 1.073× | 1.092× | 0.966× | 0.997× |
+| Five SVGs vs 6deb8d371 | 1.210× | 1.775× | 1.577× | 1.184× | 1.066× |
+| apache_pb.svg vs previous | 1.149× | 1.494× | 1.405× | 1.139× | 1.031× |
+| api-meta vs previous | 0.978× | 1.107× | 1.084× | 0.981× | 0.989× |
+| Mixed vs 6deb8d371 | 1.126× | 1.209× | 1.127× | 1.134× | 1.046× |
+| Mixed vs previous | 1.156× | 1.096× | 1.074× | 1.075× | 1.081× |
+
+The procedure below rotates all six execution orders. This run used
+12 rounds per real input, 24 for mixed content and six for each other
+synthetic fixture. All five APIs won every mixed-content round against
+both builds. All 60 real-file medians improved over 6deb8d371.
+Relative to the previous build 31 improved. Push parsing lost ground on
+compact tags, particularly packages (0.892×) and synthetic deep nesting
+(0.862×). Reducing each attribute name length to one byte recovered
+some push speed but cost most of the api-meta DOM gain. The retained
+scanner keeps three 16-bit offsets per attribute. All 20 checked writer
+workloads beat 6deb8d371, ranging from 1.04× to 3.45×. The slowest
+relative to the preceding build was 0.95×.
+
+Across the original eight files, instructions retired including logical
+observation fell by 17.3% for Reader, 23.1% for borrowed DOM, 19.0% for
+owned DOM, 13.4% for push and 11.1% for buffered versus 6deb8d371.
+On the long-text fixture, counting every adjacent byte pair initially
+cost about 20% in borrowed DOM time. Skipping runs without delimiters
+put it within 1% of the original in a separate 24-pair run with 35
+documents per batch.
+
+Nine of the 70 synthetic medians fell below the original. In 24
+alternating pairs per case with twice the byte target, capped at 5,000
+iterations, seven finished within 0.5% of the original. The two
+consistent losses were DTD push parsing. `dtd-refs` took 2.4% longer
+and `dtd-nested` took 1.7% longer, losing every pair in both cases.
+These inputs exercise the entity controller outside the ordinary
+contiguous token loop.
+
+All 65 matched comparisons against libxml2 2.15.4 passed the logical
+observation preflight. Over ten alternating samples of two parses each,
+yaxml had lower median times in 64 cases. Buffered api-meta was the
+exception at 0.971×. Borrowed DOM on apache_pb.svg reached 4.043×.
+The input ownership and lifecycle differences above apply.
+
+### Namespace scopes, direct tree construction and buffered input (2026-12-22)
+
+These runs used an Apple M1 Max with rustc 1.97.0, default features,
+release builds, thin LTO and one codegen unit. The eight real inputs are
+listed under
+[Other parsers on real documents](#other-parsers-on-real-documents-2026-12-21-0cd0f87da).
+The intermediate build is the contiguous implementation measured below.
+Ratios above 1 favor the revised code. Each column is a geometric mean
+of per-file ratios.
+
+| Comparison | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| Elapsed vs 6deb8d371 | 1.135× | 1.475× | 1.351× | 1.134× | 1.087× |
+| Elapsed vs intermediate | 1.050× | 1.298× | 1.226× | 1.052× | 1.064× |
+| Instructions vs 6deb8d371 | -17.6% | -21.5% | -16.9% | -16.2% | -11.6% |
+| Elapsed vs 6deb8d371, 14 synthetic fixtures | 1.073× | 1.229× | 1.151× | 1.059× | 1.058× |
+
+Trees consume complete tokens directly. The borrowed tree uses its
+parent links and writes attributes in place. The owned tree reuses a
+scratch list and stores values in source order. Namespace scopes track
+the active default declaration, and the checked writer borrows URIs
+during validation. Buffered reads skip empty polls when the decoder and
+tokenizer both need more input. The [design](design.md) describes when
+each shortcut returns to the general parser.
+
+All 40 real-file medians improved over the original. Three fell less
+than 1% below the intermediate build (docbook-rng Reader and push, SVG
+buffered). Owned DOM on api-meta improved from 0.96× in the earlier
+run to 1.52× the original speed. On the synthetic namespace fixture
+the borrowed and owned DOMs reached 1.58× and 1.39×. The namespace
+writer with 4,096 siblings improved from 0.98× to 1.37× and 1.36×,
+using 24% and 23% fewer instructions. All 20 writer medians improved
+over the original. Some lost ground to the intermediate build, up to
+4% on short text.
+
+With one-byte buffers, text reached 1.34×, DTD attributes 1.51× and
+sdef 1.66× the original speed. The buffer sweep used eight alternating
+pairs at 1, 32 and 8,192 bytes, with two parses for one-byte reads and
+12 for the other sizes. Counts and digests agreed at all three sizes.
+
+Eight of 70 synthetic parser medians were below the original. Repeating
+those cases with 24 alternating pairs and twice the byte target left
+two consistent regressions. Mixed content took 2.3% longer in Reader
+and 3.3% longer in buffered mode, losing all 24 pairs in both modes.
+The other six medians were within 0.7% of the original. Instruction
+counts also rose in some cases, including 2.4% on 128-attribute push
+and 1.5% on owned DOM with nested DTD entities. Searching for the first
+delimiter candidate with a separate vector scan and forcing the existing
+search inline both made mixed content slower. Screening comments for
+hyphens and CR together saved instructions but did not recover the
+buffered loss. The final build keeps the existing delimiter search.
+
+**Memory and code size.** A separate counting allocator wrapped the
+system allocator for three repetitions per file in debug builds without
+default features. Borrowed DOM made one to three fewer allocation or
+reallocation calls on each real input. On api-meta it went from 15 to
+12. Owned DOM made zero to two additional calls and used 256 to 904
+additional peak live bytes. These are requested heap sizes excluding
+the input. The release `parse_bench` executable grew from 1,801,776 to
+2,045,200 bytes, including the benchmark code.
+
+**Comparison with other parsers.** Reader averaged 1.46× the speed of
+quick-xml 0.42.0 NsReader, ahead on all eight files. Borrowed DOM
+averaged 1.13× roxmltree 0.21.3, ahead on six files and behind on
+api-meta (0.91×) and SVG (0.77×).
+The reader comparison consumes every element, resolves names and
+attributes, checks duplicate attributes and reads normalized values,
+text, CDATA and references. The DOM comparison times construction and
+drop, with DTDs allowed in roxmltree. Each input was already in memory.
+Each of three processes ran one warmup and nine alternating batches per
+API, with 1,500,000 divided by file size, rounded down and clamped to
+2–2,000 parses per batch. The two readers agreed on element and
+attribute counts, and roxmltree agreed on element counts. API guarantees
+and validation work differ. Only the separate libxml2 comparison checks
+the complete logical observations across libraries.
+
+All 40 matched libxml2 2.15.4 comparisons passed. With ten alternating
+samples of two iterations, the geometric mean ratios vs libxml2 were
+1.93× for Reader, 2.66× for borrowed DOM, 1.96× for owned DOM, 1.34×
+for push and 1.37× for buffered. Buffered api-meta was close at 0.99×.
+The lifecycle differences at the start of this section apply.
+
+**Method.** Build the three revisions and use the commands in the next
+section. Rotate through all six execution orders twice per real input
+and once per synthetic fixture. Use 8 KiB chunks and cap the iteration
+count at 5,000. Divide median time per document for the reference by
+that for the revised version, including drop and excluding the separate
+DOM walk. Require identical counters and digests across revisions.
+The counting sink uses 12 rounds per writer workload with identical
+byte, write and flush counts. Use the instruction-count procedure below.
+Results are local to this shared machine. Small differences can be noise.
+
+### Contiguous tokens and checked output (baseline `6deb8d371`)
+
+Change in retired instructions on an Apple M1 Max, rustc 1.97.0, default
+features, release, thin LTO, one codegen unit. Negative means fewer
+instructions. Each parse includes logical observation and destruction.
+The eight inputs are the files named in the next section, with their
+original declarations and DOCTYPEs. Each column compares the same API
+before and after the change.
+
+| Input | Reader | Borrowed DOM | Owned DOM | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| api-meta | -3.8% | -3.2% | -2.8% | -3.4% | -1.4% |
+| collada-xsd | -7.5% | -6.1% | -6.2% | -8.2% | -4.4% |
+| docbook-rng | -14.8% | -14.1% | -11.9% | -15.4% | -2.6% |
+| doxy-code | -18.9% | -15.5% | -13.2% | -15.4% | -1.6% |
+| doxy-index | -21.0% | -18.2% | -15.5% | -18.1% | -5.2% |
+| packages | -17.7% | -14.1% | -11.8% | -14.4% | -1.2% |
+| sdef | -4.8% | -4.6% | -3.8% | -3.7% | -2.2% |
+| svg | -4.2% | -4.0% | -3.2% | -1.7% | -4.2% |
+| **Geometric mean** | **-11.9%** | **-10.1%** | **-8.7%** | **-10.2%** | **-2.9%** |
+
+The elapsed-time comparison on those inputs gave geometric mean speedups
+of 1.09× for Reader, 1.13× for borrowed DOM, 1.10× for owned DOM, 1.07×
+for push and 1.02× for buffered. The largest gain was 1.29× for borrowed
+DOM on doxy-index. The largest slowdown was 0.96× for owned DOM on
+api-meta. These are local results on a shared machine. Small differences
+can be noise. All five modes agreed on the logical observations with the
+baseline and with the pinned libxml2 benchmark helper.
+
+The biggest savings came from returning complete tokens directly to the
+reader or push callback. An initial implementation carried eight pairs of
+string slices through the hot loop. Replacing those with pairs of 16-bit
+end offsets let the scanner keep the same information in 32 bytes. The
+general grammar also uses the ordinary attribute scanner, so a tag with
+more than eight attributes can still benefit. Wide tags and namespaces
+remain mixed. The synthetic 128-attribute push case used 1.5% more
+instructions and the namespace reader case used 1.1% more.
+
+The checked `Writer` can apply parser transitions directly for simple
+elements and text. In the counting sink benchmark, flat elements used
+53% fewer instructions on the borrowed tree and 51% fewer on the owned
+tree. Text used 39% fewer and normalized values 57% fewer on both.
+The namespace fixture used about 1% more. It still reparses each tag.
+Elapsed speedups for borrowed and owned trees were 2.24× and 2.18× on
+flat elements, 2.42× and 2.41× on normalized values and 0.98× on both
+namespace cases. At 1,024 bytes of plain text per element, the writer
+reached 3.48× and 3.62×.
+These measurements cover `Writer` only. `save` and `TextWriter` have
+different output contracts.
+
+To repeat, build both revisions in separate checkouts with
+`cargo build --release --example parse_bench --bench serialize` in
+`harness/`. Run the binaries directly under macOS `/usr/bin/time -l`.
+Take the smaller instruction count of two runs at each iteration count,
+then subtract the shorter batch from the longer to remove startup costs.
+For `target/release/examples/parse_bench MODE FILE ITERATIONS 8192`, use
+3 and 9 iterations (1 and 3 for api-meta). For the `serialize` executable
+in `target/release/deps/`, use 4 and 12 iterations, one shape and tree per
+process, with `YAXML_SERIALIZE_SINK=counting`, `YAXML_SERIALIZE_SIBLINGS=4096`
+and the default 32-byte payload. Instruction counts are specific to the
+compiler, architecture and workloads. They do not predict elapsed time
+on other machines.
+
+For elapsed time, alternate revision order across nine pairs of fresh
+processes and divide the original median by the revised median. Sum
+`parse_ns` and `drop_ns` per document, leaving separate DOM traversal
+out. Use `max(3, floor(3000000 / file_bytes))` iterations for these
+eight inputs. For the counting sink use 12 iterations at 4,096 siblings
+or 4 iterations at 512 siblings for the larger payload. Verify byte,
+write and flush counts. To check the same inputs against libxml2, pass
+`--profile dtd` to `parse_benchmark` for api-meta and sdef.
+
 ### Other parsers on real documents (2026-12-21, `0cd0f87da`)
 
 quick-xml 0.42.0, roxmltree 0.21.3 and libxml2 2.15.4 (static, `-O2`)

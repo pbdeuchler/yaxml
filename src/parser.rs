@@ -1,3 +1,6 @@
+mod plain;
+pub(crate) use plain::{Leaf, PlainToken, Resolved};
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -7,7 +10,9 @@ use memchr::memchr;
 
 use crate::dtd_tag::{Defaulted, TagDeclarations};
 use crate::escape::{needs_normalization, normalize_text};
-use crate::name::{is_ncname, name_char, name_start, qname, validate_edition};
+use crate::name::{
+    COLON, CONTINUE, DELIMITER, NAME_BYTES, START, is_ncname, qname, validate_edition,
+};
 use crate::tokenizer::TokenKind;
 use crate::{Attribute, Declaration, Element, Error, ErrorKind, Event, Limit, Limits, Name};
 
@@ -18,15 +23,42 @@ const INDEXED_SCOPE: usize = 16;
 /// Open elements a parser first makes room for.
 const FRAMES: usize = 32;
 
+#[inline]
+fn element_event<'a>(name: Name<'a>, attributes: Vec<Attribute<'a>>, empty: bool) -> Event<'a> {
+    let element = Element {
+        name,
+        attributes: attributes.into(),
+    };
+    if empty {
+        Event::Empty(element)
+    } else {
+        Event::Start(element)
+    }
+}
+
 /// Room for one more open-element entry. Doubling from a few entries would
 /// reallocate on each level of a fresh parser's first descent.
-pub(crate) fn reserve_frame<T>(stack: &mut Vec<T>, offset: usize) -> Result<(), Error> {
+fn reserve_frame<T>(stack: &mut Vec<T>, offset: usize) -> Result<(), Error> {
     if stack.len() == stack.capacity() {
         stack
             .try_reserve(stack.len().max(FRAMES))
             .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
     }
     Ok(())
+}
+
+/// One search rules out both a forbidden terminator and any need for
+/// normalization. On a hit, only the remaining suffix needs checking.
+#[inline]
+fn text_changes(bytes: &[u8]) -> Result<bool, usize> {
+    let Some(i) = memchr::memchr3(b']', b'&', b'\r', bytes) else {
+        return Ok(false);
+    };
+    let rest = &bytes[i..];
+    if let Some(at) = crate::tokenizer::find(rest, b"]]>") {
+        return Err(i + at);
+    }
+    Ok(bytes[i] != b']' || memchr::memchr2(b'&', b'\r', rest).is_some())
 }
 
 /// Attribute counts up to this compare expanded names pairwise.
@@ -38,6 +70,13 @@ const EXPECTED_ATTRIBUTES: usize = 64;
 /// duplicates in a stack hash table (probes bounded by the count) instead
 /// of sorting two allocated lists.
 const HASHED_ATTRIBUTES: usize = 128;
+
+/// Equal local names always share a bit. A hit only warrants a full
+/// comparison, since lengths differing by multiples of 64 also collide.
+#[inline]
+fn name_length_bit(local: &str) -> u64 {
+    1u64 << (local.len() & 63)
+}
 
 /// libxml2's `XML_MAX_ERRORS`: recovered errors beyond it are not recorded.
 const MAX_RECOVERED: usize = 100;
@@ -276,6 +315,7 @@ enum FrameName<'source> {
 }
 
 struct Frame<'source> {
+    prefix_length: Option<NonZeroUsize>,
     qualified: FrameName<'source>,
     bindings_start: usize,
 }
@@ -314,12 +354,20 @@ pub(crate) struct ParserState<'source> {
     /// Streaming callers lend each event's retained namespace URIs (see
     /// [`ParserState::lend`]) instead of copying them per name.
     lends_namespaces: bool,
+    /// Writer compares resolved names before releasing the token. Keep
+    /// charging each URI copy even though the comparison can borrow it.
+    checks_output: bool,
     /// Bindings of the latest closed scope, removed before the next token
     /// so a lent event can still borrow their URIs.
     pending_unwind: Option<usize>,
     /// Whether the latest event has names awaiting their lent URI.
     lent_names: bool,
+    /// Scratch can outlive the event whose values need to be lent.
+    lent_values: bool,
     bindings: Vec<Binding<'source>>,
+    /// One-based slot of the current default binding, including an
+    /// undeclaration. Most element lookups need only this slot.
+    default_binding: Option<NonZeroUsize>,
     /// Prefix -> active binding, maintained only above `INDEXED_SCOPE`
     /// bindings; smaller scopes search `bindings` from the innermost entry.
     namespace_index: HashMap<Cow<'source, str>, usize>,
@@ -408,9 +456,12 @@ impl<'source> ParserState<'source> {
             declared: None,
             copies_names: false,
             lends_namespaces: false,
+            checks_output: false,
             pending_unwind: None,
             lent_names: false,
+            lent_values: false,
             bindings: Vec::new(),
+            default_binding: None,
             namespace_index: HashMap::new(),
             indexed: false,
             namespace_ids: HashMap::new(),
@@ -663,6 +714,11 @@ impl<'source> ParserState<'source> {
         self
     }
 
+    pub(crate) fn checking_output(mut self) -> Self {
+        self.checks_output = true;
+        self.copying_names().lending_namespaces()
+    }
+
     /// Returns to copying namespace URIs, for consumers that never lend.
     pub(crate) fn stop_lending(&mut self) {
         self.settle();
@@ -684,6 +740,7 @@ impl<'source> ParserState<'source> {
             indexed,
             budget,
             lent_names,
+            default_binding,
             lent,
             ..
         } = self;
@@ -700,9 +757,11 @@ impl<'source> ParserState<'source> {
             *lent_names = false;
             let names = std::iter::once(name).chain(attributes.iter_mut().map(|a| &mut a.name));
             for name in names.filter(|name| name.namespace() == Some(LENT)) {
-                let prefix = name.prefix().unwrap_or("");
-                let index = bound_in(bindings, namespace_index, *indexed, prefix)
-                    .expect("lent namespace is in scope");
+                let index = match name.prefix() {
+                    None => default_binding.map(|slot| slot.get() - 1),
+                    Some(prefix) => bound_in(bindings, namespace_index, *indexed, prefix),
+                }
+                .expect("lent namespace is in scope");
                 name.set_namespace(Some(Cow::Borrowed(bindings[index].uri.as_ref())));
             }
         }
@@ -712,6 +771,13 @@ impl<'source> ParserState<'source> {
     /// [`ParserState::lend`] for any event; inlined into each delivery loop.
     #[inline(always)]
     pub(crate) fn lend_event<'a>(&'a mut self, event: &mut Event<'a>) -> &'a mut Budget {
+        if !self.lent_names && !self.lent_values {
+            return &mut self.budget;
+        }
+        self.fill_event(event)
+    }
+
+    fn fill_event<'a>(&'a mut self, event: &mut Event<'a>) -> &'a mut Budget {
         match event {
             Event::Start(element) | Event::Empty(element) => match &mut element.attributes {
                 crate::Attributes::Owned(list) => self.lend(&mut element.name, list),
@@ -737,12 +803,17 @@ impl<'source> ParserState<'source> {
 
     /// Removes the bindings of a scope closed by the previous token.
     /// Releases the previous token's lent values too.
+    #[inline]
     fn settle(&mut self) {
+        if !self.lends_namespaces {
+            return;
+        }
         if let Some(start) = self.pending_unwind.take() {
             self.unwind_bindings(start);
         }
-        if let Some([lent]) = self.lent.as_deref_mut() {
-            lent.ranges.clear();
+        if self.lent_values {
+            self.lent_values = false;
+            self.lent.as_mut().expect("lent storage")[0].ranges.clear();
         }
     }
 
@@ -759,7 +830,11 @@ impl<'source> ParserState<'source> {
 
     /// The active binding index for `prefix`.
     fn bound(&self, prefix: &str) -> Option<usize> {
-        bound_in(&self.bindings, &self.namespace_index, self.indexed, prefix)
+        if prefix.is_empty() {
+            self.default_binding.map(|slot| slot.get() - 1)
+        } else {
+            bound_in(&self.bindings, &self.namespace_index, self.indexed, prefix)
+        }
     }
 
     /// The interned identity of an active URI and its binding count (counts
@@ -841,6 +916,7 @@ impl<'source> ParserState<'source> {
         }
     }
 
+    #[inline(always)]
     fn open_name(&self) -> Option<&str> {
         self.stack.last().map(|frame| match &frame.qualified {
             FrameName::Retained(name) => name.as_ref(),
@@ -848,12 +924,13 @@ impl<'source> ParserState<'source> {
         })
     }
 
-    fn pop_frame(&mut self) -> Frame<'source> {
+    #[inline]
+    fn pop_frame(&mut self) {
         let frame = self.stack.pop().expect("matched frame");
         if let FrameName::Pooled(range) = &frame.qualified {
             self.frame_names.truncate(range.start);
         }
-        frame
+        self.leave(frame.bindings_start);
     }
 
     /// A BOM-less decoding stream can follow a declared byte charset.
@@ -1017,10 +1094,15 @@ impl<'source> ParserState<'source> {
                     },
                     false => raw,
                 };
-                if let Some(relative) = crate::tokenizer::find(raw.as_bytes(), b"]]>") {
-                    self.recover_markup(Error::new(ErrorKind::Syntax, start + relative))?;
-                }
-                let text = self.normalized::<REREADS>(raw, start, false, true, true)?;
+                let changed = match text_changes(raw.as_bytes()) {
+                    Ok(changed) => changed,
+                    Err(relative) => {
+                        self.recover_markup(Error::new(ErrorKind::Syntax, start + relative))?;
+                        needs_normalization(raw, false, true)
+                    }
+                };
+                let text =
+                    self.character_data(raw, start, changed, REREADS && self.repairs_characters)?;
                 Ok(Some(Event::Text(text)))
             }
             // libxml2 ends a comment, PI or CDATA section at a character
@@ -1091,6 +1173,21 @@ impl<'source> ParserState<'source> {
         Ok(Some(Event::Text(text)))
     }
 
+    #[inline(always)]
+    fn character_data<'a>(
+        &mut self,
+        text: &'a str,
+        offset: usize,
+        changed: bool,
+        repairs: bool,
+    ) -> Result<Cow<'a, str>, Error> {
+        if changed || repairs {
+            self.normalize(text, offset, (false, true), repairs, self.lends_namespaces)
+        } else {
+            Ok(Cow::Borrowed(text))
+        }
+    }
+
     /// A value after XML normalization; `REPAIRS`: the frontend may repair
     /// characters ([`ParserState::rereading`]). A changed value is `lent`
     /// from the parser's storage when events are (see `LENT_VALUE`).
@@ -1155,6 +1252,7 @@ impl<'source> ParserState<'source> {
                 .try_reserve(1)
                 .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
             lent.ranges.push(start..lent.values.len());
+            self.lent_values = true;
             return Ok(Cow::Borrowed(LENT_VALUE));
         }
         let mut value = String::new();
@@ -1300,6 +1398,22 @@ impl<'source> ParserState<'source> {
         }))
     }
 
+    #[inline]
+    fn check_xml_value(&mut self, name: &str, value: &str, offset: usize) -> Result<(), Error> {
+        match name {
+            "xml:space" if !matches!(self.unlent(value), "default" | "preserve") => {
+                let warning = ErrorKind::Warning(crate::Warning::SpaceValue);
+                self.budget.recover(Error::new(warning, offset))?;
+            }
+            "xml:lang" if self.flags.pedantic() && !language_id(self.unlent(value)) => {
+                let warning = ErrorKind::Warning(crate::Warning::LangValue);
+                self.budget.recover(Error::new(warning, offset))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// A start tag; `DTD` tags also read `declarations` (attribute
     /// normalization, kept references and defaults).
     fn start_element<'event, const REREADS: bool, const DTD: bool, F>(
@@ -1417,66 +1531,23 @@ impl<'source> ParserState<'source> {
                     Err(error) => return Err(error),
                 }
             };
-            match name {
-                "xml:space" if !matches!(self.unlent(&value), "default" | "preserve") => {
-                    let warning = ErrorKind::Warning(crate::Warning::SpaceValue);
-                    self.budget.recover(Error::new(warning, offset))?;
-                }
-                "xml:lang" if self.flags.pedantic() && !language_id(self.unlent(&value)) => {
-                    let warning = ErrorKind::Warning(crate::Warning::LangValue);
-                    self.budget.recover(Error::new(warning, offset))?;
-                }
-                // SAX2 checks `xml:id` unless the value keeps references, the
+            if prefix == Some("xml") {
+                self.check_xml_value(name, &value, offset)?;
+                // SAX2 checks xml:id unless the value keeps references, the
                 // element is entity content or a DOCTYPE validates it.
-                "xml:id"
-                    if kept.is_none()
-                        && !self.replacement
-                        && !(declarations.is_some() && self.flags.validates())
-                        && !is_ncname(
-                            self.unlent(&value).trim_matches([' ', '\t', '\n', '\r']),
-                        ) =>
+                if name == "xml:id"
+                    && kept.is_none()
+                    && !self.replacement
+                    && !(declarations.is_some() && self.flags.validates())
+                    && !is_ncname(self.unlent(&value).trim_matches([' ', '\t', '\n', '\r']))
                 {
                     xml_id = Some(offset);
                 }
-                _ => {}
             }
-            let redundant =
-                declaration.is_some_and(|prefix| self.redundant(prefix, &value, bindings_start));
-            if let Some(bound_prefix) = declaration {
-                // libxml2 ignores a declaration it cannot bind, and all but
-                // the first of a prefix in one tag.
-                if invalid_namespace_binding(bound_prefix, &value) {
-                    self.budget
-                        .recover(Error::new(ErrorKind::Namespace, offset))?;
-                    continue;
-                }
-                // libxml2 checks a declared URI with `xmlParseURISafe`; only
-                // a relative default namespace warns without `PEDANTIC`.
-                let warning = match self.has_scheme(&value) {
-                    _ if value.is_empty() => None,
-                    None => Some(crate::Warning::NamespaceUri),
-                    Some(false) if bound_prefix.is_empty() || self.flags.pedantic() => {
-                        Some(crate::Warning::RelativeNamespaceUri)
-                    }
-                    Some(_) => None,
-                };
-                if let Some(warning) = warning {
-                    self.budget
-                        .recover(Error::new(ErrorKind::Warning(warning), offset))?;
-                }
-                if self.recovers()
-                    && self
-                        .bound(bound_prefix)
-                        .is_some_and(|at| at >= bindings_start)
-                {
-                    self.budget
-                        .recover(Error::new(ErrorKind::DuplicateAttribute, offset))?;
-                    continue;
-                }
-                if redundant {
-                    continue;
-                }
-                self.bind(bound_prefix, Some(bound_prefix), &value, offset, retain)?;
+            if let Some(bound_prefix) = declaration
+                && !self.declare(bound_prefix, &value, bindings_start, offset, retain)?
+            {
+                continue;
             }
             attributes
                 .try_reserve(1)
@@ -1522,16 +1593,33 @@ impl<'source> ParserState<'source> {
             let warning = ErrorKind::Warning(crate::Warning::XmlIdValue);
             self.budget.recover(Error::new(warning, offset))?;
         }
-        let element = Element {
-            name,
-            attributes: attributes.into(),
-        };
+        self.enter(
+            qualified,
+            element_prefix,
+            empty,
+            bindings_start,
+            start,
+            retain,
+        )?;
+        Ok(Some(element_event(name, attributes, empty)))
+    }
+
+    #[inline(always)]
+    fn enter<'event, F>(
+        &mut self,
+        qualified: &'event str,
+        prefix_length: Option<NonZeroUsize>,
+        empty: bool,
+        bindings_start: usize,
+        start: usize,
+        retain: &mut F,
+    ) -> Result<(), Error>
+    where
+        'source: 'event,
+        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
+    {
         if empty {
-            self.close_scope(bindings_start);
-            if self.stack.is_empty() && !self.fragment {
-                self.phase = Phase::Epilog;
-            }
-            Ok(Some(Event::Empty(element)))
+            self.leave(bindings_start);
         } else {
             reserve_frame(&mut self.stack, start)?;
             let qualified = if self.copies_names {
@@ -1548,12 +1636,13 @@ impl<'source> ParserState<'source> {
                 FrameName::Retained(retain(qualified, start + 1, &mut self.budget)?)
             };
             self.stack.push(Frame {
+                prefix_length,
                 qualified,
                 bindings_start,
             });
             self.phase = Phase::Content;
-            Ok(Some(Event::Start(element)))
         }
+        Ok(())
     }
 
     /// A start tag that reads the declarations of `catalog`, with
@@ -1582,6 +1671,59 @@ impl<'source> ParserState<'source> {
             self.events += 1;
         }
         event
+    }
+
+    /// Check and install a specified declaration. A dropped declaration
+    /// contributes neither a binding nor an attribute to the event.
+    #[allow(
+        clippy::ptr_arg,
+        reason = "retention distinguishes normalized and borrowed values"
+    )]
+    fn declare<'event, F>(
+        &mut self,
+        bound_prefix: &'event str,
+        value: &Cow<'event, str>,
+        bindings_start: usize,
+        offset: usize,
+        retain: &mut F,
+    ) -> Result<bool, Error>
+    where
+        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
+    {
+        let redundant = self.redundant(bound_prefix, value, bindings_start);
+        if invalid_namespace_binding(bound_prefix, value) {
+            self.budget
+                .recover(Error::new(ErrorKind::Namespace, offset))?;
+            return Ok(false);
+        }
+        // libxml2 checks a declared URI with `xmlParseURISafe`; only
+        // a relative default namespace warns without `PEDANTIC`.
+        let warning = match self.has_scheme(value) {
+            _ if value.is_empty() => None,
+            None => Some(crate::Warning::NamespaceUri),
+            Some(false) if bound_prefix.is_empty() || self.flags.pedantic() => {
+                Some(crate::Warning::RelativeNamespaceUri)
+            }
+            Some(_) => None,
+        };
+        if let Some(warning) = warning {
+            self.budget
+                .recover(Error::new(ErrorKind::Warning(warning), offset))?;
+        }
+        if self.recovers()
+            && self
+                .bound(bound_prefix)
+                .is_some_and(|at| at >= bindings_start)
+        {
+            self.budget
+                .recover(Error::new(ErrorKind::DuplicateAttribute, offset))?;
+            return Ok(false);
+        }
+        if redundant {
+            return Ok(false);
+        }
+        self.bind(bound_prefix, Some(bound_prefix), value, offset, retain)?;
+        Ok(true)
     }
 
     /// Binds `prefix` to `value` in the scope of the tag being read; the
@@ -1643,6 +1785,9 @@ impl<'source> ParserState<'source> {
             namespace,
             previous,
         });
+        if prefix.is_empty() {
+            self.default_binding = NonZeroUsize::new(self.bindings.len());
+        }
         self.index_bindings(offset)
     }
 
@@ -1815,6 +1960,7 @@ impl<'source> ParserState<'source> {
 
     /// Resolves an element QName whose prefix split was already validated;
     /// an unbound prefix leaves it in no namespace, unreported.
+    #[inline]
     fn resolve_name<'event>(
         &mut self,
         qualified: Cow<'event, str>,
@@ -1825,7 +1971,20 @@ impl<'source> ParserState<'source> {
         'source: 'event,
     {
         let mut name = Name::from_validated_parts(qualified, prefix_length, None);
-        self.resolve_namespace(&mut name, false, offset)?;
+        if prefix_length.is_none() {
+            if let Some(slot) = self.default_binding {
+                match self.bindings[slot.get() - 1].uri {
+                    Cow::Borrowed(uri) => {
+                        name.set_namespace((!uri.is_empty()).then_some(Cow::Borrowed(uri)))
+                    }
+                    Cow::Owned(_) => {
+                        self.resolve_namespace(&mut name, false, offset)?;
+                    }
+                }
+            }
+        } else {
+            self.resolve_namespace(&mut name, false, offset)?;
+        }
         Ok(name)
     }
 
@@ -1850,13 +2009,19 @@ impl<'source> ParserState<'source> {
         };
         if attributes.len() <= SMALL_ATTRIBUTES {
             let mut identities = [None; SMALL_ATTRIBUTES];
+            let mut seen = 0u64;
             for index in 0..attributes.len() {
                 identities[index] = self.resolve_attribute(&mut attributes[index].name, start)?;
                 let (prior, rest) = attributes.split_at(index);
                 let name = &rest[0].name;
-                if prior.iter().zip(&identities).any(|(other, &identity)| {
-                    identity == identities[index] && expanded(&other.name).0 == expanded(name).0
-                }) {
+                let bit = name_length_bit(expanded(name).0);
+                let possible = seen & bit != 0;
+                seen |= bit;
+                if possible
+                    && prior.iter().zip(&identities).any(|(other, &identity)| {
+                        identity == identities[index] && expanded(&other.name).0 == expanded(name).0
+                    })
+                {
                     let lexical = prior
                         .iter()
                         .any(|other| other.name.qualified() == name.qualified());
@@ -1989,7 +2154,7 @@ impl<'source> ParserState<'source> {
             _ => match self.bound(prefix.unwrap_or("")) {
                 Some(index) if !self.bindings[index].uri.is_empty() => {
                     if let Cow::Owned(uri) = &self.bindings[index].uri
-                        && !self.lends_namespaces
+                        && (!self.lends_namespaces || self.checks_output)
                     {
                         self.budget.charge_owned(uri.len(), offset)?;
                     }
@@ -2055,6 +2220,11 @@ impl<'source> ParserState<'source> {
         // The open element's name is a validated QName: an exact match needs
         // no rescan, and any other spelling takes the diagnosing path.
         let open = self.open_name();
+        if open == Some(body) {
+            return Ok(Some(Event::End(
+                self.close(Cow::Borrowed(body), start + 2)?,
+            )));
+        }
         let trimmed = body.trim_end_matches([' ', '\t', '\r', '\n']);
         let qualified = if open == Some(trimmed) {
             Cow::Borrowed(trimmed)
@@ -2071,7 +2241,7 @@ impl<'source> ParserState<'source> {
             });
             self.end_open(error)?
         };
-        self.close(qualified, start + 2)
+        Ok(Some(Event::End(self.close(qualified, start + 2)?)))
     }
 
     /// The open element's name: libxml2 ends it whatever a malformed or
@@ -2095,7 +2265,7 @@ impl<'source> ParserState<'source> {
         }
         self.settle();
         let qualified = self.open_copy(offset)?;
-        self.close(qualified, offset)
+        Ok(Some(Event::End(self.close(qualified, offset)?)))
     }
 
     /// A copy of the innermost open element's name.
@@ -2115,21 +2285,24 @@ impl<'source> ParserState<'source> {
         &mut self,
         qualified: Cow<'event, str>,
         offset: usize,
-    ) -> Result<Option<Event<'event>>, Error>
+    ) -> Result<Name<'event>, Error>
     where
         'source: 'event,
     {
-        // Split as the start tag did: a recovered malformed QName has no prefix.
-        let prefix_length = memchr(b':', qualified.as_bytes())
-            .filter(|_| qname(&qualified, offset).is_ok())
-            .and_then(NonZeroUsize::new);
+        // Reuse the opening tag's validated split, including recovered
+        // malformed QNames, which have no prefix.
+        let prefix_length = self.stack.last().expect("matched frame").prefix_length;
         let name = self.resolve_name(qualified, prefix_length, offset)?;
-        let frame = self.pop_frame();
-        self.close_scope(frame.bindings_start);
+        self.pop_frame();
+        Ok(name)
+    }
+
+    #[inline]
+    fn leave(&mut self, bindings_start: usize) {
+        self.close_scope(bindings_start);
         if self.stack.is_empty() && !self.fragment {
             self.phase = Phase::Epilog;
         }
-        Ok(Some(Event::End(name)))
     }
 
     /// Keeps an unwound binding's string for [`ParserState::spare_copy`]:
@@ -2152,6 +2325,9 @@ impl<'source> ParserState<'source> {
     fn unwind_bindings(&mut self, start: usize) {
         while self.bindings.len() > start {
             let binding = self.bindings.pop().expect("binding scope");
+            if binding.prefix.is_empty() {
+                self.default_binding = binding.previous.and_then(|i| NonZeroUsize::new(i + 1));
+            }
             if self.indexed {
                 if let Some(previous) = binding.previous {
                     *self
@@ -2209,7 +2385,8 @@ fn bound_in<'source>(
             // Same-length prefixes (`ns1`/`ns2`, `inkscape`/`sodipodi`) mostly
             // differ in their last byte: test it before calling bcmp.
             let (b, p) = (binding.prefix.as_bytes(), prefix.as_bytes());
-            b.len() == p.len() && (b.is_empty() || (b.last() == p.last() && b == p))
+            b.len() == p.len()
+                && (b.is_empty() || (b.last() == p.last() && (b.len() == 1 || b == p)))
         })
     }
 }
@@ -2217,11 +2394,11 @@ fn bound_in<'source>(
 /// The length of the longest Name, colons included, that `text` starts with.
 /// Fourth Edition names under `old10`.
 pub(crate) fn name_length(text: &str, old10: bool) -> usize {
+    if !old10 {
+        return crate::name::name_prefix_len(text, true);
+    }
     text.char_indices()
-        .find(|&(i, c)| match old10 {
-            true => !crate::name::old10_char(c, i == 0),
-            false => !(name_char(c, true) && (i > 0 || name_start(c, true))),
-        })
+        .find(|&(i, c)| !crate::name::old10_char(c, i == 0))
         .map_or(text.len(), |(i, _)| i)
 }
 
@@ -2423,39 +2600,7 @@ fn delimited_body<'a>(
         .ok_or(Error::new(ErrorKind::Syntax, offset))
 }
 
-pub(crate) fn space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
-}
-/// ASCII classes for one-pass Name scanning; non-ASCII bytes are class 0.
-/// A colon may start and continue a Name, so validity is one AND of classes.
-const START: u8 = 1;
-const CONTINUE: u8 = 2;
-const COLON: u8 = 4;
-const DELIMITER: u8 = 8;
-const NAME_BYTES: [u8; 256] = {
-    let mut table = [0; 256];
-    let mut byte = 0;
-    while byte < 128 {
-        let c = byte as u8;
-        table[byte] = if c.is_ascii_alphabetic() || c == b'_' {
-            START | CONTINUE
-        } else if c.is_ascii_digit() || c == b'-' || c == b'.' {
-            CONTINUE
-        } else if c == b':' {
-            START | CONTINUE | COLON
-        } else if matches!(
-            c,
-            b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'/' | b'>' | b'\'' | b'"'
-        ) {
-            DELIMITER
-        } else {
-            0
-        };
-        byte += 1;
-    }
-    table
-};
-
+pub(crate) use crate::chars::is_blank as space;
 /// A multiplicative hash of an attribute's identity: its length, namespace
 /// ID and first and last eight bytes (two overlapping loads, no loop). The
 /// top bits pick the slot. Unkeyed: the table it indexes is bounded, so
@@ -2491,18 +2636,18 @@ fn sort_key(name: &str) -> u64 {
     u64::from_be_bytes(head) ^ (bytes.len() as u64).rotate_right(8)
 }
 
-/// For a value closed within its first 32 bytes, its length and whether it
-/// is free of `<`, references and whitespace that attribute normalization
-/// rewrites. Longer values are left to the vectorized searches.
-fn short_value(bytes: &[u8], quote: u8) -> Option<(usize, bool)> {
-    let mut plain = true;
-    for (index, &byte) in bytes.iter().take(32).enumerate() {
-        if byte == quote {
-            return Some((index, plain));
-        }
-        plain &= !matches!(byte, b'<' | b'&' | b'\r' | b'\n' | b'\t');
+/// Find a closing quote and prove whether the value needs any further
+/// inspection. A hit other than the quote may require normalization, a
+/// syntax error for a literal '<', or character repair in recovery mode.
+#[inline(always)]
+fn value_end(bytes: &[u8], start: usize, quote: u8) -> Option<(usize, bool)> {
+    let stop = |b| (b == quote) | (b == b'<') | (b == b'&') | (b < b' ');
+    let at = crate::escape::find_byte(bytes, start, stop, stop)?;
+    if bytes[at] == quote {
+        Some((at, true))
+    } else {
+        Some((at + memchr(quote, &bytes[at..])?, false))
     }
-    None
 }
 
 struct TagScanner<'a> {
@@ -2592,34 +2737,39 @@ impl<'a> TagScanner<'a> {
             return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
         }
         let start = self.cursor;
-        let (name, split) = self.scan_name()?;
-        self.skip_space();
-        if self.raw.as_bytes().get(self.cursor) != Some(&b'=') {
-            return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
-        }
-        self.cursor += 1;
-        self.skip_space();
-        let quote = *self
-            .raw
-            .as_bytes()
-            .get(self.cursor)
-            .filter(|b| matches!(b, b'\'' | b'"'))
-            .ok_or(Error::new(ErrorKind::Syntax, self.offset + self.cursor))?;
-        self.cursor += 1;
-        let value_start = self.cursor;
-        let (length, plain) = match short_value(&self.raw.as_bytes()[value_start..], quote) {
-            Some(scanned) => scanned,
-            None => (
-                memchr(quote, &self.raw.as_bytes()[value_start..]).ok_or(Error::new(
-                    ErrorKind::UnexpectedEof,
-                    self.offset + value_start,
-                ))?,
-                false,
-            ),
-        };
-        self.cursor += length;
-        let value = &self.raw[value_start..self.cursor];
-        if let Some(i) = memchr(b'<', value.as_bytes()).filter(|_| !plain) {
+        let (name, split, value_start, end, plain) =
+            if let Some((key_end, end, plain)) = plain::attribute(self.raw.as_bytes(), start) {
+                (
+                    &self.raw[start..key_end],
+                    Some(None),
+                    key_end + 2,
+                    end,
+                    plain,
+                )
+            } else {
+                let (name, split) = self.scan_name()?;
+                self.skip_space();
+                if self.raw.as_bytes().get(self.cursor) != Some(&b'=') {
+                    return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
+                }
+                self.cursor += 1;
+                self.skip_space();
+                let quote = *self
+                    .raw
+                    .as_bytes()
+                    .get(self.cursor)
+                    .filter(|b| matches!(b, b'\'' | b'"'))
+                    .ok_or(Error::new(ErrorKind::Syntax, self.offset + self.cursor))?;
+                self.cursor += 1;
+                let value_start = self.cursor;
+                let (end, plain) = value_end(self.raw.as_bytes(), value_start, quote).ok_or(
+                    Error::new(ErrorKind::UnexpectedEof, self.offset + value_start),
+                )?;
+                (name, split, value_start, end, plain)
+            };
+        self.cursor = end;
+        let value = &self.raw[value_start..end];
+        if !plain && let Some(i) = memchr(b'<', value.as_bytes()) {
             recover(Error::new(ErrorKind::Syntax, self.offset + value_start + i))?;
         }
         self.cursor += 1;
@@ -2754,6 +2904,19 @@ fn validate_encoding(
         _ => ErrorKind::UnsupportedEncoding,
     };
     Err(Error::new(kind, offset))
+}
+
+/// End the event's borrow of the parser before returning its allocation.
+#[inline(always)]
+pub(crate) fn released_attributes(event: Event<'_>) -> Option<Vec<Attribute<'static>>> {
+    if let Event::Start(element) | Event::Empty(element) = event
+        && let crate::Attributes::Owned(list) = element.attributes
+        && list.capacity() != 0
+    {
+        Some(emptied(list))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

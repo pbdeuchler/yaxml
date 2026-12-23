@@ -31,7 +31,7 @@ fn begin(budget: &mut Budget) -> OwnedBuilder {
 fn snapshot(b: &OwnedBuilder) -> String {
     format!(
         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        b.nodes, b.pool, b.attributes, b.parents, b.root_element, b.declaration
+        b.nodes, b.pool, b.attributes, b.parent, b.root_element, b.declaration
     )
 }
 fn end(mut b: OwnedBuilder, budget: &mut Budget) -> OwnedDocument {
@@ -392,7 +392,7 @@ fn spec_generated_same_occurrence_body_gaps_close() {
         state.owned_budget(),
     )
     .unwrap();
-    assert!(b.parents.is_empty());
+    assert!(b.parent == NodeId::new(0));
     assert_eq!(b.nodes[1].source.unwrap().replacement_range(), Some(0..24));
     assert_eq!(b.nodes[1].subtree_size, 2);
 }
@@ -532,4 +532,21 @@ fn spec_constructed_document_appends_are_distinct_and_have_no_parsed_origin() {
     assert!(doc.node(a).unwrap().origin().is_none());
     assert!(doc.node(b).unwrap().origin().is_none());
     assert_eq!(serialized(&doc), b"<r>ab</r>");
+}
+
+#[test]
+fn non_tail_join_reserves_both_parts_before_copying_either() {
+    let mut pool = Pool("aébc".into());
+    let mut budget = Budget::new(Limits::DEFAULT.max_owned_bytes(0));
+    let suffix = "🌳".repeat(pool.0.capacity());
+    let error = pool.extend(1..3, &suffix, 17, &mut budget).unwrap_err();
+    assert_eq!(
+        error,
+        Error::new(ErrorKind::LimitExceeded(Limit::OwnedBytes), 17)
+    );
+    assert_eq!(pool.0, "aébc");
+    let mut budget = Budget::new(Limits::DEFAULT);
+    let joined = pool.extend(1..3, &suffix, 17, &mut budget).unwrap();
+    assert_eq!(&pool.0[joined], format!("é{suffix}"));
+    assert_eq!(&pool.0[..5], "aébc");
 }

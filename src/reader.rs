@@ -10,7 +10,7 @@ use crate::escape::invalid_char;
 use crate::options::Flags;
 use crate::parser::{Budget, ParserState, space};
 use crate::resolve::Loader;
-use crate::tokenizer::{TokenKind, tag_close_counting};
+use crate::tokenizer::{TokenKind, TokenLimit, markup_kind};
 use crate::{DecodeLimits, Error, ErrorKind, Limit, Name, ParseOptions, SourceOrigin, Transcoded};
 
 /// Inclusive resource ceilings shared by every parser and DOM.
@@ -381,6 +381,30 @@ enum End {
     Stopped(usize),
 }
 
+/// Keep a caller's UTF-8 proof through encoding detection and limit checks.
+/// Both variants still need XML character and declaration validation.
+#[derive(Clone, Copy)]
+pub(crate) enum Slice<'a> {
+    Bytes(&'a [u8]),
+    Text(&'a str),
+}
+
+impl<'a> Slice<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Text(text) => text.as_bytes(),
+        }
+    }
+
+    fn utf8(self) -> Result<&'a str, std::str::Utf8Error> {
+        match self {
+            Self::Bytes(bytes) => std::str::from_utf8(bytes),
+            Self::Text(text) => Ok(text),
+        }
+    }
+}
+
 /// A pull parser over complete UTF-8 input, borrowing it.
 ///
 /// Namespace-aware, and strict unless `RECOVER` is set (see
@@ -457,7 +481,7 @@ impl<'a> Reader<'a> {
     /// [`Transcoded`] input instead) are [`ErrorKind::UnsupportedOption`].
     pub fn with_options(input: &'a [u8], options: ParseOptions) -> Result<Self, Error> {
         let flags = options.check(false, crate::options::NOBLANKS)?;
-        Self::borrowing(input, None, flags, options)
+        Self::borrowing(Slice::Bytes(input), None, flags, options)
     }
 
     /// A reader over [`Transcoded`] input, with libxml2 parser options as
@@ -470,18 +494,24 @@ impl<'a> Reader<'a> {
     /// without `RECOVER` is returned.
     pub fn transcoded(input: &'a Transcoded<'_>, options: ParseOptions) -> Result<Self, Error> {
         let flags = options.check(false, crate::options::NOBLANKS)?;
-        Self::borrowing(input.as_bytes(), input.decoded.as_ref(), flags, options)
+        Self::borrowing(
+            Slice::Bytes(input.as_bytes()),
+            input.decoded.as_ref(),
+            flags,
+            options,
+        )
     }
 
     /// A reader over `input`: UTF-8 as given (`decoded` absent; decode
     /// limits do not apply), or text decoded from an encoding and ended by
     /// a recovered decoding error (`Transcoded::decoded`).
     pub(crate) fn borrowing(
-        input: &'a [u8],
+        source: Slice<'a>,
         decoded: Option<&(SourceEncoding, Option<Error>)>,
         flags: Flags,
         options: ParseOptions,
     ) -> Result<Self, Error> {
+        let input = source.bytes();
         if decoded.is_none() && options.encoding.is_some() {
             // Only `Transcoded::new` decodes in a forced encoding.
             return Err(Error::new(ErrorKind::UnsupportedOption, 0));
@@ -512,12 +542,12 @@ impl<'a> Reader<'a> {
                 },
             ),
         };
-        Self::configured(input, decoded, limits, decode, flags, options)
+        Self::configured(source, decoded, limits, decode, flags, options)
     }
 
     /// A reader for already checked flags and effective limits.
     pub(crate) fn configured(
-        input: &'a [u8],
+        input: Slice<'a>,
         decoded: Option<&(SourceEncoding, Option<Error>)>,
         limits: Limits,
         decode: DecodeLimits,
@@ -689,9 +719,86 @@ impl<'a> Reader<'a> {
 
     /// The next event, or `None` at the end of the document.
     pub fn read_event(&mut self) -> Result<Option<Event<'a>>, Error> {
+        // Return ordinary tokens directly in the caller's event slot.
+        // Recovery, cut input and the DTD controller own their cursors.
+        if let Some(reader) = &mut self.ordinary
+            && self.end.is_none()
+            && !reader.state.rereads()
+            && self.cut.is_none()
+        {
+            let start = reader.cursor;
+            if let Some(token) =
+                reader
+                    .state
+                    .scan_plain(&reader.input[start..], reader.limit.bytes, false)
+            {
+                let (kind, length) = token.extent();
+                let result = reader
+                    .state
+                    .read_plain(&token, start, |raw, _, _| Ok(Cow::Borrowed(raw)));
+                if let Err(error) = result {
+                    if consumed_on_error(kind, error.kind) {
+                        reader.cursor += length;
+                    }
+                    return self.stop(error);
+                }
+                reader.cursor += length;
+                self.origin = Some(SourceOrigin::input(start..reader.cursor));
+                return result;
+            }
+        }
+        self.read_general()
+    }
+
+    /// Drain consecutive strict slice tokens into a DOM builder. At a miss
+    /// the ordinary reader takes over at exactly the same input byte.
+    #[inline(always)]
+    pub(crate) fn drain_tree(
+        &mut self,
+        append: impl FnMut(
+            &mut ParserState<'a>,
+            &crate::parser::PlainToken<'a>,
+            usize,
+            SourceOrigin,
+        ) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let Some(reader) = &mut self.ordinary
+            && !reader.state.recovers()
+            && self.cut.is_none()
+            && self.end.is_none()
+        {
+            reader.cursor = reader.state.drain_tree(
+                reader.input,
+                reader.cursor,
+                reader.limit.bytes,
+                None,
+                append,
+            )?;
+        } else if self.dtd_cut.is_none()
+            && self.end.is_none()
+            && let Some(Phase::Content(controller)) = self.session.first_mut()
+        {
+            controller.drain_tree(append)?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_general(&mut self) -> Result<Option<Event<'a>>, Error> {
         if let Some(end) = self.end {
             return self.ended(end);
         }
+        if self.ordinary.is_none() && self.dtd_cut.is_none() {
+            let result = self.read_session();
+            if let Err(error) = result {
+                return self.stop(error);
+            }
+            return result;
+        }
+        self.read_checked()
+    }
+
+    fn read_checked(&mut self) -> Result<Option<Event<'a>>, Error> {
         // The DTD-free token loop stays on plain `Error` results; only a
         // DOCTYPE moves the reader onto the out-of-line session path.
         let result = match &mut self.ordinary {
@@ -712,14 +819,6 @@ impl<'a> Reader<'a> {
                 },
                 Err(error) => Err(error),
             },
-            // Without a cut, the session's result is the reader's.
-            None if self.dtd_cut.is_none() => {
-                let result = self.read_session();
-                if let Err(error) = result {
-                    return self.stop(error);
-                }
-                return result;
-            }
             None => self.read_session(),
         };
         // Reading the prefix before a cut ends with the cut's error, unless
@@ -902,29 +1001,28 @@ struct SliceReader<'a> {
     state: ParserState<'a>,
     /// Start of a DOCTYPE that ended the plain token loop.
     doctype: Option<usize>,
-    limits: Limits,
-    token_limit_kind: Limit,
+    limit: TokenLimit,
 }
 
 impl<'a> SliceReader<'a> {
     /// The reader and, under `RECOVER`, the invalid UTF-8 that ends its
     /// input and the first character outside `Char`, which it repairs.
     fn with_decode_limits(
-        input: &'a [u8],
+        input: Slice<'a>,
         decoded: Option<&(SourceEncoding, Option<Error>)>,
         limits: Limits,
         decode: DecodeLimits,
         flags: Flags,
     ) -> Result<(Self, Option<Error>, Option<Error>), Error> {
-        if input.len() > limits.max_input_bytes {
+        if input.bytes().len() > limits.max_input_bytes {
             return Err(Error::new(ErrorKind::LimitExceeded(Limit::InputBytes), 0));
         }
         let (encoding, cut) = decoded.copied().unwrap_or((SourceEncoding::Utf8, None));
         // Decoded text is UTF-8; its decoding error (`cut`) ends it.
-        let (input, utf8) = match std::str::from_utf8(input) {
+        let (input, utf8) = match input.utf8() {
             Ok(input) => (input, cut),
             Err(e) => (
-                std::str::from_utf8(&input[..e.valid_up_to()]).expect("valid prefix"),
+                std::str::from_utf8(&input.bytes()[..e.valid_up_to()]).expect("valid prefix"),
                 Some(Error::new(ErrorKind::InvalidUtf8, e.valid_up_to())),
             ),
         };
@@ -960,14 +1058,9 @@ impl<'a> SliceReader<'a> {
             state: ParserState::new(limits, initial)
                 .with_flags(flags)
                 .rereading(true, character.is_some()),
-            limits,
-            token_limit_kind: Limit::TokenBytes,
+            limit: TokenLimit::new(limits.max_token_bytes, decode.max_decoded_token_bytes),
         };
         let decoded_limit = decode.max_decoded_token_bytes < limits.max_token_bytes;
-        if decoded_limit {
-            reader.limits.max_token_bytes = decode.max_decoded_token_bytes;
-            reader.token_limit_kind = Limit::DecodedTokenBytes;
-        }
         if decoded_limit || decoded.is_some() {
             let limit = decode.max_decoded_token_bytes;
             reader.state.set_encoding(encoding, initial, limit);
@@ -1029,47 +1122,45 @@ impl<'a> SliceReader<'a> {
                 return Ok(None);
             }
             self.state.check_event_limit(start)?;
-            let tail = &self.input[start..];
-            let (kind, end) = if !tail.starts_with('<') {
-                let rest = &self.input.as_bytes()[start..];
-                let end = start + memchr(b'<', rest).unwrap_or(rest.len());
+            let tail = &self.input.as_bytes()[start..];
+            let (kind, end) = if let Some(rest) = tail.strip_prefix(b"<") {
+                let (kind, prefix) = markup_kind(rest);
+                // Slice recovery resumes immediately after `<!` regardless
+                // of which subsequent byte ruled out a declaration.
+                match kind {
+                    TokenKind::Dtd if !(self.state.recovers() && self.state.in_content()) => {
+                        self.check_token(start, start + prefix)?;
+                        self.state.check_doctype_start(start)?;
+                        self.doctype = Some(start);
+                        return Ok(None);
+                    }
+                    TokenKind::Dtd | TokenKind::InvalidMarkup => {
+                        (TokenKind::InvalidMarkup, start + 2)
+                    }
+                    _ => {
+                        self.state.check_token_start(kind, start)?;
+                        match self.limit.markup(kind, tail, start) {
+                            Ok((end, values)) => {
+                                if kind == TokenKind::Start {
+                                    self.state.expect_attributes(values);
+                                }
+                                (kind, end)
+                            }
+                            Err(error)
+                                if kind == TokenKind::Start
+                                    && self.state.recovers()
+                                    && error.kind == ErrorKind::UnexpectedEof =>
+                            {
+                                (kind, self.input.len())
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            } else {
+                let end = start + memchr(b'<', tail).unwrap_or(tail.len());
                 self.check_token(start, end)?;
                 (TokenKind::Text, end)
-            } else if tail.starts_with("<!--") {
-                (TokenKind::Comment, self.delimited(start, 4, b"-->")?)
-            } else if tail.starts_with("<![CDATA[") {
-                self.state.check_token_start(TokenKind::Cdata, start)?;
-                (TokenKind::Cdata, self.delimited(start, 9, b"]]>")?)
-            } else if tail.starts_with("<?") {
-                (TokenKind::Instruction, self.delimited(start, 2, b"?>")?)
-            } else if tail.starts_with("</") {
-                (TokenKind::End, self.tag_end(start)?.0)
-            // Recovery reads a DOCTYPE inside the root as invalid markup.
-            } else if tail.starts_with("<!DOCTYPE")
-                && !(self.state.recovers() && self.state.in_content())
-            {
-                self.check_token(start, start + 9)?;
-                self.state.check_doctype_start(start)?;
-                self.doctype = Some(start);
-                return Ok(None);
-            } else if tail.starts_with("<!") {
-                (TokenKind::InvalidMarkup, start + 2)
-            } else {
-                self.state.check_token_start(TokenKind::Start, start)?;
-                // Recovery closes a start tag cut off by the end of input.
-                let end = match self.tag_end(start) {
-                    Err(error)
-                        if error.kind == ErrorKind::UnexpectedEof && self.state.recovers() =>
-                    {
-                        self.input.len()
-                    }
-                    end => {
-                        let (end, values) = end?;
-                        self.state.expect_attributes(values);
-                        end
-                    }
-                };
-                (TokenKind::Start, end)
             };
             let result = self.state.read_token::<REREADS, _>(
                 kind,
@@ -1077,25 +1168,9 @@ impl<'a> SliceReader<'a> {
                 start..end,
                 |raw, _, _| Ok(Cow::Borrowed(raw)),
             );
-            // Preserve the slice reader's cursor at lexical/structural failures.
-            // Value normalization and declaration parsing consume their raw token.
-            let consumed_error = result.as_ref().is_err_and(|error| {
-                matches!(
-                    kind,
-                    TokenKind::Text
-                        | TokenKind::Comment
-                        | TokenKind::Cdata
-                        | TokenKind::Instruction
-                ) && matches!(
-                    error.kind,
-                    ErrorKind::InvalidReference
-                        | ErrorKind::UnknownEntity
-                        | ErrorKind::Allocation
-                        | ErrorKind::LimitExceeded(Limit::OwnedBytes)
-                        | ErrorKind::InvalidDeclaration
-                        | ErrorKind::UnsupportedEncoding
-                )
-            });
+            let consumed_error = result
+                .as_ref()
+                .is_err_and(|error| consumed_on_error(kind, error.kind));
             if result.is_ok() || consumed_error {
                 // Recovery rereads the rest of a token libxml2 ends early,
                 // always from past its start.
@@ -1122,52 +1197,31 @@ impl<'a> SliceReader<'a> {
     }
 
     fn check_token(&self, start: usize, end: usize) -> Result<(), Error> {
-        if end - start > self.limits.max_token_bytes {
-            Err(Error::new(
-                ErrorKind::LimitExceeded(self.token_limit_kind),
-                start,
-            ))
+        if end - start > self.limit.bytes {
+            Err(self.limit.error(start))
         } else {
             Ok(())
         }
     }
-
-    fn delimited(&self, start: usize, prefix: usize, delimiter: &[u8]) -> Result<usize, Error> {
-        let available = self.input.len() - start;
-        let length = available.min(self.limits.max_token_bytes);
-        if prefix <= length
-            && let Some(relative) = crate::tokenizer::find(
-                &self.input.as_bytes()[start + prefix..start + length],
-                delimiter,
-            )
-        {
-            return Ok(start + prefix + relative + delimiter.len());
-        }
-        Err(Error::new(
-            if available > self.limits.max_token_bytes {
-                ErrorKind::LimitExceeded(self.token_limit_kind)
-            } else {
-                ErrorKind::UnexpectedEof
-            },
-            start,
-        ))
-    }
-
-    /// The tag's end and its number of quoted values.
-    fn tag_end(&self, start: usize) -> Result<(usize, usize), Error> {
-        let length = (self.input.len() - start).min(self.limits.max_token_bytes);
-        if let Some((end, values)) =
-            tag_close_counting(&self.input.as_bytes()[start..start + length])
-        {
-            return Ok((start + end, values));
-        }
-        Err(Error::new(
-            if self.input.len() - start > self.limits.max_token_bytes {
-                ErrorKind::LimitExceeded(self.token_limit_kind)
-            } else {
-                ErrorKind::UnexpectedEof
-            },
-            start,
-        ))
-    }
 }
+
+/// Lexical and structural failures preserve the cursor. Normalization
+/// and declaration errors consume the raw token on either path.
+fn consumed_on_error(kind: TokenKind, error: ErrorKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Text | TokenKind::Comment | TokenKind::Cdata | TokenKind::Instruction
+    ) && matches!(
+        error,
+        ErrorKind::InvalidReference
+            | ErrorKind::UnknownEntity
+            | ErrorKind::Allocation
+            | ErrorKind::LimitExceeded(Limit::OwnedBytes)
+            | ErrorKind::InvalidDeclaration
+            | ErrorKind::UnsupportedEncoding
+    )
+}
+
+#[cfg(test)]
+#[path = "../tests/internal/contiguous.rs"]
+mod contiguous;

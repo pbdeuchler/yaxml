@@ -25,9 +25,10 @@ mod stream;
 
 use std::collections::HashMap;
 
+use crate::chars::is_blank as blank;
 use crate::dtd::{ElementContentView, ElementDeclarationView, ModelTokenView};
 use crate::dtd_catalog::{EntityBody, EntityDecl, EntityId, StoredDefault};
-use crate::name::{name_char, name_start};
+use crate::name::{is_name, is_nmtoken};
 use crate::xpath::tree::{Navigate, QName, Tree};
 use crate::{Error, Limits, Resolver};
 
@@ -1096,19 +1097,6 @@ fn notation_view(decl: &NotationDecl) -> Notation<'_> {
         public_id: decl.public.as_deref(),
         system_id: decl.system.as_deref(),
     }
-}
-
-fn is_name(value: &str) -> bool {
-    let mut characters = value.chars();
-    characters.next().is_some_and(|c| name_start(c, true)) && characters.all(|c| name_char(c, true))
-}
-
-fn is_nmtoken(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|c| name_char(c, true))
-}
-
-fn blank(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Whether `value` is lexically valid for an attribute of type `kind`

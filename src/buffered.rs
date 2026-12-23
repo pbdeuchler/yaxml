@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use crate::blanks::Filter;
 use crate::options::Flags;
 use crate::stream::dtd::{SessionOutcome, StreamingSession};
-use crate::tokenizer::TokenKind;
 use crate::{
     DecodeLimits, Error, ErrorKind, Event, Limit, Limits, ParseOptions, ReadError, SourceOrigin,
 };
@@ -290,171 +289,122 @@ impl<R: BufRead> BufferedReader<R> {
         // Poison before releasing tokens, mutating semantic state, or calling
         // the source. A caught panic cannot resume uncertain stream progress.
         self.status = Status::Poisoned;
-        if let Some(stream) = self.session.plain() {
-            // DTD-free documents lend straight from the ordinary token loop.
-            if std::mem::take(&mut self.pending) {
-                stream.release_in::<RECOVERS>();
-            }
-            match self.prepare_plain::<RECOVERS>() {
-                Ok(Some(true)) => {
-                    self.pending = true;
-                    self.status = Status::Active;
-                    let lent = match RECOVERS {
-                        true => self.session.lend_recovering(),
-                        false => self.session.lend_plain(),
-                    };
-                    if let Err(ReadError::Xml(error)) = &lent {
-                        self.status = Status::Xml(*error);
-                    }
-                    return lent;
-                }
-                Ok(Some(false)) => {
-                    self.status = Status::Finished;
-                    return Ok(None);
-                }
-                // A parked DOCTYPE token hands over to the DTD session below.
-                Ok(None) => {}
-                Err(error) => {
-                    if let ReadError::Xml(xml) = &error {
-                        self.status = Status::Xml(*xml);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        let prepared = if self.pending {
-            self.pending = false;
-            self.session
-                .acknowledge()
-                .map_err(ReadError::Xml)
-                .and_then(|()| self.prepare())
-        } else {
-            self.prepare()
-        };
-        match prepared {
+        match self.prepare::<RECOVERS>() {
             Ok(false) => {
                 self.status = Status::Finished;
                 return Ok(None);
             }
-            Ok(true) => {}
             Err(error) => {
                 if let ReadError::Xml(xml) = &error {
                     self.status = Status::Xml(*xml);
                 }
                 return Err(error);
             }
+            Ok(true) => {}
         }
         self.pending = true;
         self.status = Status::Active;
-        match self.session.lend() {
-            Ok(event) => Ok(Some(event)),
-            Err(error) => {
-                self.status = Status::Xml(error);
-                Err(ReadError::Xml(error))
-            }
+        let event = self.session.lend_ready::<RECOVERS>();
+        if let Err(ReadError::Xml(error)) = &event {
+            self.status = Status::Xml(*error);
         }
+        event
     }
 
-    /// Drains generated sources and saved lookahead before asking the caller's
-    /// source for another window. Accepted bytes are consumed before an error.
-    fn prepare(&mut self) -> Result<bool, ReadError> {
-        loop {
-            // At EOF the session drains or fails; it never asks for input.
-            let result = if self.eof {
-                self.session.finish_step()
-            } else {
-                self.session.prepare(&[])
-            };
-            match result.map_err(ReadError::Xml)?.outcome {
-                SessionOutcome::Ready => return Ok(true),
-                SessionOutcome::Complete => return Ok(false),
-                SessionOutcome::NeedInput => {}
-            }
-            let before = self.position();
-            let result = {
-                let input = match self.input.fill_buf() {
-                    Ok(input) => input,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(ReadError::Io(error)),
-                };
-                if input.is_empty() {
-                    self.eof = true;
-                    continue;
-                }
-                let remaining = self.max_input_bytes.saturating_sub(before);
-                if remaining == 0 {
-                    return Err(ReadError::Xml(Error::new(
-                        ErrorKind::LimitExceeded(Limit::InputBytes),
-                        0,
-                    )));
-                }
-                self.session.prepare(&input[..input.len().min(remaining)])
-            };
-            // Commit accepted transport before lending or reporting a semantic
-            // error. A caught consume panic leaves this reader poisoned. The
-            // session takes the whole window unless a token is ready.
-            self.input.consume(self.position() - before);
-            if result.map_err(ReadError::Xml)?.outcome == SessionOutcome::Ready {
-                return Ok(true);
-            }
-        }
-    }
-
-    /// The DTD-free counterpart of `prepare`: `Some(ready)` like `prepare`, or
-    /// `None` once a DOCTYPE token is parked for the session.
+    /// Release the previous event and park the next one. Both phases drain
+    /// saved lookahead before touching the source and commit accepted bytes
+    /// even on lexical failure. A panic in either operation leaves us poisoned.
     #[inline(always)]
-    fn prepare_plain<const RECOVERS: bool>(&mut self) -> Result<Option<bool>, ReadError> {
-        loop {
-            let stream = self.session.plain().expect("DTD-free stream");
-            if RECOVERS && stream.ends_reference() {
-                return Ok(Some(true));
+    fn prepare<const RECOVERS: bool>(&mut self) -> Result<bool, ReadError> {
+        if std::mem::take(&mut self.pending) {
+            if let Some(stream) = self.session.plain() {
+                stream.release_in::<RECOVERS>();
+            } else {
+                self.session.acknowledge().map_err(ReadError::Xml)?;
             }
-            match stream.token_kind() {
-                Some(TokenKind::Dtd) if stream.hands_over() => return Ok(None),
-                Some(_) if stream.is_non_event() => {
+        }
+        loop {
+            let window = if let Some(stream) = self.session.plain()
+                && !stream.hands_over()
+            {
+                if RECOVERS && stream.ends_reference() {
+                    return Ok(true);
+                }
+                if stream.has_token() {
+                    if !stream.is_non_event() {
+                        return Ok(true);
+                    }
                     stream.skip_non_event().map_err(ReadError::Xml)?;
                     stream.release_in::<RECOVERS>();
                     continue;
                 }
-                Some(_) => return Ok(Some(true)),
-                None => {}
-            }
-            if self.eof || (RECOVERS && stream.is_cut()) {
-                if stream.finish_in::<RECOVERS>().map_err(ReadError::Xml)? {
-                    continue;
+                if self.eof || (RECOVERS && stream.is_cut()) {
+                    if stream.finish_in::<RECOVERS>().map_err(ReadError::Xml)? {
+                        continue;
+                    }
+                    stream.validate_finish().map_err(ReadError::Xml)?;
+                    return Ok(false);
                 }
-                stream.validate_finish().map_err(ReadError::Xml)?;
-                return Ok(Some(false));
-            }
-            // Replaying saved lookahead or decoded carry need not touch R.
-            stream.advance_in::<RECOVERS>(&[]).map_err(ReadError::Xml)?;
-            if stream.has_token() {
+                let window = if RECOVERS { None } else { stream.forwarding() };
+                if window.is_none() {
+                    stream.advance_in::<RECOVERS>(&[]).map_err(ReadError::Xml)?;
+                    if stream.has_token() {
+                        continue;
+                    }
+                }
+                window
+            } else {
+                if self.eof || !self.session.needs_input() {
+                    let step = if self.eof {
+                        self.session.finish_step()
+                    } else {
+                        self.session.prepare(&[])
+                    };
+                    match step.map_err(ReadError::Xml)?.outcome {
+                        SessionOutcome::Ready => return Ok(true),
+                        SessionOutcome::Complete => return Ok(false),
+                        SessionOutcome::NeedInput => {}
+                    }
+                }
+                None
+            };
+            let before = window.map_or_else(|| self.position(), |(at, _)| at);
+            let input = match self.input.fill_buf() {
+                Ok(input) => input,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(ReadError::Io(error)),
+            };
+            if input.is_empty() {
+                self.eof = true;
                 continue;
             }
-            let before = stream.position();
-            let result = {
-                let input = match self.input.fill_buf() {
-                    Ok(input) => input,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(ReadError::Io(error)),
+            let remaining = self.max_input_bytes.saturating_sub(before);
+            if remaining == 0 {
+                return Err(ReadError::Xml(Error::new(
+                    ErrorKind::LimitExceeded(Limit::InputBytes),
+                    0,
+                )));
+            }
+            let input = &input[..input.len().min(remaining)];
+            if let Some(stream) = self.session.plain() {
+                let result = if window.is_some_and(|(_, allowance)| input.len() <= allowance) {
+                    stream.forward_utf8(input)
+                } else {
+                    stream.advance_in::<RECOVERS>(input)
                 };
-                if input.is_empty() {
-                    self.eof = true;
-                    continue;
+                let taken = match result {
+                    Ok(n) if window.is_some() => n,
+                    _ => stream.position() - before,
+                };
+                self.input.consume(taken);
+                result.map_err(ReadError::Xml)?;
+            } else {
+                let result = self.session.prepare(input);
+                self.input.consume(self.position() - before);
+                if result.map_err(ReadError::Xml)?.outcome == SessionOutcome::Ready {
+                    return Ok(true);
                 }
-                let remaining = self.max_input_bytes.saturating_sub(before);
-                if remaining == 0 {
-                    return Err(ReadError::Xml(Error::new(
-                        ErrorKind::LimitExceeded(Limit::InputBytes),
-                        0,
-                    )));
-                }
-                stream.advance_in::<RECOVERS>(&input[..input.len().min(remaining)])
-            };
-            // Commit accepted transport before reporting a lexical error. The
-            // stream takes the whole window unless a token is ready.
-            self.input.consume(stream.position() - before);
-            result.map_err(ReadError::Xml)?;
+            }
         }
     }
 }

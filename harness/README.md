@@ -16,6 +16,32 @@ prerequisites and commands. Fuzzing is in [`../fuzz`](../fuzz/README.md).
   (`parse_benchmark`, `structure_benchmark`, `adversarial_scaling`,
   `reset_bench`), oracle programs and `fuzz_replay`.
 - `benches/`: yaxml-only throughput benchmarks (`cargo bench`).
+- `peers/`: standalone comparisons with quick-xml and roxmltree.
+  Its own workspace keeps those dependencies out of the oracle build.
 - `lib.sh`: locations and helpers shared by the root scripts.
 
 Build output goes to `harness/target/` and results to `harness/results/`.
+
+## Compare borrowed trees and streaming readers
+
+From `harness/`, pass trusted UTF-8 XML files with predefined or numeric
+references. The runner exits on unsupported input or a failed preflight.
+
+```sh
+mkdir -p results
+cargo run --release --locked --manifest-path peers/Cargo.toml -- \
+  /path/to/file.xml /path/to/drawing.svg > results/peers.tsv
+```
+
+The runner checks element and attribute counts across readers. It also
+compares the DOMs' expanded element names in document order, ordinary
+attribute names and values, and concatenated text. Namespace declarations
+are excluded from the attribute comparison. These checks cover less than
+the matched libxml2 comparison in [the benchmark notes](../docs/benchmarks.md).
+
+Each file gets a warmup and 12 timed rounds with alternating order. The
+readers resolve names and consume attribute values and text. Tree times
+include parse and drop. Neither time includes file loading or preflight.
+The summary on stderr divides the other library's median by yaxml's
+median. Ratios above one favor yaxml. Stdout records each batch in TSV.
+The separate build output is in `peers/target/`.

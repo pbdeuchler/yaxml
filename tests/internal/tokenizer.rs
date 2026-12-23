@@ -26,6 +26,26 @@ fn suspension_retains_completed_tokens_and_replays_lookahead_once() {
 }
 
 #[test]
+fn single_byte_text_matches_incremental_screening_and_limits() {
+    for (raw, decoded) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+        for byte in 0..=u8::MAX {
+            let mut actual = Tokenizer::new(raw, decoded);
+            let mut expected = Tokenizer::new(raw, decoded);
+            for input in [*b"a", [byte]] {
+                let step = actual.advance(&input);
+                let reference = expected.advance_inner::<false>(&input).map(|(n, _)| n);
+                assert_eq!(step, reference, "byte {byte}, limits {raw}/{decoded}");
+                assert_eq!(actual.buffer, expected.buffer);
+                assert_eq!(actual.screened(), expected.screened());
+                assert_eq!(actual.source_position(), expected.source_position());
+                assert_eq!(actual.lookahead, expected.lookahead);
+                assert_eq!(actual.ready, expected.ready);
+            }
+        }
+    }
+}
+
+#[test]
 fn tokens_and_spans_are_chunk_invariant() {
     let input = b"<?pi x?><r a='>'>text<!--c--><![CDATA[x]]><c/></r>";
     let expected = [
@@ -270,5 +290,87 @@ fn delimited_ends_continue_carried_marker_runs() {
             expected,
             "{input:?} {marker} {run}"
         );
+    }
+}
+
+#[test]
+fn bounded_markup_distinguishes_a_cut_from_exhausted_input() {
+    for (raw, kind, fields) in [
+        ("<a b='>' c=\"é\"/>", TokenKind::Start, 2),
+        ("</a>", TokenKind::End, 0),
+        ("<?p >?>", TokenKind::Instruction, 0),
+        ("<!-- > -->", TokenKind::Comment, 0),
+        ("<![CDATA[ > ]]>", TokenKind::Cdata, 0),
+    ] {
+        let bytes = raw.as_bytes();
+        assert_eq!(markup_kind(&bytes[1..]).0, kind);
+        for cut in 0..=bytes.len() {
+            for (source, decoded, which) in [
+                (cut, cut, Limit::TokenBytes),
+                (cut, usize::MAX, Limit::TokenBytes),
+                (usize::MAX, cut, Limit::DecodedTokenBytes),
+            ] {
+                let limit = TokenLimit::new(source, decoded);
+                if cut == bytes.len() {
+                    assert_eq!(limit.markup(kind, bytes, 7), Ok((7 + cut, fields)));
+                } else {
+                    assert_eq!(
+                        limit.markup(kind, bytes, 7),
+                        Err(Error::new(ErrorKind::LimitExceeded(which), 7))
+                    );
+                    assert_eq!(
+                        limit.markup(kind, &bytes[..cut], 7),
+                        Err(Error::new(ErrorKind::UnexpectedEof, 7))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn declarations_stop_at_the_first_mismatch_or_truncation() {
+    for (family, kind) in [
+        ("<!--", TokenKind::Comment),
+        ("<![CDATA[", TokenKind::Cdata),
+        ("<!DOCTYPE", TokenKind::Dtd),
+    ] {
+        let bytes = family.as_bytes();
+        assert_eq!(markup_kind(&bytes[1..]), (kind, bytes.len()));
+        for cut in 2..bytes.len() {
+            let prefix = &bytes[1..cut];
+            assert_eq!(markup_kind(prefix), (TokenKind::InvalidMarkup, cut));
+            let invalid = [prefix, b"@tail"].concat();
+            assert_eq!(markup_kind(&invalid), (TokenKind::InvalidMarkup, cut + 1));
+        }
+    }
+}
+
+#[test]
+fn dtd_runs_and_individual_bytes_charge_the_same_prefix() {
+    use crate::dtd_scan::{DtdScanner, ScanKind, ScanMode};
+    let input = b"<!--a long body with a - dash-->";
+    for n in 0..=input.len() {
+        for (bytes, work, which) in [
+            (n, n, Limit::EntityExpansion),
+            (input.len(), n, Limit::EntityExpansion),
+            (n, input.len(), Limit::TokenBytes),
+        ] {
+            for size in [1, 5, input.len()] {
+                let mut scanner = DtdScanner::new(ScanMode::SubsetFragment, bytes, work);
+                let result = input
+                    .chunks(size)
+                    .try_for_each(|chunk| scanner.advance(chunk).map(drop));
+                assert_eq!(scanner.position(), n);
+                assert_eq!(scanner.pending(), (&input[..n], 0..n));
+                if n == input.len() {
+                    result.unwrap();
+                    assert_eq!(scanner.current().unwrap().0, ScanKind::Comment);
+                } else {
+                    assert_eq!(result, Err(Error::new(ErrorKind::LimitExceeded(which), n)));
+                    assert!(scanner.current().is_none());
+                }
+            }
+        }
     }
 }

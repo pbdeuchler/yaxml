@@ -9,9 +9,9 @@ use memchr::{memchr, memchr2};
 use super::*;
 use crate::dtd_frames::{ByteSpan, EntityFrame, EntityId};
 use crate::dtd_reference::{ReferenceKind, classify};
-use crate::parser::{ParserState, owned_event};
+use crate::parser::{ParserState, PlainToken, owned_event};
 use crate::tokenizer::text::{TextCoordinator, TextOutcome, Work};
-use crate::tokenizer::{TokenKind, Tokenizer, markup_after_lt, plain_tag_close};
+use crate::tokenizer::{TokenKind, TokenLimit, Tokenizer, markup_kind};
 use crate::valid::Code;
 use crate::{Event, SourceOrigin};
 
@@ -46,32 +46,6 @@ enum Source<'input> {
     /// Complete UTF-8 input, read from `DtdBodyState::decoded_position`.
     Stable(&'input str, TokenLimit),
     Stream(Box<TextCoordinator>),
-}
-
-/// A token ceiling: its bytes and the limit reported beyond them.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TokenLimit {
-    bytes: usize,
-    kind: Limit,
-}
-
-impl TokenLimit {
-    /// The tighter of the source and decoded ceilings of UTF-8 text.
-    pub(crate) fn new(source: usize, decoded: usize) -> Self {
-        match decoded < source {
-            true => Self {
-                bytes: decoded,
-                kind: Limit::DecodedTokenBytes,
-            },
-            false => Self {
-                bytes: source,
-                kind: Limit::TokenBytes,
-            },
-        }
-    }
-    fn error(self, offset: usize) -> Error {
-        Error::new(ErrorKind::LimitExceeded(self.kind), offset)
-    }
 }
 
 /// The streamed token ready for publication.
@@ -216,14 +190,7 @@ impl<'input> ContentControllerCore<'input> {
     pub(crate) fn recycle_attributes(&mut self, attributes: Vec<crate::Attribute<'static>>) {
         self.parser.recycle_attributes(attributes);
     }
-    /// Keeps a delivered tag's attribute list for the next one.
-    fn recycle(&mut self, event: Event<'_>) {
-        if let Event::Start(element) | Event::Empty(element) = event
-            && let crate::Attributes::Owned(list) = element.attributes
-        {
-            (self.parser).recycle_attributes(crate::parser::emptied(list));
-        }
-    }
+
     pub(crate) fn errors(&self) -> &[Error] {
         self.parser.errors()
     }
@@ -243,6 +210,11 @@ impl<'input> ContentControllerCore<'input> {
     /// `None` at the end of the document.
     pub(crate) fn next_stable(&mut self) -> Result<Option<Event<'input>>, Error> {
         loop {
+            // Replays start at physical references with no open frames
+            // or markers. Pass the caller's event slot straight through.
+            if self.replaying.is_some() {
+                return self.replay();
+            }
             // Checked before taking: moving the empty slot out costs every token.
             if self.pending.is_some() {
                 let (marker, origin) = self.pending.take().expect("pending marker");
@@ -266,21 +238,15 @@ impl<'input> ContentControllerCore<'input> {
                 }
                 continue;
             }
-            // A replay opens no frame.
-            if self.replaying.is_some() {
-                match self.replay()? {
-                    Some(event) => return Ok(Some(event)),
-                    None => continue,
-                }
-            }
             let Source::Stable(input, limit) = self.source else {
                 unreachable!("streamed input is lent, not taken")
             };
             let at = self.body.decoded_position;
-            if let Some((kind, end)) = self.plain_token(input, at, limit) {
+            if let Some(token) = self.plain_token(input, at, limit) {
+                let end = at + token.extent().1;
                 (self.body.decoded_position, self.body.physical_position) = (end, end);
                 let retain = |value, _, _: &mut Budget| Ok(Cow::Borrowed(value));
-                let event = (self.parser).process_token(kind, &input[at..end], at..end, retain);
+                let event = self.parser.read_plain(&token, at, retain);
                 note_content(&mut self.parser, &mut self.body.catalog, &event);
                 if !matches!(event, Ok(None)) {
                     self.origin = FragmentOrigin::input(at..end).expect("token range");
@@ -301,22 +267,10 @@ impl<'input> ContentControllerCore<'input> {
                         }
                         _ => &input[range.clone()],
                     };
-                    let span = TokenSpan {
-                        decoded: range.clone(),
-                        source: range.clone(),
-                        encoding: SourceEncoding::Utf8,
-                    };
                     let origin = FragmentOrigin::input(range).expect("token range");
-                    let catalog_before = self.prepare_physical(kind, origin)?;
-                    let event = publish_physical(
-                        &mut self.parser,
-                        &mut self.body.catalog,
-                        (kind, raw, &span),
-                        &mut |value, _, _| Ok(Cow::Borrowed(value)),
-                    );
-                    self.spend_catalog_work(catalog_before);
+                    let event = self
+                        .window_event(kind, raw, origin, |value, _, _| Ok(Cow::Borrowed(value)));
                     if !matches!(event, Ok(None)) {
-                        self.origin = origin;
                         return event;
                     }
                 }
@@ -329,47 +283,70 @@ impl<'input> ContentControllerCore<'input> {
         }
     }
 
-    /// The kind and end of a token at `at` of `text` that needs nothing from
-    /// the DTD, charged: a tag or text with no `&`, which spends only the
-    /// work of its two scans ([`scan`]'s and the parser's). Every other token
-    /// and every failure, limits included, is left to [`scan`].
-    #[inline(always)]
-    fn plain_token(
+    /// A tree can consume plain physical tokens directly under the same
+    /// two-scan charge as `plain_token`. Any possible catalog work, pending
+    /// expansion or recovery resumes in `next_stable` at the original byte.
+    pub(crate) fn drain_tree(
         &mut self,
-        text: &str,
+        append: impl FnMut(
+            &mut ParserState<'input>,
+            &crate::parser::PlainToken<'input>,
+            usize,
+            SourceOrigin,
+        ) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if !PLAIN.get() {
+            return Ok(());
+        }
+        let Source::Stable(input, limit) = self.source else {
+            unreachable!("a tree owns its slice reader")
+        };
+        if self.parser.recovers()
+            || self.parser.drops_blanks()
+            || self.pending.is_some()
+            || self.body.frames.top().is_some()
+            || self.replaying.is_some()
+            || self.body.catalog.has_attribute_lists()
+        {
+            return Ok(());
+        }
+        let end = self.parser.drain_tree(
+            input,
+            self.body.decoded_position,
+            limit.bytes,
+            Some(&mut self.work),
+            append,
+        )?;
+        (self.body.decoded_position, self.body.physical_position) = (end, end);
+        Ok(())
+    }
+
+    /// Recognize a physical token once with the ordinary scanner. Keep
+    /// both work charges, and let the DTD scanner diagnose any shortfall.
+    #[inline(always)]
+    fn plain_token<'a>(
+        &mut self,
+        text: &'a str,
         at: usize,
         limit: TokenLimit,
-    ) -> Option<(TokenKind, usize)> {
+    ) -> Option<PlainToken<'a>> {
         #[cfg(test)]
         if !PLAIN.get() {
             return None;
         }
-        let tail = &text.as_bytes()[at..];
-        let (kind, length) = match tail {
-            [b'<', b'!' | b'?', ..] | [] => return None,
-            [b'<', b'/', ..] => (TokenKind::End, plain_tag_close(tail)?.0),
-            [b'<', ..] => {
-                if self.body.catalog.has_attribute_lists() || self.parser.recovers() {
-                    return None;
-                }
-                let (length, values) = plain_tag_close(tail)?;
-                self.parser.expect_attributes(values);
-                (TokenKind::Start, length)
-            }
-            _ => {
-                let length = memchr2(b'<', b'&', tail)?;
-                if tail[length] == b'&' || !text.is_char_boundary(at) {
-                    return None;
-                }
-                (TokenKind::Text, length)
-            }
-        };
-        let work = length.checked_mul(2)?;
-        if length > limit.bytes || work > self.work.remaining() {
+        // Invalid markup may have stopped inside a UTF-8 scalar.
+        let tail = text.get(at..)?;
+        // Attribute declarations affect only start tags.
+        if self.parser.recovers()
+            || (self.body.catalog.has_attribute_lists()
+                && tail.starts_with('<')
+                && !tail.starts_with("</"))
+        {
             return None;
         }
-        self.work.spend(work);
-        Some((kind, at + length))
+        let token = self.parser.scan_plain(tail, limit.bytes, true)?;
+        charge_plain(&mut self.work, token.extent().1).then_some(token)
     }
 
     /// Publishes a token of the innermost replacement text: in place when
@@ -379,40 +356,27 @@ impl<'input> ContentControllerCore<'input> {
         kind: TokenKind,
         range: Range<usize>,
     ) -> Result<Option<Event<'input>>, Error> {
-        let (origin, catalog_before) = self.prepare_replacement(kind, range.clone())?;
-        let input = match &self.source {
-            Source::Stable(input, _) => Some(*input),
-            Source::Stream(_) => None,
-        };
-        let event = match self.replacement_input().zip(input) {
-            Some((base, input)) => publish_replacement(
+        if let Source::Stable(input, _) = self.source
+            && let Some(base) = self.replacement_input()
+        {
+            let (origin, before) = self.prepare_replacement(kind, range.clone())?;
+            let raw = &input[base + range.start..base + range.end];
+            let event = publish_replacement(
                 &mut self.parser,
                 &mut self.body.catalog,
-                (
-                    kind,
-                    &input[base + range.start..base + range.end],
-                    range.start,
-                    origin,
-                ),
+                (kind, raw, range.start, origin),
                 &mut |value, _, _| Ok(Cow::Borrowed(value)),
-            ),
-            None => {
-                self.copy_replacement(range.clone());
-                let copy =
-                    &mut |value: &str, offset, budget: &mut Budget| budget.copy(value, offset);
-                let (parser, catalog) = (&mut self.parser, &mut self.body.catalog);
-                let event = (kind, self.scratch.as_str(), range.start, origin);
-                publish_replacement(parser, catalog, event, copy).and_then(|event| {
-                    let budget = self.parser.owned_budget();
-                    event
-                        .map(|event| owned_event(event, Some(budget), origin.error_offset()))
-                        .transpose()
-                })
-            }
-        };
-        self.spend_catalog_work(catalog_before);
-        self.origin = origin;
-        event
+            );
+            self.spend_catalog_work(before);
+            self.origin = origin;
+            return event;
+        }
+        // Non-verbatim text has the same scratch lifetime as a streamed
+        // replacement. Only the escaping event needs to be copied.
+        let lent = self.lend_replacement(kind, range)?;
+        lent.event
+            .map(|event| owned_event(event, Some(lent.budget), lent.origin.error_offset()))
+            .transpose()
     }
 
     /// Publishes the complete tokens at the front of a plain UTF-8 chunk of
@@ -441,80 +405,96 @@ impl<'input> ContentControllerCore<'input> {
         let limit = TokenLimit::new(self.body.limits.token, self.parser.token_limit());
         let mut at = 0;
         loop {
-            // As in `next_stable`.
-            if let Some((kind, end)) = self.plain_token(text, at, limit) {
-                let range = base + at..base + end;
-                let Source::Stream(coordinator) = &mut self.source else {
-                    unreachable!("streamed input")
-                };
-                coordinator.resume_at(range.end);
-                (self.body.decoded_position, self.body.physical_position) = (range.end, range.end);
-                skip(end - at);
-                let retain = |value: &str, offset, budget: &mut Budget| budget.copy(value, offset);
-                let event =
-                    (self.parser).process_token(kind, &text[at..end], range.clone(), retain);
+            let start = base + at;
+            let retain = |value: &str, offset, budget: &mut Budget| budget.copy(value, offset);
+            let event = if let Some(token) = self.plain_token(text, at, limit) {
+                let length = token.extent().1;
+                self.advance_window(start + length, length, skip);
+                at += length;
+                let event = self.parser.read_plain(&token, start, retain);
                 note_content(&mut self.parser, &mut self.body.catalog, &event);
-                if let Some(event) = event? {
-                    let origin = SourceOrigin::input(range);
-                    emit(&event, origin, self.parser.owned_budget())?;
-                    self.recycle(event);
-                }
-                at = end;
-                continue;
-            }
-            let Some(scanned) = scan(text, at, limit).ok().filter(|scanned| match scanned {
-                // Text at the end of the chunk may continue; invalid markup
-                // and DOCTYPEs are the tokenizer's to diagnose.
-                Scanned::Token(TokenKind::Text, end) => *end < text.len(),
-                Scanned::Token(TokenKind::Dtd | TokenKind::InvalidMarkup, _) | Scanned::End => {
-                    false
-                }
-                _ => true,
-            }) else {
-                break;
-            };
-            let end = scanned.end().expect("a token or reference");
-            let range = base + at..base + end;
-            let Source::Stream(coordinator) = &mut self.source else {
-                unreachable!("streamed input")
-            };
-            coordinator.resume_at(range.end);
-            (self.body.decoded_position, self.body.physical_position) = (range.end, range.end);
-            skip(end - at);
-            self.work.charge(end - at, range.start)?;
-            let origin = FragmentOrigin::input(range.clone()).expect("token range");
-            match scanned {
-                Scanned::Token(kind, _) => {
-                    let raw = &text[at..end];
-                    let span = TokenSpan {
-                        decoded: range.clone(),
-                        source: range.clone(),
-                        encoding: SourceEncoding::Utf8,
-                    };
-                    let catalog_before = self.prepare_physical(kind, origin)?;
-                    let event = publish_physical(
-                        &mut self.parser,
-                        &mut self.body.catalog,
-                        (kind, raw, &span),
-                        &mut |value, offset, budget| budget.copy(value, offset),
-                    );
-                    self.spend_catalog_work(catalog_before);
-                    if let Some(event) = event? {
-                        let origin = SourceOrigin::from_repr(origin);
-                        emit(&event, origin, self.parser.owned_budget())?;
-                        self.recycle(event);
+                event?
+            } else {
+                let Ok(scanned) = scan(text, at, limit) else {
+                    break;
+                };
+                // Text can continue across a chunk. The incremental
+                // tokenizer owns malformed markup and DOCTYPEs.
+                let end = match scanned {
+                    Scanned::Token(TokenKind::Text, end) if end == text.len() => break,
+                    Scanned::Token(TokenKind::Dtd | TokenKind::InvalidMarkup, _) | Scanned::End => {
+                        break;
                     }
-                }
-                _ => {
+                    Scanned::Token(_, end) | Scanned::Reference(end) => end,
+                };
+                let raw = &text[at..end];
+                self.advance_window(base + end, raw.len(), skip);
+                self.work.charge(raw.len(), start)?;
+                at = end;
+                let origin = FragmentOrigin::input(start..base + end).expect("token range");
+                let Scanned::Token(kind, _) = scanned else {
                     self.scratch.clear();
-                    self.scratch.push_str(&text[at..end]);
+                    self.scratch.push_str(raw);
                     self.enter(origin, None)?;
                     self.drain(emit)?;
+                    continue;
+                };
+                self.window_event(kind, raw, origin, retain)?
+            };
+            if let Some(event) = event {
+                emit(
+                    &event,
+                    SourceOrigin::input(start..base + at),
+                    self.parser.owned_budget(),
+                )?;
+                if let Some(list) = crate::parser::released_attributes(event) {
+                    self.parser.recycle_attributes(list);
                 }
             }
-            at = end;
         }
         Ok(at)
+    }
+
+    /// Physical UTF-8 spans coincide with decoded spans for slices and
+    /// directly consumed chunks. Charge catalog work even on parse failure.
+    fn window_event<'a>(
+        &mut self,
+        kind: TokenKind,
+        raw: &'a str,
+        origin: FragmentOrigin,
+        mut retain: impl FnMut(&'a str, usize, &mut Budget) -> Result<Cow<'input, str>, Error>,
+    ) -> Result<Option<Event<'a>>, Error>
+    where
+        'input: 'a,
+    {
+        let range = origin.physical_context();
+        let span = TokenSpan {
+            decoded: range.clone(),
+            source: range,
+            encoding: SourceEncoding::Utf8,
+        };
+        let before = self.prepare_physical(kind, origin)?;
+        let event = publish_physical::<true>(
+            &mut self.parser,
+            &mut self.body.catalog,
+            (kind, raw, &span),
+            &mut retain,
+        );
+        self.spend_catalog_work(before);
+        if !matches!(event, Ok(None)) {
+            self.origin = origin;
+        }
+        event
+    }
+
+    #[inline]
+    fn advance_window(&mut self, end: usize, length: usize, skip: &mut impl FnMut(usize)) {
+        let Source::Stream(coordinator) = &mut self.source else {
+            unreachable!("streamed input")
+        };
+        coordinator.resume_at(end);
+        (self.body.decoded_position, self.body.physical_position) = (end, end);
+        skip(length);
     }
 
     /// Publishes the expansion of entered references.
@@ -522,15 +502,25 @@ impl<'input> ContentControllerCore<'input> {
         &mut self,
         emit: &mut impl FnMut(&Event<'_>, SourceOrigin, &mut Budget) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        while self.pending.is_some() || !self.body.frames.stack().is_empty() {
-            if self.drive(&[])?.outcome != ContentOutcome::EventReady {
-                continue;
-            }
-            let lent = self.lend_with_budget()?;
+        loop {
+            let marker = self.pending.is_some();
+            let lent = if marker {
+                self.lend_marker().expect("pending marker")
+            } else {
+                let Some(&frame) = self.body.frames.top() else {
+                    break;
+                };
+                let Some((kind, range)) = self.replacement_step(frame)? else {
+                    continue;
+                };
+                self.lend_replacement(kind, range)?
+            };
             if let Some(event) = &lent.event {
                 emit(event, SourceOrigin::from_repr(lent.origin), lent.budget)?;
             }
-            self.acknowledge();
+            if marker {
+                self.acknowledge();
+            }
         }
         Ok(())
     }
@@ -542,6 +532,15 @@ impl<'input> ContentControllerCore<'input> {
     pub(crate) fn finish_step(&mut self) -> Result<ContentStep, Error> {
         self.finalizing = true;
         self.drive(&[])
+    }
+
+    /// Whether an empty advance would just request physical input.
+    pub(crate) fn needs_input(&self) -> bool {
+        self.pending.is_none()
+            && self.ready.is_none()
+            && !self.finalizing
+            && self.body.frames.stack().is_empty()
+            && matches!(&self.source,Source::Stream(coordinator) if coordinator.needs_input())
     }
 
     pub(crate) fn is_non_event(&self) -> bool {
@@ -1002,6 +1001,29 @@ impl<'input> ContentControllerCore<'input> {
         })
     }
 
+    fn lend_replacement(
+        &mut self,
+        kind: TokenKind,
+        range: Range<usize>,
+    ) -> Result<LentContent<'_>, Error> {
+        let (origin, catalog_before) = self.prepare_replacement(kind, range.clone())?;
+        self.origin = origin;
+        self.copy_replacement(range.clone());
+        let event = publish_replacement(
+            &mut self.parser,
+            &mut self.body.catalog,
+            (kind, &self.scratch, range.start, origin),
+            &mut |value, offset, budget| budget.copy(value, offset),
+        );
+        self.work
+            .spend(self.body.catalog.usage().work - catalog_before);
+        Ok(LentContent {
+            event: event?,
+            origin,
+            budget: self.parser.owned_budget(),
+        })
+    }
+
     /// Publishes the ready token; its event borrows source storage until
     /// `acknowledge`.
     pub(crate) fn lend_with_budget(&mut self) -> Result<LentContent<'_>, Error> {
@@ -1009,21 +1031,7 @@ impl<'input> ContentControllerCore<'input> {
             return Ok(self.lend_marker().expect("pending marker"));
         }
         if let Some(Ready::Replacement(kind, range)) = self.ready.clone() {
-            let (origin, catalog_before) = self.prepare_replacement(kind, range.clone())?;
-            self.copy_replacement(range.clone());
-            let event = publish_replacement(
-                &mut self.parser,
-                &mut self.body.catalog,
-                (kind, &self.scratch, range.start, origin),
-                &mut |value, offset, budget| budget.copy(value, offset),
-            );
-            self.work
-                .spend(self.body.catalog.usage().work - catalog_before);
-            return Ok(LentContent {
-                event: event?,
-                origin,
-                budget: self.parser.owned_budget(),
-            });
+            return self.lend_replacement(kind, range);
         }
         let (event, origin, catalog_before) = match (self.ready.clone(), &mut self.source) {
             (Some(Ready::Stream), Source::Stream(coordinator)) => {
@@ -1048,7 +1056,7 @@ impl<'input> ContentControllerCore<'input> {
                 self.body
                     .catalog
                     .cap_work(catalog_before.saturating_add(self.work.remaining()));
-                let event = publish_physical(
+                let event = publish_physical::<false>(
                     &mut self.parser,
                     &mut self.body.catalog,
                     (kind, raw, span),
@@ -1136,39 +1144,13 @@ fn scan(text: &str, at: usize, token: TokenLimit) -> Result<Scanned, Error> {
             };
         }
     }
-    let after_lt = || markup_after_lt(&tail[1..]).map(|(kind, length)| (kind, length + 1));
-    let markup = match (tail.get(1), tail.get(2)) {
-        // A `<!` prefix is classified through the byte that leaves its family.
-        (Some(b'!'), Some(third)) => {
-            let family: &[u8] = match third {
-                b'-' => b"<!--",
-                b'[' => b"<![CDATA[",
-                b'D' => b"<!DOCTYPE",
-                _ => b"",
-            };
-            match tail
-                .iter()
-                .zip(family)
-                .position(|(byte, expected)| byte != expected)
-            {
-                _ if family.is_empty() => Some((TokenKind::InvalidMarkup, 3)),
-                Some(mismatch) => Some((TokenKind::InvalidMarkup, mismatch + 1)),
-                // A prefix cut off by the end of the text is invalid markup.
-                None if tail.len() < family.len() => Some((TokenKind::InvalidMarkup, tail.len())),
-                None if family == b"<!DOCTYPE" => Some((TokenKind::Dtd, 9)),
-                None => after_lt(),
-            }
-        }
-        (Some(b'!'), None) => Some((TokenKind::InvalidMarkup, 2)),
-        (Some(_), _) => after_lt(),
-        (None, _) => None,
+    let (kind, prefix) = markup_kind(&tail[1..]);
+    let end = match kind {
+        TokenKind::InvalidMarkup | TokenKind::Dtd if prefix > limit => return Err(overflow),
+        TokenKind::InvalidMarkup | TokenKind::Dtd => at + prefix,
+        _ => token.markup(kind, tail, at)?.0,
     };
-    match markup {
-        Some((kind, length)) if length <= limit => Ok(Scanned::Token(kind, at + length)),
-        Some(_) => Err(overflow),
-        None if tail.len() > limit => Err(overflow),
-        None => Err(Error::new(ErrorKind::UnexpectedEof, at)),
-    }
+    Ok(Scanned::Token(kind, end))
 }
 
 /// The kind and end of the reference spelled at `start` of `text`, through
@@ -1190,9 +1172,28 @@ fn reference(text: &str, start: usize, token: TokenLimit) -> Result<(ReferenceKi
     }
 }
 
+/// In strict, complete input without attribute declarations, only a
+/// reference *inside* a value can require the DTD. An ampersand elsewhere
+/// is a syntax error. Routing it through DTD normalization can exhaust the
+/// owned-byte budget on an earlier attribute and mask the name error.
+/// Only called for a start tag already known to contain an ampersand.
+fn quoted_reference(raw: &str) -> bool {
+    let mut quote = None;
+    for at in memchr::memchr3_iter(b'\'', b'"', b'&', raw.as_bytes()) {
+        match (quote, raw.as_bytes()[at]) {
+            (Some(_), b'&') => return true,
+            (None, b'&') => {}
+            (None, byte) => quote = Some(byte),
+            (Some(open), byte) if open == byte => quote = None,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Publishes a physical token: tags see the DTD, other tokens are ordinary.
 #[inline(always)]
-fn publish_physical<'source, 'raw>(
+fn publish_physical<'source, 'raw, const WINDOW: bool>(
     parser: &mut ParserState<'source>,
     catalog: &mut DtdCatalog,
     (kind, raw, span): (TokenKind, &'raw str, &TokenSpan),
@@ -1204,11 +1205,17 @@ where
     // Recovered errors count source bytes, as returned ones do.
     let recorded = (span.encoding != SourceEncoding::Utf8).then(|| parser.errors().len());
     let result = match kind {
-        TokenKind::Start if !catalog.plain_tag(raw) => {
+        TokenKind::Start
+            if !catalog.plain_tag(raw)
+                && (!WINDOW
+                    || parser.recovers()
+                    || catalog.has_attribute_lists()
+                    || quoted_reference(raw)) =>
+        {
             let declarations = (&mut *catalog, LiteralSource::Physical);
             parser.process_dtd_start(raw, span.decoded.start, declarations, retain)
         }
-        _ => parser.process_token(kind, raw, span.decoded.clone(), retain),
+        _ => parser.process_complete(kind, raw, span.decoded.clone(), retain),
     };
     note_catalogs(parser, catalog, kind);
     note_content(parser, catalog, &result);
@@ -1282,4 +1289,15 @@ fn owned_name(name: &str, budget: &mut Budget, offset: usize) -> Result<String, 
         .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
     copy.push_str(name);
     Ok(copy)
+}
+
+/// Account for scanning and processing, as in the incremental path.
+/// On a shortfall the general scanner must report the exact failure.
+#[inline]
+fn charge_plain(work: &mut Work, length: usize) -> bool {
+    if length > work.remaining() / 2 {
+        return false;
+    }
+    work.spend(2 * length);
+    true
 }

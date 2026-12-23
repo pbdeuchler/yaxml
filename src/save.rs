@@ -161,13 +161,16 @@ pub(crate) trait Walk<'document>: Copy {
     fn name(self) -> Option<Name<'document>>;
     /// A leaf node's event; documents and elements have none.
     fn leaf(self) -> Option<Event<'document>>;
-    /// Replaces `attributes` with this element's, failing above `limit`.
-    fn attributes(
+    /// Borrow the document's attribute slice, using scratch only for
+    /// owned records whose strings live in the pool.
+    fn attributes<'s>(
         self,
-        attributes: &mut Vec<Attribute<'document>>,
+        scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<(), Error>;
+    ) -> Result<&'s [Attribute<'document>], Error>
+    where
+        'document: 's;
     fn is_document(self) -> bool;
 }
 
@@ -221,22 +224,22 @@ impl<'document> Walk<'document> for Tree<'document, '_> {
         }
     }
 
-    /// Replaces `attributes` with this element's, failing above `limit`.
-    fn attributes(
+    fn attributes<'s>(
         self,
-        attributes: &mut Vec<Attribute<'document>>,
+        scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<&'s [Attribute<'document>], Error>
+    where
+        'document: 's,
+    {
         match self {
             Self::Borrowed(node) => {
-                let items = node.attributes().iter().map(|attribute| Attribute {
-                    name: attribute.name.as_borrowed(),
-                    value: Cow::Borrowed(&attribute.value),
-                });
-                collect_attributes(attributes, items, limit, offset)
+                let items = node.attributes();
+                check_attributes(items.len(), limit, offset)?;
+                Ok(items)
             }
-            Self::Owned(node) => collect_attributes(attributes, node.attributes(), limit, offset),
+            Self::Owned(node) => Walk::attributes(node, scratch, limit, offset),
         }
     }
 
@@ -269,13 +272,23 @@ impl<'document, A: Allocator> Walk<'document> for OwnedNode<'document, A> {
         owned_leaf(self)
     }
 
-    fn attributes(
+    fn attributes<'s>(
         self,
-        attributes: &mut Vec<Attribute<'document>>,
+        scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<(), Error> {
-        collect_attributes(attributes, OwnedNode::attributes(self), limit, offset)
+    ) -> Result<&'s [Attribute<'document>], Error>
+    where
+        'document: 's,
+    {
+        let items = OwnedNode::attributes(self);
+        scratch.clear();
+        check_attributes(items.len(), limit, offset)?;
+        scratch
+            .try_reserve_exact(items.len())
+            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        scratch.extend(items);
+        Ok(scratch)
     }
 
     fn is_document(self) -> bool {
@@ -339,24 +352,13 @@ impl<'document, 'input> Tree<'document, 'input> {
     }
 }
 
-/// Replaces `attributes` with `items`, failing above `limit`.
-pub(crate) fn collect_attributes<'a>(
-    attributes: &mut Vec<Attribute<'a>>,
-    items: impl ExactSizeIterator<Item = Attribute<'a>>,
-    limit: usize,
-    offset: usize,
-) -> Result<(), Error> {
-    attributes.clear();
-    if items.len() > limit {
+fn check_attributes(count: usize, limit: usize, offset: usize) -> Result<(), Error> {
+    if count > limit {
         return Err(Error::new(
             ErrorKind::LimitExceeded(Limit::Attributes),
             offset,
         ));
     }
-    attributes
-        .try_reserve_exact(items.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-    attributes.extend(items);
     Ok(())
 }
 
@@ -1082,9 +1084,12 @@ impl<'a> Saver<'a, '_> {
         let qualified = name.qualified();
         self.out.raw("<");
         self.out.raw(qualified);
-        if let Err(error) = node.attributes(attributes, usize::MAX, self.out.position()) {
-            self.out.fail(error);
-        }
+        let attributes = node
+            .attributes(attributes, usize::MAX, self.out.position())
+            .unwrap_or_else(|error| {
+                self.out.fail(error);
+                &[]
+            });
         let mut declared = false;
         for attribute in attributes.iter().filter(|a| is_declaration(a)) {
             declared = true;
@@ -1310,12 +1315,15 @@ fn needs_meta(node: Tree<'_, '_>) -> bool {
     let content_type = |child: Tree<'_, '_>| {
         let mut attributes = Vec::new();
         named(child, "meta")
-            && child.attributes(&mut attributes, usize::MAX, 0).is_ok()
-            && attributes.iter().any(|attribute| {
-                attribute.name.namespace().is_none()
-                    && attribute.name.qualified() == "http-equiv"
-                    && attribute.value.eq_ignore_ascii_case("Content-Type")
-            })
+            && child
+                .attributes(&mut attributes, usize::MAX, 0)
+                .is_ok_and(|items| {
+                    items.iter().any(|attribute| {
+                        attribute.name.namespace().is_none()
+                            && attribute.name.qualified() == "http-equiv"
+                            && attribute.value.eq_ignore_ascii_case("Content-Type")
+                    })
+                })
     };
     named(node, "head")
         && node.parent().is_some_and(|parent| {
@@ -1363,9 +1371,9 @@ fn scan_namespaces(
     loop {
         if let Some(name) = node.name() {
             marks.push(declared.len());
-            if node.attributes(&mut attributes, usize::MAX, 0).is_err() {
+            let Ok(attributes) = node.attributes(&mut attributes, usize::MAX, 0) else {
                 return Some(added);
-            }
+            };
             let before = declared.len();
             declared.extend(
                 attributes

@@ -230,7 +230,12 @@ pub fn parse(input: &[u8], options: ParseOptions, handler: &mut impl Handler) ->
     let base = options.base.clone();
     let substitutes = options.flags & NOENT != 0;
     let flags = Flags(options.check(false, 0)?.0 | SAX_DEFAULTS);
-    let mut reader = Reader::borrowing(text.as_bytes(), text.decoded.as_ref(), flags, options)?;
+    let mut reader = Reader::borrowing(
+        crate::reader::Slice::Bytes(text.as_bytes()),
+        text.decoded.as_ref(),
+        flags,
+        options,
+    )?;
     let lines = Lazy {
         text: &text,
         index: OnceCell::new(),

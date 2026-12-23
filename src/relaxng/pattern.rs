@@ -375,10 +375,7 @@ pub(super) struct Name<'n> {
     pub(super) key: u32,
 }
 
-pub(super) fn is_whitespace(text: &str) -> bool {
-    text.bytes()
-        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-}
+pub(super) use crate::blanks::is_blank as is_whitespace;
 
 impl Deriver {
     pub(super) fn new(base: Arc<Arena>, tables: Arc<Tables>, budget: usize) -> Self {

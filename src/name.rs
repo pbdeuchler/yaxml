@@ -170,16 +170,28 @@ pub(crate) fn default_qname(name: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// ASCII name classes: bit 0 starts a name, bit 1 continues one (colon excluded).
-const ASCII_NAME: [u8; 128] = {
-    let mut table = [0; 128];
+/// ASCII classes for one-pass Name scanning; non-ASCII bytes are class 0.
+/// A colon may start and continue a Name, so validity is one AND of classes.
+pub(crate) const START: u8 = 1;
+pub(crate) const CONTINUE: u8 = 2;
+pub(crate) const COLON: u8 = 4;
+pub(crate) const DELIMITER: u8 = 8;
+pub(crate) const NAME_BYTES: [u8; 256] = {
+    let mut table = [0; 256];
     let mut byte = 0;
     while byte < 128 {
         let c = byte as u8;
         table[byte] = if c.is_ascii_alphabetic() || c == b'_' {
-            3
+            START | CONTINUE
         } else if c.is_ascii_digit() || c == b'-' || c == b'.' {
-            2
+            CONTINUE
+        } else if c == b':' {
+            START | CONTINUE | COLON
+        } else if matches!(
+            c,
+            b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'/' | b'>' | b'\'' | b'"'
+        ) {
+            DELIMITER
         } else {
             0
         };
@@ -188,72 +200,55 @@ const ASCII_NAME: [u8; 128] = {
     table
 };
 
+/// A Name or NCName shares its scanner with Nmtoken. Report the first
+/// invalid byte, including an invalid start, relative to the caller's input.
 pub(crate) fn validate_name(name: &str, offset: usize, colon: bool) -> Result<(), Error> {
-    // ASCII prefix by table; the first non-ASCII byte starts the char path.
-    let bytes = name.as_bytes();
-    let mut ascii = 0;
-    while let Some(&byte) = bytes.get(ascii) {
-        if byte >= 0x80 {
-            break;
-        }
-        let class = if ascii == 0 { 1 } else { 2 };
-        if ASCII_NAME[usize::from(byte)] & class == 0 && !(colon && byte == b':') {
-            return Err(Error::new(ErrorKind::InvalidName, offset + ascii));
-        }
-        ascii += 1;
+    let length = name_prefix_len(name, colon);
+    if length == 0 || length != name.len() {
+        Err(Error::new(ErrorKind::InvalidName, offset + length))
+    } else {
+        Ok(())
     }
-    if ascii == bytes.len() && ascii > 0 {
-        return Ok(());
-    }
-    if ascii > 0 {
-        return match name[ascii..]
-            .char_indices()
-            .find(|(_, c)| !name_char(*c, colon))
-        {
-            Some((i, _)) => Err(Error::new(ErrorKind::InvalidName, offset + ascii + i)),
-            None => Ok(()),
-        };
-    }
-    let mut chars = name.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return Err(Error::new(ErrorKind::InvalidName, offset));
-    };
-    if !name_start(first, colon) {
-        return Err(Error::new(ErrorKind::InvalidName, offset));
-    }
-    for (i, c) in chars {
-        if !name_char(c, colon) {
-            return Err(Error::new(ErrorKind::InvalidName, offset + i));
-        }
-    }
-    Ok(())
 }
 
-/// The length of the longest prefix of `text` made of name characters,
-/// colons included when `colon`; ASCII is classified by table.
+pub(crate) fn name_prefix_len(text: &str, colon: bool) -> usize {
+    let Some(c) = text.chars().next().filter(|&c| name_start(c, colon)) else {
+        return 0;
+    };
+    let first = c.len_utf8();
+    first + name_chars_length(&text[first..], colon)
+}
+
+/// The longest run of name characters, with an optional colon. The first
+/// non-ASCII byte always begins a new scalar and switches to Unicode rules.
 pub(crate) fn name_chars_length(text: &str, colon: bool) -> usize {
-    let bytes = text.as_bytes();
-    let ascii = bytes
-        .iter()
-        .position(|&byte| {
-            byte >= 0x80 || ASCII_NAME[usize::from(byte)] & 2 == 0 && !(colon && byte == b':')
-        })
-        .unwrap_or(bytes.len());
-    if bytes.get(ascii).is_none_or(|byte| *byte < 0x80) {
-        return ascii;
+    let mask = if colon { CONTINUE } else { CONTINUE | COLON };
+    let Some(i) = text
+        .bytes()
+        .position(|b| NAME_BYTES[usize::from(b)] & mask != CONTINUE)
+    else {
+        return text.len();
+    };
+    if text.as_bytes()[i].is_ascii() {
+        return i;
     }
-    let rest = &text[ascii..];
-    ascii
-        + rest
-            .char_indices()
-            .find(|(_, c)| !name_char(*c, colon))
-            .map_or(rest.len(), |(i, _)| i)
+    text[i..]
+        .char_indices()
+        .find(|(_, c)| !name_char(*c, colon))
+        .map_or(text.len(), |(n, _)| i + n)
+}
+
+pub(crate) fn is_name(name: &str) -> bool {
+    !name.is_empty() && name_prefix_len(name, true) == name.len()
+}
+
+pub(crate) fn is_nmtoken(token: &str) -> bool {
+    !token.is_empty() && name_chars_length(token, true) == token.len()
 }
 
 /// An `NCName`, as `xmlValidateNCName` without blanks reads one.
 pub(crate) fn is_ncname(name: &str) -> bool {
-    name.chars().next().is_some_and(|c| name_start(c, false))
-        && name_chars_length(name, false) == name.len()
+    !name.is_empty() && name_prefix_len(name, false) == name.len()
 }
 
 /// [`validate_name`], then under `old10` the Fourth Edition rule.

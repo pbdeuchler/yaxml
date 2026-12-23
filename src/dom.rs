@@ -3,7 +3,8 @@ use std::collections::TryReserveError;
 use std::ops::Range;
 
 use crate::options::Flags;
-use crate::parser::Budget;
+use crate::parser::{Budget, Resolved};
+use crate::reader::Slice;
 use crate::xpath::tree::{self, NamespaceBinding};
 use crate::{
     Attribute, Declaration, Doctype, Element, Error, ErrorKind, Event, Limits, Name, ParseOptions,
@@ -150,7 +151,7 @@ pub struct Document<'input> {
 impl<'input> Document<'input> {
     /// Parses UTF-8 XML with default options.
     pub fn parse(input: &'input str) -> Result<Self, Error> {
-        Self::parse_bytes(input.as_bytes())
+        Self::borrowing(Slice::Text(input), None, ParseOptions::default())
     }
 
     /// Parses XML bytes, rejecting invalid UTF-8 and unsupported encodings.
@@ -167,7 +168,7 @@ impl<'input> Document<'input> {
     /// `XINCLUDE` needs an owned tree and is `UnsupportedOption` here, as is
     /// a forced `encoding` (see [`Document::parse_transcoded`]).
     pub fn parse_with(input: &'input [u8], options: ParseOptions) -> Result<Self, Error> {
-        Self::borrowing(input, None, options)
+        Self::borrowing(Slice::Bytes(input), None, options)
     }
 
     /// Parses [`Transcoded`](crate::Transcoded) input with libxml2 parser
@@ -176,30 +177,32 @@ impl<'input> Document<'input> {
         input: &'input crate::Transcoded<'_>,
         options: ParseOptions,
     ) -> Result<Self, Error> {
-        Self::borrowing(input.as_bytes(), input.decoded.as_ref(), options)
+        Self::borrowing(
+            Slice::Bytes(input.as_bytes()),
+            input.decoded.as_ref(),
+            options,
+        )
     }
 
     fn borrowing(
-        input: &'input [u8],
+        source: Slice<'input>,
         decoded: Option<&(crate::encoding::SourceEncoding, Option<Error>)>,
         options: ParseOptions,
     ) -> Result<Self, Error> {
         let flags = options.check(true, crate::options::XINCLUDE)?;
         let url = options.base.clone();
-        // About one node per `<` and at most one attribute per `=`, counted in
-        // one pass: reserving up front saves the Vecs' regrowth copies (-6..8%
-        // on SVG-like input) and the peak of holding old and new buffers.
-        // Hints only, within `max_events` / `max_total_attributes`, and one
-        // attribute per five bytes of input (` a=''`).
-        let (nodes, attributes) = crate::escape::count_pair(input, b'<', b'=');
-        let limits = &options.limits;
+        let input = source.bytes();
+        let limits = options.limits;
+        let reader = Reader::borrowing(source, decoded, flags, options)?;
+        // Predict both stores in one pass. These are fallible allocation
+        // hints only, bounded by the same document limits as before.
+        let (nodes, attributes) = crate::escape::tree_capacity(input);
         let hint = (
             nodes.min(limits.max_events),
             attributes
                 .min(input.len() / MIN_ATTRIBUTE)
                 .min(limits.max_total_attributes),
         );
-        let reader = Reader::borrowing(input, decoded, flags, options)?;
         let document = Self::from_reader(reader, input.len(), hint, flags)?;
         Ok(Self {
             url,
@@ -243,9 +246,59 @@ impl<'input> Document<'input> {
             NodeKind::Document,
             SourceOrigin::input(0..length),
         )?;
-        let mut parents = Vec::new();
+        let mut parent = NodeId::new(0);
         let end = loop {
-            let event = match reader.read_event() {
+            reader.drain_tree(
+                #[inline(always)]
+                |state, token, start, origin| {
+                    let first = document.attributes.len();
+                    let token =
+                        state.read_tree(token, start, &mut document.attributes, attribute_hint)?;
+                    match token {
+                        Resolved::Element(name, empty) => {
+                            let end = document.attributes.len();
+                            state.owned_budget().charge_attributes(end - first, start)?;
+                            let end = u32::try_from(end).map_err(|_| {
+                                Error::new(
+                                    ErrorKind::LimitExceeded(crate::Limit::TotalAttributes),
+                                    start,
+                                )
+                            })?;
+                            let id = document.append(parent, NodeKind::Element(name), origin)?;
+                            document.nodes[id.index()].attributes = (first as u32, end);
+                            if parent == NodeId::new(0) {
+                                document.root_element = id;
+                            }
+                            if !empty {
+                                parent = id;
+                            }
+                        }
+                        Resolved::Leaf(value) => {
+                            use crate::parser::Leaf;
+                            let kind = match value {
+                                Leaf::Comment(s) => NodeKind::Comment(Cow::Borrowed(s)),
+                                Leaf::Cdata(s) => NodeKind::Cdata(Cow::Borrowed(s)),
+                                Leaf::Instruction(target, data) => {
+                                    NodeKind::ProcessingInstruction {
+                                        target: Cow::Borrowed(target),
+                                        data: Cow::Borrowed(data),
+                                    }
+                                }
+                            };
+                            document.append(parent, kind, origin)?;
+                        }
+                        Resolved::End => {
+                            document.close(parent, origin);
+                            parent = document.parent_of(parent);
+                        }
+                        Resolved::Text(value) => {
+                            document.append_text(parent, value, origin, state.owned_budget())?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let event = match reader.read_general() {
                 Ok(Some(event)) => event,
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
@@ -253,7 +306,6 @@ impl<'input> Document<'input> {
             let origin = reader
                 .event_origin()
                 .ok_or_else(|| Error::new(ErrorKind::InvalidState, reader.position()))?;
-            let parent = parents.last().copied().unwrap_or(NodeId::new(0));
             let opens = matches!(event, Event::Start(_));
             match event {
                 Event::Declaration(declaration) => document.declaration = Some(declaration),
@@ -263,22 +315,16 @@ impl<'input> Document<'input> {
                 // The parser balances ends, so `parent` is what they close.
                 Event::End(_) => {
                     document.close(parent, origin);
-                    parents.pop();
+                    parent = document.parent_of(parent);
                 }
                 Event::EntityStart(name) => {
-                    parents
-                        .try_reserve(1)
-                        .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
-                    parents.push(document.append(parent, NodeKind::EntityRef(name), origin)?);
+                    parent = document.append(parent, NodeKind::EntityRef(name), origin)?;
                 }
                 Event::EntityEnd => {
-                    parents.pop();
                     document.end_subtree(parent);
+                    parent = document.parent_of(parent);
                 }
                 Event::Start(element) | Event::Empty(element) => {
-                    if opens {
-                        crate::parser::reserve_frame(&mut parents, origin.error_offset())?;
-                    }
                     let id = NodeId::new(document.nodes.len());
                     let kept = reader.owned_budget().kept();
                     if !kept.is_empty() {
@@ -299,7 +345,7 @@ impl<'input> Document<'input> {
                         document.root_element = id;
                     }
                     if opens {
-                        parents.push(id);
+                        parent = id;
                     }
                 }
                 Event::Text(value) => {
@@ -501,6 +547,7 @@ impl<'input> Document<'input> {
         Ok(list)
     }
 
+    #[inline(always)]
     fn append(
         &mut self,
         parent: NodeId,
@@ -572,6 +619,12 @@ impl<'input> Document<'input> {
         found.expect("an origin per node without a span")
     }
 
+    /// The links already in the tree are the builder's open-element stack.
+    #[inline]
+    fn parent_of(&self, id: NodeId) -> NodeId {
+        linked(self.nodes[id.index()].parent).expect("balanced element or entity")
+    }
+
     fn end_subtree(&mut self, node: NodeId) {
         self.nodes[node.index()].subtree_end = self.nodes.len() as u32;
     }
@@ -593,6 +646,7 @@ impl<'input> Document<'input> {
         }
     }
 
+    #[inline]
     fn append_text(
         &mut self,
         parent: NodeId,

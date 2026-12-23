@@ -27,13 +27,20 @@ fn read(input: &[u8], options: ParseOptions) -> String {
 }
 
 fn push(input: &[u8], chunk: usize, options: ParseOptions) -> String {
+    push_after(&[], input, chunk, options)
+}
+
+fn push_after(prefix: &[u8], input: &[u8], chunk: usize, options: ParseOptions) -> String {
     let mut out = String::new();
     let mut parser = match PushParser::with_options(options) {
         Ok(parser) => parser,
         Err(error) => return format!("{error:?}"),
     };
     let mut result = Ok(());
-    for chunk in input.chunks(chunk) {
+    for chunk in prefix
+        .chunks(prefix.len().max(1))
+        .chain(input.chunks(chunk))
+    {
         result = result.and_then(|()| {
             let each = |event: &Event<'_>, origin: SourceOrigin| {
                 out += &format!("{event:?} {origin:?}\n");
@@ -94,7 +101,7 @@ fn parse(input: &[u8], flags: u32, limits: Limits, plain: bool) -> Vec<String> {
     outcomes
 }
 
-const DOCUMENTS: [(&str, &str); 14] = [
+const DOCUMENTS: [(&str, &str); 15] = [
     (
         "nothing declared",
         "<!DOCTYPE r><r a='1' b=\"2\">x<s/>y<t c='>'>z</t ></r>\n",
@@ -110,6 +117,10 @@ const DOCUMENTS: [(&str, &str); 14] = [
     (
         "entities",
         "<!DOCTYPE r [<!ENTITY e 'v<i>w</i>'><!ENTITY f 'g'>]><r a='&f;'>a&e;b&e;<s>c&e;</s></r>",
+    ),
+    (
+        "nested markup with inherited namespaces",
+        "<!DOCTYPE r [<!ENTITY a '<p:i>t</p:i>'><!ENTITY b '&a;<!--x-->&a;'>]><r xmlns:p='urn:p'>&b;<s/>&b;</r>",
     ),
     (
         "defaults",
@@ -179,25 +190,123 @@ fn plain_tokens_match_the_full_path_at_every_ceiling() {
                 for value in 0..4096 {
                     let expected = run(set(value), false);
                     let actual = run(set(value), true);
-                    // A tag with an `&` outside its values fails either way;
-                    // the full path copies a normalized value before it does.
-                    let either = name == "stray ampersand in a tag"
-                        && ceiling == "max_owned_bytes"
-                        && flags & RECOVER == 0;
-                    match either {
-                        true => assert!(
-                            (actual.iter().zip(&expected))
-                                .all(|(actual, expected)| actual == expected
-                                    || [actual, expected].iter().all(|one| one.contains("Err("))),
-                            "{name} {flags:x} {ceiling}={value}"
-                        ),
-                        false => assert_eq!(actual, expected, "{name} {flags:x} {ceiling}={value}"),
-                    }
+                    assert_eq!(actual, expected, "{name} {flags:x} {ceiling}={value}");
                     settled += usize::from(expected == full);
                     if settled == 3 {
                         break;
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_entity_callbacks_match_incremental_delivery_at_each_chunk_size() {
+    let input = b"<!DOCTYPE r [<!ENTITY a '<p:i>t</p:i>'><!ENTITY b '&a;<!--x-->&a;'>]><r xmlns:p='urn:p'><x/>&b; &a;<?go?>&b;</r>";
+    for flags in [0, NOENT, NOENT | NOBLANKS] {
+        for limits in [
+            Limits::DEFAULT,
+            Limits::DEFAULT.max_events(7),
+            Limits::DEFAULT.max_entity_references(3),
+            Limits::DEFAULT.max_entity_expansion_bytes(12),
+        ] {
+            let run = |chunk| push(input, chunk, options(flags, limits));
+            let expected = run(1);
+            for chunk in 2..=input.len() {
+                assert_eq!(run(chunk), expected, "{chunk} {flags} {limits:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stray_ampersand_does_not_change_which_attribute_error_is_reported() {
+    let input = b"<!DOCTYPE r><r a='x\ty' &>b</r>";
+    let at = input.iter().position(|&byte| byte == b'&').unwrap();
+    let options = options(0, Limits::DEFAULT.max_owned_bytes(64));
+    let error = OwnedDocument::parse_with(input, options).unwrap_err();
+    assert_eq!(error, Error::new(crate::ErrorKind::InvalidName, at));
+}
+
+#[test]
+fn repeated_dtd_names_keep_distinct_entities_and_attribute_defaults() {
+    use std::fmt::Write;
+    // Same length, first, middle and last bytes, with variations at
+    // and beyond the inline key limit. Eviction must never alias a name.
+    let names = [
+        "e0cache",
+        "e1cache",
+        "e2cache",
+        "eé.cache",
+        "eπ.cache",
+        "e0abcdefghijklm",
+        "e1abcdefghijklm",
+        "e0abcdefghijklmn",
+        "e1abcdefghijklmn",
+    ];
+    let mut input = String::from("<!DOCTYPE r [");
+    for (i, name) in names.iter().enumerate() {
+        write!(
+            input,
+            "<!ENTITY {name} 'value{i}'><!ATTLIST {name} a CDATA 'key{i}'>"
+        )
+        .unwrap();
+    }
+    input.push_str("]><r>");
+    for name in names.iter().cycle().take(names.len() * 4) {
+        write!(input, "<{name}>&{name};</{name}>").unwrap();
+    }
+    input.push_str("</r>");
+    let flags = NOENT | crate::options::DTDATTR;
+    let document = Document::parse_with(input.as_bytes(), ParseOptions::new(flags)).unwrap();
+    let nodes = document.root_element().children();
+    assert_eq!(document.root_element().children().count(), 4 * names.len());
+    for (n, node) in nodes.enumerate() {
+        let i = n % names.len();
+        assert_eq!(node.attribute("a").unwrap(), format!("key{i}"));
+        assert_eq!(node.content().unwrap(), format!("value{i}"));
+    }
+    let run = |chunk| push(input.as_bytes(), chunk, ParseOptions::new(flags));
+    assert_eq!(run(input.len()), run(1));
+}
+
+#[test]
+fn tokenized_literals_fold_whitespace_before_emitting_character_references() {
+    let input = b"<!DOCTYPE r [<!ATTLIST i t NMTOKENS #IMPLIED c CDATA #IMPLIED>]><r><i t=' a\t b  c ' c=' a\n  b '/><i t=' a&#9;b ' c='&#10;'/><i t=' a\r\n b  c ' c=' a\r\n  b '/></r>";
+    let document = Document::parse_with(input, ParseOptions::new(NOENT)).unwrap();
+    let values = document
+        .root_element()
+        .children()
+        .map(|node| (node.attribute("t").unwrap(), node.attribute("c").unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        [("a b c", " a   b "), ("a\tb", "\n"), ("a b c", " a   b ")]
+    );
+    // Feed the DTD identically. Its incremental storage charges can
+    // fail at different offsets before the first attribute is reached.
+    let (prefix, body) = input.split_at(input.iter().position(|&b| b == b']').unwrap() + 2);
+    let run = |chunk, limits| push_after(prefix, body, chunk, options(NOENT, limits));
+    for n in 0..=512 {
+        let limits = Limits::DEFAULT.max_owned_bytes(n);
+        assert_eq!(run(1, limits), run(input.len(), limits), "{n}");
+    }
+}
+
+#[test]
+fn long_physical_text_stops_before_references_and_budget_failures() {
+    let prefix = "<!DOCTYPE r [<!ENTITY e '<p:i a=\"x\"/> '>]><r xmlns:p='urn:p'>";
+    for suffix in ["&e;tail", "&#10;&amp;\r\n", "]]>", "] ]q"] {
+        let input = format!("{prefix}{}{suffix}</r>", "é".repeat(160));
+        for flags in [0, NOENT] {
+            for limit in [319, 320, 321, input.len()] {
+                let limits = Limits::DEFAULT.max_token_bytes(limit);
+                assert_eq!(
+                    parse(input.as_bytes(), flags, limits, true),
+                    parse(input.as_bytes(), flags, limits, false),
+                    "{suffix:?} {flags} {limit}"
+                );
             }
         }
     }

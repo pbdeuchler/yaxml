@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, TryReserveError, VecDeque};
 use std::rc::Rc;
 
+use crate::chars::is_blank as blank;
 use crate::fallible::TryPush;
 use crate::name::is_ncname;
 use crate::pattern::{self, Pattern};
@@ -468,10 +469,6 @@ fn is_qname(text: &str) -> bool {
         Some((prefix, local)) => is_ncname(prefix) && is_ncname(local),
         None => is_ncname(text),
     }
-}
-
-fn blank(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// `xmlSchemaPValAttrBlockFinal`: `#all` or a list from `allowed`.

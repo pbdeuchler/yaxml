@@ -19,22 +19,22 @@ fn views_borrow_normalized_names_and_attributes_and_reuse_metadata() {
             .unwrap()
             .as_ptr()
     );
-    root.attributes(&mut attributes, 2, 7).unwrap();
-    assert_eq!(attributes.len(), 2);
-    assert!(matches!(attributes[1].value, Cow::Borrowed("x\ty")));
-    let allocation = attributes.as_ptr();
-    root.attributes(&mut attributes, 2, 8).unwrap();
-    assert_eq!(attributes.as_ptr(), allocation);
+    let items = root.attributes(&mut attributes, 2, 7).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].value, "x\ty");
+    assert!(std::ptr::eq(items, document.root_element().attributes()));
+    assert_eq!(attributes.capacity(), 0);
     assert_eq!(
         root.attributes(&mut attributes, 1, 9).unwrap_err(),
         Error::new(ErrorKind::LimitExceeded(Limit::Attributes), 9)
     );
     assert!(attributes.is_empty());
-    root.first_child()
+    let empty = root
+        .first_child()
         .unwrap()
         .attributes(&mut attributes, 0, 10)
         .unwrap();
-    assert!(attributes.is_empty());
+    assert!(empty.is_empty());
     assert!(root.leaf().is_none());
     assert!(Tree::Borrowed(document.root()).name().is_none());
     assert!(Tree::Borrowed(document.root()).leaf().is_none());
@@ -43,7 +43,11 @@ fn views_borrow_normalized_names_and_attributes_and_reuse_metadata() {
     let node = Tree::Owned(owned.root_element());
     assert!(node.leaf().is_none());
     assert!(Tree::Owned(owned.root()).leaf().is_none());
-    node.attributes(&mut attributes, 1, 0).unwrap();
+    let first = node.attributes(&mut attributes, 1, 0).unwrap().as_ptr();
+    assert_eq!(
+        node.attributes(&mut attributes, 1, 0).unwrap().as_ptr(),
+        first
+    );
     assert_eq!(attributes[0].value, "v");
     assert!(matches!(attributes[0].value, Cow::Borrowed(_)));
     assert_eq!(

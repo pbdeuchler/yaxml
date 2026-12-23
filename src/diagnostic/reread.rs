@@ -6,6 +6,8 @@ use std::borrow::Cow;
 
 use super::LineIndex;
 use super::code::*;
+use crate::chars::{is_blank as blank, is_char as xml_char};
+use crate::escape::predefined;
 use crate::name::{name_char, name_start};
 use crate::{ErrorKind, Limit, Warning};
 
@@ -113,10 +115,6 @@ pub(super) fn unquoted(t: &[u8], from: usize, stops: &[u8]) -> Option<usize> {
 /// The end of the first `pattern` at or after `from`.
 fn after(t: &[u8], from: usize, pattern: &[u8]) -> Option<usize> {
     memchr::memmem::find(t.get(from..)?, pattern).map(|i| from + i + pattern.len())
-}
-
-const fn blank(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 /// The construct starting at `pos` and its end, when it is terminated.
@@ -245,11 +243,6 @@ type Check = Result<(), Found>;
 /// `%.50s` of a byte range.
 fn head(t: &[u8], from: usize, to: usize) -> Cow<'_, str> {
     String::from_utf8_lossy(&t[from..to.max(from).min(from + 50)])
-}
-
-/// libxml2's `IS_CHAR`.
-const fn xml_char(c: u32) -> bool {
-    matches!(c, 0x9 | 0xa | 0xd | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
 }
 
 /// libxml2's parser cursor over the UTF-8 text.
@@ -474,7 +467,7 @@ fn att_value(c: &mut Cur<'_>, kind: ErrorKind, at: usize) -> Result<String, Foun
                 let name = String::from_utf8_lossy(&c.t[amp + 1..c.i - 1]);
                 value += &entity_text(c, &name, &mut Vec::new())?;
             }
-            Some((ch, len)) if xml_char(ch.into()) => {
+            Some((ch, len)) if xml_char(ch) => {
                 value.push(if ch.is_ascii_whitespace() { ' ' } else { ch });
                 c.i += len;
             }
@@ -622,21 +615,6 @@ fn entity_text(c: &Cur<'_>, name: &str, seen: &mut Vec<String>) -> Result<String
 struct Attr<'t> {
     name: &'t str,
     value: String,
-}
-
-/// The character a predefined entity stands for.
-fn predefined(name: &str) -> Option<char> {
-    let entities = [
-        ("lt", '<'),
-        ("gt", '>'),
-        ("amp", '&'),
-        ("apos", '\''),
-        ("quot", '"'),
-    ];
-    entities
-        .iter()
-        .find(|(entity, _)| *entity == name)
-        .map(|&(_, c)| c)
 }
 
 /// Character references (and with `predefined_too` the predefined entities)
@@ -938,7 +916,7 @@ fn comment(c: &mut Cur<'_>) -> Check {
                 return c.fail(COMMENT_NOT_FINISHED, message);
             }
             Some(('\0', _)) => return c.fail(INVALID_CHAR, NUL),
-            Some((ch, len)) if xml_char(ch.into()) => {
+            Some((ch, len)) if xml_char(ch) => {
                 let ascii = matches!(c.b(), b'\t' | b'\n' | 0x20..=0x7f) || c.has(b"\r\n");
                 fast &= ascii;
                 c.i += len;
@@ -989,7 +967,7 @@ fn pi(c: &mut Cur<'_>) -> Check {
         }
         match c.ch() {
             Some(('\0', _)) => return c.fail(INVALID_CHAR, NUL),
-            Some((ch, len)) if xml_char(ch.into()) => c.i += len,
+            Some((ch, len)) if xml_char(ch) => c.i += len,
             _ => {
                 let message = format!("ParsePI: PI {target} never end ...");
                 return Err(c.here(PI_NOT_FINISHED, message).strs(target, None));
@@ -1011,7 +989,7 @@ fn cdata(c: &mut Cur<'_>) -> Check {
         }
         match c.ch() {
             Some(('\0', _)) => return c.fail(INVALID_CHAR, NUL),
-            Some((ch, len)) if xml_char(ch.into()) => {
+            Some((ch, len)) if xml_char(ch) => {
                 last = [last[1], c.i];
                 c.i += len;
                 read += 1;
@@ -1142,7 +1120,7 @@ fn literal(c: &mut Cur<'_>, pubid: bool) -> Check {
         if pubid {
             ch.is_ascii_alphanumeric() || " \r\n-'()+,./:=?;!*#@$_%".contains(ch)
         } else {
-            xml_char(ch.into())
+            xml_char(ch)
         }
     };
     while c.b() != quote || c.eof() {
@@ -1244,7 +1222,7 @@ fn entity_value(c: &mut Cur<'_>) -> Check {
                 }
                 v.i += 1;
             }
-            Some((ch, len)) if xml_char(ch.into()) => v.i += len,
+            Some((ch, len)) if xml_char(ch) => v.i += len,
             _ => return c.fail(INVALID_CHAR, "invalid character in entity value"),
         }
     }
@@ -1672,7 +1650,7 @@ fn text_run(
                 return c.fail(MISPLACED_CDATA_END, "Sequence ']]>' not allowed in content");
             }
             Some(('\0', _)) => return c.fail(INVALID_CHAR, NUL),
-            Some((ch, len)) if xml_char(ch.into()) => c.i += len,
+            Some((ch, len)) if xml_char(ch) => c.i += len,
             Some((ch, _)) => {
                 let message = format!("PCDATA invalid Char value {}", ch as u32);
                 return Err(c.here(INVALID_CHAR, message).int(ch as i64));
