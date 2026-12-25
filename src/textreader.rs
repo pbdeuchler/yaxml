@@ -233,9 +233,7 @@ impl Node {
         for part in &self.parts[start..end] {
             let text = self.get(part.span);
             if part.reference {
-                out.push('&');
-                out.push_str(text);
-                out.push(';');
+                delimited(out, "&", text, ";");
             } else {
                 escape(out, text, true);
             }
@@ -350,8 +348,8 @@ impl Node {
                 Kind::End
             }
             Event::Text(value) | Event::Cdata(value) | Event::Comment(value) => {
-                let (start, end) = self.push(value)?;
-                self.value = (if merge { self.value.0 } else { start }, end);
+                self.text.try_push(value.as_ref())?;
+                self.value = (0, self.text.len());
                 match event {
                     Event::Text(_) => Kind::Text,
                     Event::Cdata(_) => Kind::Cdata,
@@ -447,6 +445,14 @@ impl Scope {
     }
 }
 
+/// An attribute value can only be visited through its owning attribute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    Node,
+    Attribute(usize),
+    Child(usize, usize),
+}
+
 /// A forward-only cursor over a document's nodes from any [`BufRead`],
 /// libxml2's `xmlTextReader`.
 ///
@@ -487,14 +493,13 @@ pub struct TextReader<R: BufRead> {
     state: ReadState,
     /// The current node first, then lookahead and buffered subtree nodes.
     queue: VecDeque<Node>,
-    spare: Vec<Node>,
+    /// Only the first `live` slots are queued. The tail holds reusable storage.
+    live: usize,
     /// Pool bytes held by `queue`.
     buffered: usize,
     /// An I/O failure met while completing the current text node.
     pending: Option<ReadError>,
-    attribute: Option<usize>,
-    /// The child of that attribute under the cursor (`ReadAttributeValue`).
-    value: Option<usize>,
+    cursor: Cursor,
     scope: Scope,
     /// `NOBLANKS` state at the parse front.
     blanks: crate::blanks::Blanks,
@@ -552,11 +557,10 @@ impl<R: BufRead> TextReader<R> {
             flags,
             state: ReadState::Initial,
             queue: VecDeque::new(),
-            spare: Vec::new(),
+            live: 0,
             buffered: 0,
             pending: None,
-            attribute: None,
-            value: None,
+            cursor: Cursor::Node,
             scope: Scope::default(),
             blanks: crate::blanks::Blanks::default(),
             validators: Validators::new(flags),
@@ -600,10 +604,10 @@ impl<R: BufRead> TextReader<R> {
     fn restart(&mut self) {
         self.state = ReadState::Initial;
         self.queue.clear();
+        self.live = 0;
         self.buffered = 0;
         self.pending = None;
-        self.attribute = None;
-        self.value = None;
+        self.cursor = Cursor::Node;
         self.scope = Scope::default();
         self.blanks = crate::blanks::Blanks::default();
         self.validators = Validators::new(self.flags);
@@ -618,49 +622,35 @@ impl<R: BufRead> TextReader<R> {
             ReadState::Error => return Err(self.failure()),
             ReadState::Initial | ReadState::Interactive => {}
         }
-        (self.attribute, self.value) = (None, None);
-        if let Some(node) = self.queue.pop_front() {
+        self.cursor = Cursor::Node;
+        if self.live != 0 {
+            let node = &self.queue[0];
             if matches!(node.kind, Kind::Empty | Kind::End) {
                 self.scope.pop();
             }
-            self.recycle(node);
-        }
-        match self.fill() {
-            Ok(true) => {
-                let node = &mut self.queue[0];
-                if node.kind == Kind::Text
-                    && node
-                        .get(node.value)
-                        .bytes()
-                        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                {
-                    node.kind = Kind::Whitespace;
-                }
-                if matches!(node.kind, Kind::Element | Kind::Empty)
-                    && self.scope.push(node).is_err()
-                {
-                    self.state = ReadState::Error;
-                    return Err(self.refused());
-                }
-                self.state = ReadState::Interactive;
-                Ok(true)
-            }
-            Ok(false) => {
-                self.state = ReadState::Eof;
-                Ok(false)
-            }
-            Err(error) => {
-                self.state = ReadState::Error;
-                Err(error)
+            self.buffered -= node.text.len();
+            self.live -= 1;
+            if self.queue.len() - self.live > SPARE_NODES {
+                self.queue.pop_front();
+            } else if self.live != 0 {
+                self.queue.rotate_left(1);
             }
         }
-    }
-
-    fn recycle(&mut self, node: Node) {
-        self.buffered -= node.text.len();
-        if self.spare.len() < SPARE_NODES {
-            self.spare.push(node);
+        // The old node is no longer current, even if the source unwinds.
+        self.state = ReadState::Error;
+        if !self.fill()? {
+            self.state = ReadState::Eof;
+            return Ok(false);
         }
+        let node = &mut self.queue[0];
+        if node.kind == Kind::Text && crate::blanks::is_blank(node.get(node.value)) {
+            node.kind = Kind::Whitespace;
+        }
+        if matches!(node.kind, Kind::Element | Kind::Empty) && self.scope.push(node).is_err() {
+            return Err(self.refused());
+        }
+        self.state = ReadState::Interactive;
+        Ok(true)
     }
 
     /// `xmlTextReaderNext`: skips the current element's subtree, then reads.
@@ -697,10 +687,10 @@ impl<R: BufRead> TextReader<R> {
         if let Some(error) = self.pending.take() {
             return Err(error);
         }
-        if self.queue.is_empty() && !self.fetch()? {
+        if self.live == 0 && !self.fetch()? {
             return Ok(false);
         }
-        while self.queue.len() == 1 && self.queue[0].kind == Kind::Text {
+        while self.live == 1 && self.queue[0].kind == Kind::Text {
             match self.fetch() {
                 Ok(true) => {}
                 // Deliver the text first. The source repeats an XML failure
@@ -721,45 +711,46 @@ impl<R: BufRead> TextReader<R> {
     /// Appends the next node to the queue, merging adjacent text. False at EOF.
     fn fetch(&mut self) -> Result<bool, ReadError> {
         loop {
-            self.queue.try_reserve(1).map_err(|_| self.refused())?;
-            let Some((event, origin)) = self.source.read_event()? else {
+            if self.live == self.queue.len() {
+                self.queue.try_reserve(1).map_err(|_| self.refused())?;
+                self.queue.push_back(Node::default());
+            }
+            let Some(loaded) = self.source.with_event(|event, origin| {
+                self.validators.event(event, origin);
+                if let Event::Declaration(declaration) = event {
+                    self.prolog = Prolog {
+                        standalone: match declaration.standalone {
+                            Some(true) => Standalone::Yes,
+                            Some(false) => Standalone::No,
+                            None => Standalone::Unspecified,
+                        },
+                        version: Some(declaration.version.to_owned()),
+                        encoding: declaration.encoding.map(str::to_owned),
+                    };
+                }
+                let merge = matches!(event, Event::Text(_))
+                    && self.live != 0
+                    && self.queue[self.live - 1].kind == Kind::Text;
+                // A merge extends the last live node. Otherwise load the first spare.
+                let node = &mut self.queue[self.live - usize::from(merge)];
+                let before = if merge { node.text.len() } else { 0 };
+                node.load(event, merge).map(|reported| {
+                    node.replaced =
+                        (merge && node.replaced) || origin.replacement_range().is_some();
+                    reported.then_some((merge, before))
+                })
+            })?
+            else {
                 return Ok(false);
             };
-            self.validators.event(&event, origin);
-            if let Event::Declaration(declaration) = &event {
-                self.prolog = Prolog {
-                    standalone: match declaration.standalone {
-                        Some(true) => Standalone::Yes,
-                        Some(false) => Standalone::No,
-                        None => Standalone::Unspecified,
-                    },
-                    version: Some(declaration.version.to_owned()),
-                    encoding: declaration.encoding.map(str::to_owned),
-                };
-            }
-            let merge = matches!(event, Event::Text(_))
-                && self
-                    .queue
-                    .back()
-                    .is_some_and(|node| node.kind == Kind::Text);
-            if !merge {
-                self.queue.push_back(self.spare.pop().unwrap_or_default());
-            }
-            let node = self.queue.back_mut().expect("queued node");
-            let before = if merge { node.text.len() } else { 0 };
-            let loaded = node.load(&event, merge);
             self.validators.sync(self.source.dtd());
-            match loaded {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.queue.pop_back();
-                    continue;
-                }
-                Err(_) => return Err(self.refused()),
-            }
-            let node = self.queue.back_mut().expect("queued node");
-            node.replaced = (merge && node.replaced) || origin.replacement_range().is_some();
-            if matches!(node.kind, Kind::Element | Kind::Empty)
+            let Some((merge, before)) = loaded.map_err(|_| self.refused())? else {
+                continue;
+            };
+            self.live += usize::from(!merge);
+            let node = &mut self.queue[self.live - 1];
+            let kind = node.kind;
+            if matches!(kind, Kind::Element | Kind::Empty)
                 && let Some(budget) = self.source.budget()
                 && !budget.kept().is_empty()
                 && node.keep(std::mem::take(budget.kept())).is_err()
@@ -767,7 +758,7 @@ impl<R: BufRead> TextReader<R> {
                 return Err(self.refused());
             }
             self.buffered += node.text.len() - before;
-            if node.kind == Kind::Doctype
+            if kind == Kind::Doctype
                 && let Some(dtd) = self.source.dtd()
             {
                 self.validators.set_dtd(dtd);
@@ -775,11 +766,7 @@ impl<R: BufRead> TextReader<R> {
             if self.flags.drops_blanks() && !merge {
                 self.track();
             }
-            if self
-                .queue
-                .back()
-                .is_some_and(|node| node.kind == Kind::EntityRef)
-            {
+            if kind == Kind::EntityRef {
                 self.skip_entity()?;
             }
             return Ok(true);
@@ -789,7 +776,7 @@ impl<R: BufRead> TextReader<R> {
     /// `areBlanks` for the text before the node just queued, which completes
     /// it; drops the text when it is ignorable blank, then notes the node.
     fn track(&mut self) {
-        let last = self.queue.len() - 1;
+        let last = self.live - 1;
         if last > 0 && self.queue[last - 1].kind == Kind::Text {
             let (text, next) = (&self.queue[last - 1], &self.queue[last]);
             // Replacement text is never judged.
@@ -798,13 +785,14 @@ impl<R: BufRead> TextReader<R> {
                 next.kind == Kind::End,
                 next.replaced || next.kind == Kind::EntityRef,
             );
-            if self.blanks.drops(blank, text.replaced, ends, reference)
-                && let Some(text) = self.queue.remove(last - 1)
-            {
-                self.recycle(text);
+            if self.blanks.drops(blank, text.replaced, ends, reference) {
+                self.buffered -= text.text.len();
+                self.queue.swap(last - 1, last);
+                self.live -= 1;
+                self.queue.truncate(self.live + SPARE_NODES);
             }
         }
-        let node = self.queue.back().expect("queued node");
+        let node = &self.queue[self.live - 1];
         match node.kind {
             Kind::End => self.blanks.close(),
             Kind::Text | Kind::Doctype => {}
@@ -830,7 +818,7 @@ impl<R: BufRead> TextReader<R> {
     /// does not visit without `NOENT`, keeping them serialized as the node's
     /// value for [`expand`](Self::expand).
     fn skip_entity(&mut self) -> Result<(), ReadError> {
-        let node = self.queue.back_mut().expect("entity reference node");
+        let node = &mut self.queue[self.live - 1];
         let start = node.text.len();
         let mut out = Text {
             text: std::mem::take(&mut node.text),
@@ -838,11 +826,18 @@ impl<R: BufRead> TextReader<R> {
         };
         let mut depth = 0_usize;
         let result = loop {
-            let event = match self.source.read_event() {
-                Ok(Some((event, origin))) => {
-                    self.validators.event(&event, origin);
-                    event
+            match self.source.with_event(|event, origin| {
+                self.validators.event(event, origin);
+                match event {
+                    Event::EntityStart(_) => depth += 1,
+                    Event::EntityEnd if depth == 0 => return true,
+                    Event::EntityEnd => depth -= 1,
+                    event => write_event(&mut out, event),
                 }
+                false
+            }) {
+                Ok(Some(true)) => break Ok(()),
+                Ok(Some(false)) => {}
                 Ok(None) => {
                     let position = self.source.position();
                     break Err(ReadError::Xml(Error::new(
@@ -851,16 +846,10 @@ impl<R: BufRead> TextReader<R> {
                     )));
                 }
                 Err(error) => break Err(error),
-            };
-            match event {
-                Event::EntityStart(_) => depth += 1,
-                Event::EntityEnd if depth == 0 => break Ok(()),
-                Event::EntityEnd => depth -= 1,
-                event => write_event(&mut out, &event),
             }
         };
         let position = self.source.position();
-        let node = self.queue.back_mut().expect("entity reference node");
+        let node = &mut self.queue[self.live - 1];
         node.text = out.text;
         let result = match out.refused {
             true => result.and(Err(ReadError::Xml(Error::new(
@@ -896,17 +885,16 @@ impl<R: BufRead> TextReader<R> {
         }
         let (mut index, mut depth) = (1, 0usize);
         loop {
-            if index == self.queue.len() {
+            if index == self.live {
                 if self.buffered > self.limits.max_owned_bytes {
                     let limit = ErrorKind::LimitExceeded(Limit::OwnedBytes);
                     return Err(ReadError::Xml(Error::new(limit, self.source.position())));
                 }
                 // The source reports EOF inside an element as an error.
-                let queued = self.queue.len();
                 let fetched = self.fetch();
                 if matches!(fetched, Ok(true)) {
                     // `NOBLANKS` drops a blank text before the node fetched.
-                    index -= usize::from(self.queue.len() == queued);
+                    index -= usize::from(self.live == index);
                     continue;
                 }
                 self.state = ReadState::Error;
@@ -931,7 +919,7 @@ impl<R: BufRead> TextReader<R> {
             let text = (!part.reference).then(|| copied(node.get(part.span)));
             return text.transpose().map_err(|_| self.refused());
         }
-        if self.attribute.is_some() {
+        if self.cursor != Cursor::Node {
             return Ok(None);
         }
         let end = self.subtree_end()?;
@@ -1084,22 +1072,10 @@ impl<R: BufRead> TextReader<R> {
                     }
                 }
                 Kind::End if open => {}
-                Kind::End => {
-                    out.push_str("</");
-                    out.push_str(node.qualified(node.name));
-                    out.push('>');
-                }
+                Kind::End => delimited(out, "</", node.qualified(node.name), ">"),
                 Kind::Text | Kind::Whitespace => escape(out, node.get(node.value), false),
-                Kind::Cdata => {
-                    out.push_str("<![CDATA[");
-                    out.push_str(node.get(node.value));
-                    out.push_str("]]>");
-                }
-                Kind::Comment => {
-                    out.push_str("<!--");
-                    out.push_str(node.get(node.value));
-                    out.push_str("-->");
-                }
+                Kind::Cdata => delimited(out, "<![CDATA[", node.get(node.value), "]]>"),
+                Kind::Comment => delimited(out, "<!--", node.get(node.value), "-->"),
                 Kind::Pi => {
                     out.push_str("<?");
                     out.push_str(node.qualified(node.name));
@@ -1111,11 +1087,7 @@ impl<R: BufRead> TextReader<R> {
                 }
                 Kind::Doctype => {}
                 Kind::EntityRef if expanded => out.push_str(node.get(node.value)),
-                Kind::EntityRef => {
-                    out.push('&');
-                    out.push_str(node.qualified(node.name));
-                    out.push(';');
-                }
+                Kind::EntityRef => delimited(out, "&", node.qualified(node.name), ";"),
             }
             open = node.kind == Kind::Element;
         }
@@ -1136,10 +1108,11 @@ impl<R: BufRead> TextReader<R> {
     /// The attribute under the cursor, or the current node's own name.
     fn qname(&self) -> Option<(&Node, QName)> {
         let node = self.node()?;
-        match (self.attribute, self.value, node.kind) {
-            (Some(_), Some(_), _) => None,
-            (Some(index), None, _) => Some((node, node.attributes[index].name)),
-            (None, _, Kind::Element | Kind::Empty | Kind::End) => Some((node, node.name)),
+        match self.cursor {
+            Cursor::Attribute(index) => Some((node, node.attributes[index].name)),
+            Cursor::Node if matches!(node.kind, Kind::Element | Kind::Empty | Kind::End) => {
+                Some((node, node.name))
+            }
             _ => None,
         }
     }
@@ -1147,7 +1120,10 @@ impl<R: BufRead> TextReader<R> {
     /// The attribute child under the cursor.
     fn part(&self) -> Option<(&Node, Part)> {
         let node = self.node()?;
-        Some((node, node.part(self.attribute?, self.value?)?))
+        let Cursor::Child(index, child) = self.cursor else {
+            return None;
+        };
+        Some((node, node.part(index, child)?))
     }
 
     /// The current node's type (`xmlTextReaderNodeType`).
@@ -1156,12 +1132,13 @@ impl<R: BufRead> TextReader<R> {
             return NodeType::None;
         };
         if let Some((_, part)) = self.part() {
-            return match part.reference {
-                true => NodeType::EntityReference,
-                false => NodeType::Text,
+            return if part.reference {
+                NodeType::EntityReference
+            } else {
+                NodeType::Text
             };
         }
-        if self.attribute.is_some() {
+        if self.cursor != Cursor::Node {
             return NodeType::Attribute;
         }
         match node.kind {
@@ -1220,32 +1197,26 @@ impl<R: BufRead> TextReader<R> {
     /// Attribute, text, CDATA, comment or PI content. A PI without data has
     /// none, although [`has_value`](Self::has_value) is true.
     pub fn value(&self) -> Option<&str> {
-        if let Some((node, part)) = self.part() {
-            return (!part.reference).then(|| node.get(part.span));
-        }
         let node = self.node()?;
-        match (self.attribute, node.kind) {
-            (Some(index), _) => Some(node.get(node.attributes[index].value)),
-            (None, Kind::Text | Kind::Whitespace | Kind::Cdata | Kind::Comment) => {
-                Some(node.get(node.value))
+        match self.cursor {
+            Cursor::Child(index, child) => {
+                let part = node.part(index, child)?;
+                (!part.reference).then(|| node.get(part.span))
             }
-            (None, Kind::Pi) => Some(node.get(node.value)).filter(|data| !data.is_empty()),
-            _ => None,
+            Cursor::Attribute(index) => Some(node.get(node.attributes[index].value)),
+            Cursor::Node => match node.kind {
+                Kind::Text | Kind::Whitespace | Kind::Cdata | Kind::Comment => {
+                    Some(node.get(node.value))
+                }
+                Kind::Pi => Some(node.get(node.value)).filter(|data| !data.is_empty()),
+                _ => None,
+            },
         }
     }
 
     /// Whether the node type carries a value (`xmlTextReaderHasValue`).
     pub fn has_value(&self) -> bool {
-        if let Some((_, part)) = self.part() {
-            return !part.reference;
-        }
-        self.node().is_some_and(|node| {
-            self.attribute.is_some()
-                || matches!(
-                    node.kind,
-                    Kind::Text | Kind::Whitespace | Kind::Cdata | Kind::Comment | Kind::Pi
-                )
-        })
+        self.value().is_some() || self.node_type() == NodeType::ProcessingInstruction
     }
 
     /// The line of the parsing point in the input `lines` indexes
@@ -1264,19 +1235,23 @@ impl<R: BufRead> TextReader<R> {
     pub fn depth(&self) -> usize {
         self.node().map_or(0, |node| {
             let element = matches!(node.kind, Kind::Element | Kind::Empty | Kind::End);
-            let nested = usize::from(self.attribute.is_some()) + usize::from(self.value.is_some());
+            let nested = match self.cursor {
+                Cursor::Node => 0,
+                Cursor::Attribute(_) => 1,
+                Cursor::Child(..) => 2,
+            };
             self.scope.frames.len() - usize::from(element) + nested
         })
     }
 
     /// Whether the current node is an empty-element tag, `<a/>`.
     pub fn is_empty_element(&self) -> bool {
-        self.attribute.is_none() && self.node().is_some_and(|node| node.kind == Kind::Empty)
+        self.cursor == Cursor::Node && self.node().is_some_and(|node| node.kind == Kind::Empty)
     }
 
     /// True on an element, or its `EndElement`, that has attributes.
     pub fn has_attributes(&self) -> bool {
-        self.attribute.is_none()
+        self.cursor == Cursor::Node
             && self.node().is_some_and(|node| match node.kind {
                 Kind::Element | Kind::Empty => !node.attributes.is_empty(),
                 Kind::End => self
@@ -1291,9 +1266,10 @@ impl<R: BufRead> TextReader<R> {
     /// Attributes, including namespace declarations, of the current element;
     /// 0 while on an attribute.
     pub fn attribute_count(&self) -> usize {
-        match self.attribute {
-            Some(_) => 0,
-            None => self.element().map_or(0, |node| node.attributes.len()),
+        if self.cursor == Cursor::Node {
+            self.element().map_or(0, |node| node.attributes.len())
+        } else {
+            0
         }
     }
 
@@ -1316,7 +1292,7 @@ impl<R: BufRead> TextReader<R> {
     }
 
     fn lookup(&self, index: Option<usize>) -> Option<&str> {
-        let node = self.element().filter(|_| self.attribute.is_none())?;
+        let node = self.element().filter(|_| self.cursor == Cursor::Node)?;
         node.attributes
             .get(index?)
             .map(|attribute| node.get(attribute.value))
@@ -1346,8 +1322,8 @@ impl<R: BufRead> TextReader<R> {
     }
 
     fn move_to(&mut self, index: Option<usize>) -> bool {
-        if index.is_some() {
-            (self.attribute, self.value) = (index, None);
+        if let Some(index) = index {
+            self.cursor = Cursor::Attribute(index);
         }
         index.is_some()
     }
@@ -1367,26 +1343,23 @@ impl<R: BufRead> TextReader<R> {
         let Some(count) = self.element().map(|node| node.attributes.len()) else {
             return false;
         };
-        (self.attribute, self.value) = ((index < count).then_some(index), None);
-        self.attribute.is_some()
+        self.cursor = Cursor::Node;
+        self.move_to((index < count).then_some(index))
     }
 
     /// Moves to the element's first attribute.
     pub fn move_to_first_attribute(&mut self) -> bool {
-        self.move_to(
-            self.element()
-                .filter(|node| !node.attributes.is_empty())
-                .map(|_| 0),
-        )
+        self.move_to_attribute_no(0)
     }
 
     /// Moves to the next attribute; false from inside an attribute's value,
     /// as in libxml2.
     pub fn move_to_next_attribute(&mut self) -> bool {
-        if self.value.is_some() {
-            return false;
-        }
-        let next = self.attribute.map_or(0, |index| index + 1);
+        let next = match self.cursor {
+            Cursor::Node => 0,
+            Cursor::Attribute(i) => i + 1,
+            Cursor::Child(..) => return false,
+        };
         self.move_to(
             self.element()
                 .filter(|node| next < node.attributes.len())
@@ -1396,8 +1369,7 @@ impl<R: BufRead> TextReader<R> {
 
     /// Moves from an attribute back to its element; false if not on one.
     pub fn move_to_element(&mut self) -> bool {
-        self.value = None;
-        self.attribute.take().is_some()
+        std::mem::replace(&mut self.cursor, Cursor::Node) != Cursor::Node
     }
 
     /// Moves to the next child of the current attribute's value: a Text, or,
@@ -1405,15 +1377,16 @@ impl<R: BufRead> TextReader<R> {
     /// (`xmlTextReaderReadAttributeValue`). False when there are no more,
     /// leaving the cursor where it was.
     pub fn read_attribute_value(&mut self) -> bool {
-        let (Some(node), Some(index)) = (self.node(), self.attribute) else {
-            return false;
+        let (i, next) = match self.cursor {
+            Cursor::Node => return false,
+            Cursor::Attribute(i) => (i, 0),
+            Cursor::Child(i, child) => (i, child + 1),
         };
-        let next = self.value.map_or(0, |child| child + 1);
-        let found = node.part(index, next).is_some();
-        if found {
-            self.value = Some(next);
+        if self.node().and_then(|node| node.part(i, next)).is_none() {
+            return false;
         }
-        found
+        self.cursor = Cursor::Child(i, next);
+        true
     }
 
     /// Always false, as libxml2 2.15.4's `xmlTextReaderIsDefault` returns
@@ -1451,8 +1424,7 @@ impl<R: BufRead> TextReader<R> {
     /// (`xmlTextReaderIsNamespaceDecl`; libxml2's -1 without a node is
     /// false).
     pub fn is_namespace_decl(&self) -> bool {
-        let index = self.attribute.filter(|_| self.value.is_none());
-        index.is_some_and(|index| self.node().is_some_and(|node| index < node.declarations))
+        matches!(self.cursor, Cursor::Attribute(i) if self.node().is_some_and(|node| i < node.declarations))
     }
 
     /// The quotation mark of attribute values: always `"`, as in libxml2
@@ -1684,6 +1656,12 @@ fn source<R: BufRead>(input: R, options: ParseOptions) -> Result<BufferedReader<
     Ok(source)
 }
 
+fn delimited(out: &mut Text, open: &str, body: &str, close: &str) {
+    out.push_str(open);
+    out.push_str(body);
+    out.push_str(close);
+}
+
 /// Serializes one replacement-text event of a skipped entity reference.
 fn write_event(out: &mut Text, event: &Event<'_>) {
     match event {
@@ -1699,22 +1677,10 @@ fn write_event(out: &mut Text, event: &Event<'_>) {
                 ">"
             });
         }
-        Event::End(name) => {
-            out.push_str("</");
-            out.push_str(name.qualified());
-            out.push('>');
-        }
+        Event::End(name) => delimited(out, "</", name.qualified(), ">"),
         Event::Text(text) => escape(out, text, false),
-        Event::Cdata(text) => {
-            out.push_str("<![CDATA[");
-            out.push_str(text);
-            out.push_str("]]>");
-        }
-        Event::Comment(text) => {
-            out.push_str("<!--");
-            out.push_str(text);
-            out.push_str("-->");
-        }
+        Event::Cdata(text) => delimited(out, "<![CDATA[", text, "]]>"),
+        Event::Comment(text) => delimited(out, "<!--", text, "-->"),
         Event::ProcessingInstruction { target, data } => {
             out.push_str("<?");
             out.push_str(target);
@@ -1741,21 +1707,7 @@ fn write_attribute(out: &mut Text, prefix: Option<&str>, name: &str, value: &str
 
 /// libxml2's content and attribute escaping.
 fn escape(out: &mut Text, value: &str, attribute: bool) {
-    let mut start = 0;
-    for (index, byte) in value.bytes().enumerate() {
-        let escaped = match byte {
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'&' => "&amp;",
-            b'\r' => "&#13;",
-            b'"' if attribute => "&quot;",
-            b'\n' if attribute => "&#10;",
-            b'\t' if attribute => "&#9;",
-            _ => continue,
-        };
-        out.push_str(&value[start..index]);
-        out.push_str(escaped);
-        start = index + 1;
-    }
-    out.push_str(&value[start..]);
+    use crate::save::{ATTRIBUTE, CONTENT, escape_into};
+    let table = if attribute { &ATTRIBUTE } else { &CONTENT };
+    escape_into(value, table, false, |piece| out.push_str(piece));
 }

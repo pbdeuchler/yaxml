@@ -244,6 +244,47 @@ fn every_constraint_is_reported_by_both_doms() {
 }
 
 #[test]
+fn required_matches_prioritize_exact_prefixes_at_any_width() {
+    for extra in [0, 1, 128] {
+        let declarations = (0..extra)
+            .map(|i| format!(" f{i} CDATA #REQUIRED"))
+            .collect::<String>();
+        let values = (0..extra)
+            .rev()
+            .map(|i| format!(" f{i}=''"))
+            .collect::<String>();
+        for attrs in [
+            "a='' q:a='' p:a='' c='' q:c=''",
+            "p:a='' q:a='' a='' q:c='' c=''",
+        ] {
+            let input = format!(
+                "<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r
+                 p:a CDATA #REQUIRED p:b CDATA #REQUIRED p:c CDATA #REQUIRED
+                 a CDATA #IMPLIED q:a CDATA #IMPLIED b CDATA #IMPLIED
+                 c CDATA #IMPLIED q:c CDATA #IMPLIED u CDATA #REQUIRED q:u CDATA #IMPLIED
+                 xmlns:p CDATA #REQUIRED xmlns:q CDATA #REQUIRED xmlns:z CDATA #REQUIRED
+                 z CDATA #IMPLIED p:d CDATA #REQUIRED{declarations}>]>
+                 <r {attrs} b='' q:u='' z='' xmlns:p='urn:p' xmlns:q='urn:q'{values}/>"
+            );
+            let expected = [
+                NoPrefix,
+                DifferentPrefix,
+                MissingAttribute,
+                MissingAttribute,
+            ];
+            assert_eq!(
+                codes(&Document::parse(&input).unwrap().validate()),
+                expected
+            );
+            assert_eq!(
+                codes(&OwnedDocument::parse(&input).unwrap().validate()),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn diagnostics_locate_elements_and_mirror_libxml2_codes() {
     let input = "<!DOCTYPE r [<!ELEMENT r (a)><!ELEMENT a EMPTY>]><r><a>x</a></r>";
     let document = Document::parse(input).unwrap();

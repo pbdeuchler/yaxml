@@ -177,12 +177,20 @@ These allocations stay on the global heap for every `A`:
 | Consumer output and working sets: XPath node sets, C14N and `Writer` buffers, validator state | each consumer |
 | The caller's input and resolver-loaded resources | the caller and the `Resolver` |
 
-Parsing reserves two node records (200 bytes each) per `<` in the first 16 KB,
-scaled to the input and capped at 4,096; the vector then grows as usual. On
-`harness/benches/parse.rs` fixtures, node and attribute capacity is 93–99% of
-retained document bytes (node + attribute + pool capacity) for markup-heavy
-input; one 500 KB text node reserves 92 records (18 KB), where an estimate
-from input length reserved 4,097 (800 KB, 62% of retained bytes).
+Parsing estimates two node records per `<` plus one in the first 16 KiB,
+scales the estimate to the input and caps it at `max_events`. The builder
+reserves one more slot for the document root. The vector grows as needed.
+On arm64 with Rust 1.97 each record occupies 184 bytes, down from 200. The
+largest payload determines the space reserved for every node. A DOCTYPE now
+stores public and system identifiers as optional pool spans with one-based
+ends. That keeps absence distinct from an empty identifier and saves a word
+per identifier. An ordinary optional range for the internal subset leaves
+space for the enclosing enum tag. Compaction rewrites all three ranges.
+
+The earlier measurements used 200-byte records. On markup-heavy parse
+fixtures, node and attribute capacity accounted for 93–99% of retained
+document bytes including pool capacity. On a single 500 KB text node, the
+estimate reserved 92 records instead of the earlier length-based 4,097.
 
 ## Editing existing values
 
@@ -304,6 +312,22 @@ Handle/kind and depth/item-count checks precede supplied lengths; all supplied
 length checks precede character/name scans. Namespace planning and duplicates
 precede persistent node/attribute/pool quota checks and publication. Failed
 operations preserve the complete logical tree and remain retryable.
+
+### Construction preflight
+
+An element specification has one field order. The first pass checks the
+individual and cumulative byte limits. Only then does the second pass
+check character and name syntax. A late oversized attribute therefore
+takes precedence over an early invalid name. Both passes use
+[`visit_parts`](../src/owned/construction.rs), which borrows the fields
+without building a list. The private `Site` enum locates the element, an
+attribute or a namespace declaration. `EditComponent` determines whether
+the field requires an NCName and which byte limit applies.
+
+Single-item edits reuse the name fields and error locations. They still
+check the length and syntax of each part before moving to the next.
+Construction and editing convert a refused reservation into
+`EditErrorKind::Allocation` before publishing the change.
 
 ## Leaf insertion and permanent removal
 

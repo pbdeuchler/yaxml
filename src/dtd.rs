@@ -1,6 +1,7 @@
 //! One DTD markup unit: a DOCTYPE header, declaration, comment or processing
 //! instruction, checked against its grammar and kept as typed token ranges.
 
+use crate::fallible::At;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -248,8 +249,7 @@ impl<'a> DtdUnit<'a> {
             Err((error, Some(declared))) => {
                 recover(error)?;
                 let mut text = String::new();
-                text.try_reserve_exact(declared + 1)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, declared))?;
+                text.try_reserve_exact(declared + 1).at(declared)?;
                 text.push_str(&raw[..declared]);
                 text.push('>');
                 let parsed = Parser::new(&text, limits, &mut |_| Ok(())).parse();
@@ -278,9 +278,7 @@ impl<'a> DtdUnit<'a> {
             Cow::Borrowed(raw) => {
                 budget.charge_owned(raw.len(), offset)?;
                 let mut copied = String::new();
-                copied
-                    .try_reserve_exact(raw.len())
-                    .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+                copied.try_reserve_exact(raw.len()).at(offset)?;
                 copied.push_str(raw);
                 copied
             }
@@ -748,7 +746,7 @@ impl<'a, 'r> Parser<'a, 'r> {
         if length == self.tokens.capacity() {
             self.tokens
                 .try_reserve_exact(length.max(8).min(room - length))
-                .map_err(|_| Error::new(ErrorKind::Allocation, range.start))?;
+                .at(range.start)?;
         }
         let index = self.tokens.len();
         self.tokens.push(DtdToken { kind, range });

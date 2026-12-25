@@ -333,11 +333,6 @@ impl Drafts {
         }
     }
 
-    /// The in-scope namespaces of a schema element.
-    pub(crate) fn scope(&self, loc: Loc) -> Vec<(&str, &str)> {
-        namespaces(&*self.docs[loc.doc].1, loc.node)
-    }
-
     pub(crate) fn type_id(index: usize) -> TypeId {
         index + Self::FIRST_TYPE
     }
@@ -634,16 +629,10 @@ impl Parser {
             self.invalid_attr(cx, node, Code::S4sAttrInvalidValue, attr, value, "xs:QName");
             return None;
         }
-        let scope = namespaces(&*cx.tree, node);
-        let lookup = |prefix: &str| {
-            scope
-                .iter()
-                .find(|&&(p, _)| p == prefix)
-                .map(|&(_, uri)| uri.to_owned())
-        };
+        let lookup = |prefix| crate::xpath::tree::search_ns(&*cx.tree, node, prefix);
         let (ns, local) = match value.split_once(':') {
-            Some((prefix, local)) => match lookup(prefix) {
-                Some(uri) => (self.drafts.names.intern(&uri), local),
+            Some((prefix, local)) => match lookup(Some(prefix)) {
+                Some(uri) => (self.drafts.names.intern(uri), local),
                 None => {
                     let message = format!(
                         "Attribute '{attr}': The value '{value}' of simple type 'xs:QName' has no corresponding namespace declaration in scope."
@@ -652,8 +641,8 @@ impl Parser {
                     return None;
                 }
             },
-            None => match lookup("").filter(|uri| !uri.is_empty()) {
-                Some(uri) => (self.drafts.names.intern(&uri), value),
+            None => match lookup(None).filter(|uri| !uri.is_empty()) {
+                Some(uri) => (self.drafts.names.intern(uri), value),
                 None if cx.chameleon => (cx.tns, value),
                 None => (NO_NS, value),
             },

@@ -10,6 +10,26 @@ use yaxml::{
 const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 const SOURCE: &str = "\u{feff}<?xml version='1.2' encoding='uTf-8' standalone='yes'?>\r\n<!--before--><?pre data?><p:r xmlns='urn:d' xmlns:p='urn:p' a='\r\n\t&#9;&#10;&#13;&amp;&lt;&quot;&apos;' p:a='é中🙂'>A\r\nB&#13;&amp;<![CDATA[C\r\n<&]]><!--D\rE--><?pi \t\r\nvalue\r?><c xmlns=''/><p:c/></p:r><!--after-->";
 
+#[test]
+fn doctype_compaction_distinguishes_absent_and_empty_fields() {
+    let mut doc = OwnedDocument::parse("<!DOCTYPE r PUBLIC '' '' []><r/>").unwrap();
+    let dt = doc.doctype().unwrap();
+    assert_eq!((dt.public_id, dt.system_id), (Some(""), Some("")));
+    let mut editor = doc.edit(Default::default()).unwrap();
+    for (public, system) in [
+        (Some(""), Some("")),
+        (Some("-//PUB//EN"), Some("réf.dtd")),
+        (None, Some("")),
+        (None, None),
+    ] {
+        editor.set_doctype_ids(public, system).unwrap();
+        editor.compact().unwrap();
+        let dt = editor.document().doctype().unwrap();
+        assert_eq!((dt.public_id, dt.system_id), (public, system));
+        assert_eq!(dt.internal_subset, Some(""));
+    }
+}
+
 fn check_name(actual: Name<'_>, expected: (&str, Option<&str>, &str, Option<&str>)) {
     assert_eq!(
         (
@@ -504,6 +524,9 @@ fn parser_normalization_and_pool_reservations_share_one_cumulative_budget() {
         ("<r>\r</r>", 4, Some("\n")),
         ("<r>\r\n</r>", 5, Some("\n")),
         ("<r a='&#9;'/>", 10, None),
+        // A returned normalization buffer still charges every raw value.
+        ("<r a='&#9;'>&amp;</r>", 16, Some("&")),
+        ("<r a='&amp;'>&lt;x</r>", 22, Some("<x")),
     ] {
         for ceiling in [boundary - 1, boundary, boundary + 1] {
             let limits = Limits::default().max_owned_bytes(ceiling);
@@ -542,6 +565,27 @@ fn parser_normalization_and_pool_reservations_share_one_cumulative_budget() {
             .kind,
         ErrorKind::LimitExceeded(Limit::OwnedBytes)
     );
+}
+
+#[test]
+fn normalized_values_do_not_change_pool_charges_across_fallback_joins() {
+    // Raw charges 14, 4, 1 and 4. Pool requests 1, 2, 12 then 24.
+    // CR in CDATA interrupts the contiguous run. Its text joins the
+    // preceding reference and the following one joins it in turn.
+    let input = "<r a='123456789&amp;'>&lt;<![CDATA[\r]]>&gt;</r>";
+    let parse = |limit| {
+        let options = yaxml::ParseOptions::new(yaxml::options::NOCDATA)
+            .with_limits(Limits::default().max_owned_bytes(limit));
+        OwnedDocument::parse_str_with(input, options)
+    };
+    let error = parse(61).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::LimitExceeded(Limit::OwnedBytes));
+    assert_eq!(error.offset, input.find("&gt;").unwrap());
+    let doc = parse(62).unwrap();
+    let root = doc.root_element();
+    assert_eq!(root.attribute("a"), Some("123456789&"));
+    assert_eq!(root.children().count(), 1);
+    assert_eq!(root.first_child().unwrap().text(), Some("<\n>"));
 }
 
 #[test]

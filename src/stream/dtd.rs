@@ -186,6 +186,16 @@ impl StreamingSession {
     pub(crate) fn plain(&mut self) -> Option<&mut Stream> {
         self.ordinary.as_mut()
     }
+    #[cfg(feature = "schemas")]
+    pub(crate) fn recycle_attributes(&mut self, list: Vec<crate::Attribute<'static>>) {
+        if let Some(stream) = &mut self.ordinary {
+            stream.state.recycle_attributes(list);
+        } else if let Some(Phase::Content(controller)) =
+            self.session.first_mut().and_then(|s| s.phase.as_mut())
+        {
+            controller.recycle_attributes(list);
+        }
+    }
     /// Lend the parked event. Recovery may instead reread the token.
     #[inline(always)]
     pub(crate) fn lend_ready<const RECOVERS: bool>(

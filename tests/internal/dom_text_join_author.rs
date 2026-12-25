@@ -447,3 +447,37 @@ fn a_record_index_must_fit_32_bits() {
     let kind = std::mem::size_of::<NodeKind<'_>>();
     assert_eq!(std::mem::size_of::<Record<'_>>(), kind + 32);
 }
+
+#[test]
+fn compact_spans_keep_full_origins_after_interleaved_leaf_removal() {
+    assert_eq!(std::mem::size_of::<Span>(), 8);
+    let mut doc = empty_document();
+    let root = NodeId::new(0);
+    let mut budget = state(100);
+    let input = SourceOrigin::input;
+    let mut append = |text, range| {
+        doc.append_text(
+            root,
+            Cow::Borrowed(text),
+            input(range),
+            budget.owned_budget(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let first = append("a", 0..0);
+    assert_eq!(append("b", 3..4), first);
+    let middle = doc
+        .append(root, NodeKind::Comment("x".into()), input(4..12))
+        .unwrap();
+    let last = doc
+        .append(root, NodeKind::Comment("y".into()), input(0..0))
+        .unwrap();
+    doc.end_subtree(root);
+    assert_eq!(doc.origin(last), input(0..0));
+    assert_eq!(doc.origins.len(), 2);
+    doc.remove_leaves(&[first]).unwrap();
+    assert_eq!(doc.origins, [input(0..0)]);
+    assert_eq!(doc.origin(first), input(4..12));
+    assert_eq!(doc.origin(middle), input(0..0));
+}

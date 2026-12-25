@@ -874,3 +874,39 @@ fn subtree_levels_indent_like_xml_node_dump() {
         b"<r>\n  <a>\n    <b>t</b>\n    <c/>\n  </a>\n</r>\n"
     );
 }
+
+#[test]
+fn declarations_move_but_attribute_reference_ordinals_stay_put() {
+    let xml = "<!DOCTYPE p [<!ENTITY x 'one'><!ENTITY y 'two'>]>\
+               <p name='&x;' xmlns:q='urn:q' q:a='&y;' \
+               xmlns:xml='http://www.w3.org/XML/1998/namespace' lang='&x;&y;'/>";
+    let start = r#"<p xmlns:q="urn:q" name="&x;" q:a="&y;" lang="&x;&y;""#;
+    for (flags, suffix) in [
+        (0, "/>"),
+        // Disable DOCTYPE detection so the explicit XHTML request wins.
+        (
+            save::XHTML | save::NO_XHTML,
+            r#" id="&x;" xml:lang="&x;&y;"></p>"#,
+        ),
+    ] {
+        let bytes = saved(xml, &options(flags)).unwrap();
+        let xml = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(xml.lines().last().unwrap(), format!("{start}{suffix}"));
+    }
+}
+
+#[test]
+fn an_unbound_prefix_is_not_a_request_to_reset_the_default() {
+    let xml = r#"<r xmlns="urn:d"><unbound:x/></r>"#;
+    let owned = OwnedDocument::parse(xml).unwrap();
+    let borrowed = Document::parse(xml).unwrap();
+    let opts = options(0);
+    assert_eq!(
+        save::to_vec(owned.root_element(), &opts).unwrap(),
+        xml.as_bytes()
+    );
+    assert_eq!(
+        save::to_vec(borrowed.root_element(), &opts).unwrap(),
+        xml.as_bytes()
+    );
+}

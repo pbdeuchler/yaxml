@@ -194,6 +194,53 @@ const CASES: &[(&str, &[Shown], bool)] = &[
         ],
         true,
     ),
+    (
+        "<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r
+         p:a CDATA #REQUIRED p:b CDATA #REQUIRED p:c CDATA #REQUIRED
+         a CDATA #IMPLIED b CDATA #IMPLIED q:b CDATA #IMPLIED xmlns:q CDATA #IMPLIED>]>
+         <r a='' b='' q:b='' xmlns:q='urn:q'/>",
+        &[
+            (
+                NoPrefix,
+                Some(0),
+                "Element r required attribute p:a has no prefix",
+            ),
+            (
+                DifferentPrefix,
+                Some(0),
+                "Element r required attribute p:b has different prefix",
+            ),
+            (
+                MissingAttribute,
+                Some(0),
+                "Element r does not carry attribute p:c",
+            ),
+        ],
+        true,
+    ),
+    // Nine required declarations select the index. The first prefix for a
+    // is different, but a later attribute has exactly the required prefix.
+    (
+        "<!DOCTYPE r [<!ELEMENT r EMPTY><!ATTLIST r
+         p:a CDATA #REQUIRED p:b CDATA #REQUIRED p:c CDATA #REQUIRED
+         w CDATA #REQUIRED x CDATA #REQUIRED y CDATA #REQUIRED z CDATA #REQUIRED
+         xmlns:p CDATA #REQUIRED xmlns:q CDATA #REQUIRED
+         q:a CDATA #IMPLIED q:b CDATA #IMPLIED>]>
+         <r q:a='' p:a='' q:b='' z='' y='' x='' w='' xmlns:q='urn:q' xmlns:p='urn:p'/>",
+        &[
+            (
+                DifferentPrefix,
+                Some(0),
+                "Element r required attribute p:b has different prefix",
+            ),
+            (
+                MissingAttribute,
+                Some(0),
+                "Element r does not carry attribute p:c",
+            ),
+        ],
+        true,
+    ),
     // A name left in no namespace keeps its whole QName; a bound prefix is
     // dropped, as libxml2 names them.
     (

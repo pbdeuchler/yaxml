@@ -127,6 +127,39 @@ nodes, streams their events: one engine for both), handling xsi:type,
 xsi:nil, defaults and fixed values, wildcards and ID/IDREF; `idc.rs` evaluates
 `unique`/`key`/`keyref` with streaming `pattern` matchers and libxml2's node tables.
 
+The start event owns the lifetime of its attribute values. Each borrowed
+attribute carries its assessment state in the same list. A pending name
+can become an assessed declaration, a wildcard result or a late diagnostic.
+The final pass reports those diagnostics in source order. Only matching
+identity fields need key strings. Defaults still participate when creating
+attributes or evaluating identity constraints.
+
+A start event selects a declaration, wildcard, root or `anyType` rule.
+Once that rule has chosen a type, the frame no longer needs the rule.
+A single depth records where validation resumes. Skipping a wildcard
+stops at that child’s end. An unexpected child skips through its parent’s
+end. This keeps the next sibling at the appropriate level eligible for
+validation.
+
+The exact built-ins `xs:string`, `xs:normalizedString`, `xs:token` and
+`xs:anySimpleType` accept every XML string. When no comparison or key
+needs the typed value, validation can omit its construction. Derived
+types still check their own restrictions. Fixed attributes and active
+identity constraints retain value processing.
+
+QName lookup depends on the source. A type reference looks up a single
+prefix at its declaration. A schema default or facet can contain a list
+of QNames, so the first lookup collects the bindings for that value.
+All items and union attempts share them. Instance values search the live
+binding stack from newest to oldest. An empty default binding stops the
+search. Only an instance can supply a DTD for unparsed entities or
+report an extra unbound-prefix diagnostic.
+
+The first matching graph configuration chooses the declaration and counts
+towards the vector limit. Distinct alternatives require a separate set.
+The element reuses its configuration vector between children, so a highly
+ambiguous step can retain capacity until that element closes.
+
 ## Limits
 
 `xsd::Limits`: per-document XML limits, `max_documents` (256) and

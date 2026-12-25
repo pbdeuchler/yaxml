@@ -1244,3 +1244,58 @@ fn context_queries_follow_evaluation_lookup() {
     // Core functions are bound at compilation, not looked up.
     assert_eq!(context.call("", "count", &args), None);
 }
+
+#[test]
+fn id_predicates_follow_moved_nodes_and_detached_unions_keep_distinct_nodes() {
+    let mut doc = OwnedDocument::parse("<r><s><a xml:id='a'/><b xml:id='b'/></s></r>").unwrap();
+    let s = doc.root_element().first_child().unwrap();
+    let a = s.first_child().unwrap().id();
+    let b = s.last_child().unwrap().id();
+    let s = s.id();
+    doc.edit(EditLimits::default())
+        .unwrap()
+        .insert_before(a, b)
+        .unwrap();
+    let query = |tree: &OwnedDocument, source: &str| {
+        XPath::compile(source)
+            .unwrap()
+            .select_nodes(tree, s, &Context::new())
+            .unwrap()
+    };
+    assert_eq!(query(&doc, "id('a b')[1]"), [Node::Tree(b)]);
+    let limits = Context::new().with_limits(Limits::DEFAULT.max_nodes(1));
+    assert_eq!(
+        XPath::compile("id('a b')")
+            .unwrap()
+            .evaluate(&doc, s, &limits)
+            .unwrap_err()
+            .kind,
+        ErrorKind::LimitExceeded(Limit::Nodes)
+    );
+    assert_eq!(query(&doc, "id('a b') | a"), [Node::Tree(b), Node::Tree(a)]);
+    doc.edit(EditLimits::default()).unwrap().unlink(s).unwrap();
+    assert_eq!(query(&doc, "a | b"), [Node::Tree(b), Node::Tree(a)]);
+    assert_eq!(query(&doc, "a/preceding::*"), [Node::Tree(b)]);
+}
+
+#[test]
+fn descendant_visits_charge_the_entity_but_skip_its_contents_and_the_doctype() {
+    let xml = "<!DOCTYPE r [<!ENTITY e '<hidden/>'>]><r><a/>&e;<b/></r>";
+    let query = |operations, nodes| {
+        let limits = Limits::DEFAULT.max_operations(operations).max_nodes(nodes);
+        run_with(
+            xml,
+            "//node()",
+            &Context::new().with_limits(limits),
+            &Context::new().with_limits(limits),
+        )
+    };
+    // One expression, then r, a, &e; and b. The last visit is charged
+    // before its result can exceed the node limit.
+    assert_eq!(
+        query(4, 2),
+        Err(ErrorKind::LimitExceeded(Limit::Operations))
+    );
+    assert_eq!(query(5, 2), Err(ErrorKind::LimitExceeded(Limit::Nodes)));
+    assert_eq!(query(5, 3), nodes(&["r", "a", "b"]));
+}

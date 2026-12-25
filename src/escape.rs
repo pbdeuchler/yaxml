@@ -1,5 +1,6 @@
+use crate::fallible::At;
 use crate::{Error, ErrorKind};
-use memchr::{memchr, memchr2, memchr3};
+use memchr::{memchr, memchr2};
 
 pub(crate) fn xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
@@ -10,11 +11,10 @@ pub(crate) fn xml_char(c: char) -> bool {
 const SUSPECT: [bool; 256] = {
     let mut table = [false; 256];
     let mut byte = 0;
-    while byte < 0x20 {
-        table[byte] = !matches!(byte, 0x09 | 0x0a | 0x0d);
+    while byte < table.len() {
+        table[byte] = suspect_byte(byte as u8);
         byte += 1;
     }
-    table[0xef] = true;
     table
 };
 
@@ -104,21 +104,31 @@ pub(crate) fn tree_capacity(bytes: &[u8]) -> (usize, usize) {
 /// Byte offset of the first character outside `xml_char`. In valid UTF-8
 /// only C0 controls and U+FFFE/U+FFFF (`EF BF BE`/`EF BF BF`) can fail.
 /// Text shorter than 16 bytes (most tokens) is searched through a lookup
-/// table; longer text is screened in blocks of 128, then 64 bytes by a
-/// branch-free byte test that vectorizes, a hit is re-checked exactly, also
-/// branch-free (`EF` alone is common: U+F000..U+FFFF), and only a confirmed
-/// block is searched. The tail under 64 bytes is screened as one run.
+/// table. Screen longer runs in parallel. Only EF BF BE/BF needs to see
+/// two extra bytes beyond the block, including across a block boundary.
 pub(crate) fn invalid_char(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.len() < 16 {
         return search(bytes, 0);
     }
-    let rest = match blocks::<128>(bytes, 0).and_then(|at| blocks::<64>(bytes, at)) {
-        Ok(rest) => rest,
-        Err(at) => return Some(at),
-    };
-    bytes[rest..]
-        .iter()
+    let (blocks, tail) = bytes.as_chunks::<128>();
+    for (n, block) in blocks.iter().enumerate() {
+        if block.iter().fold(false, |any, &b| any | suspect_byte(b)) {
+            let at = n * 128;
+            let Some(window) = bytes[at..].first_chunk::<130>() else {
+                return search(bytes, at);
+            };
+            // EF is common in valid UTF-8. Confirm a match before falling
+            // back to the scalar search for the exact error offset.
+            if window.array_windows().fold(false, |any, &[b, x, y]| {
+                any | control(b) | ((b == 0xef) & (x == 0xbf) & (y & 0xfe == 0xbe))
+            }) {
+                return search(bytes, at);
+            }
+        }
+    }
+    let rest = bytes.len() - tail.len();
+    tail.iter()
         .fold(false, |any, &b| any | suspect_byte(b))
         .then(|| search(bytes, rest))
         .flatten()
@@ -143,124 +153,52 @@ fn search(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// `suspect` as arithmetic, which vectorizes.
 #[inline(always)]
-fn suspect_byte(b: u8) -> bool {
-    (b < 0x20) & (b != b'\t') & (b != b'\n') & (b != b'\r') | (b == 0xef)
+const fn suspect_byte(b: u8) -> bool {
+    control(b) | (b == 0xef)
 }
 
-/// Screens the `N`-byte blocks of `bytes[from..]`: `Err` = the first
-/// character outside `xml_char`, `Ok` = where the blocks end.
-#[inline(always)]
-fn blocks<const N: usize>(bytes: &[u8], from: usize) -> Result<usize, usize> {
-    let (blocks, _) = bytes[from..].as_chunks::<N>();
-    for (n, block) in blocks.iter().enumerate() {
-        let at = from + n * N;
-        let end = (at + N + 2).min(bytes.len());
-        if block.iter().fold(false, |any, &b| any | suspect_byte(b))
-            && (end < at + N + 2 || exact::<N>(&bytes[at..end]))
-            && let Some(found) = search(&bytes[..end], at)
-        {
-            return Err(found);
+const fn control(b: u8) -> bool {
+    (b < 0x20) & (b != b'\t') & (b != b'\n') & (b != b'\r')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueKind {
+    Literal,
+    Text,
+    Attribute,
+}
+
+impl ValueKind {
+    #[inline]
+    pub(crate) fn changes(self, raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        match self {
+            Self::Literal => memchr(b'\r', bytes).is_some(),
+            Self::Text => memchr2(b'\r', b'&', bytes).is_some(),
+            Self::Attribute => raw.bytes().any(|b| self.special(b, true)),
         }
     }
-    Ok(from + blocks.len() * N)
+
+    #[inline(always)]
+    fn special(self, byte: u8, physical: bool) -> bool {
+        match byte {
+            b'&' => self != Self::Literal,
+            b'\r' => physical || self == Self::Attribute,
+            b'\t' | b'\n' => self == Self::Attribute,
+            _ => false,
+        }
+    }
 }
 
-/// Whether the first `N` of the `N + 2` bytes start a character outside
-/// `xml_char`.
-#[inline(always)]
-fn exact<const N: usize>(window: &[u8]) -> bool {
-    let (Ok(first), Ok(second), Ok(third)) = (
-        <&[u8; N]>::try_from(&window[..N]),
-        <&[u8; N]>::try_from(&window[1..N + 1]),
-        <&[u8; N]>::try_from(&window[2..N + 2]),
-    ) else {
-        unreachable!("an N + 2 byte window")
-    };
-    (0..N).fold(false, |any, i| {
-        let b = first[i];
-        let control = (b < 0x20) & (b != b'\t') & (b != b'\n') & (b != b'\r');
-        any | control | ((b == 0xef) & (second[i] == 0xbf) & (third[i] & 0xfe == 0xbe))
+/// A cheap cursor over the disjoint source ranges removed by recovery.
+/// Cloning a cursor keeps its position without collecting an offset table.
+pub(crate) fn invalid_spans(raw: &str) -> impl Iterator<Item = std::ops::Range<usize>> + Clone {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let start = end + invalid_char(&raw[end..])?;
+        end = raw.ceil_char_boundary(start + 1);
+        Some(start..end)
     })
-}
-
-pub(crate) fn needs_normalization(raw: &str, attribute: bool, references: bool) -> bool {
-    let bytes = raw.as_bytes();
-    match (attribute, references) {
-        (false, false) => memchr(b'\r', bytes).is_some(),
-        (false, true) => memchr2(b'\r', b'&', bytes).is_some(),
-        // Attribute values always expand references.
-        (true, _) => memchr3(b'\r', b'\n', b'&', bytes).is_some() || memchr(b'\t', bytes).is_some(),
-    }
-}
-
-/// Recovery from characters outside `Char` in `raw`, as libxml2 does:
-/// dropped from text, U+FFFD in an `attribute` value.
-pub(crate) fn repair_characters(
-    raw: &str,
-    offset: usize,
-    attribute: bool,
-    recover: &mut impl FnMut(Error) -> Result<(), Error>,
-) -> Result<String, Error> {
-    let mut out = String::new();
-    out.try_reserve(raw.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-    let mut rest = raw;
-    while let Some(at) = invalid_char(rest) {
-        recover(Error::new(
-            ErrorKind::InvalidCharacter,
-            offset + raw.len() - rest.len() + at,
-        ))?;
-        out.push_str(&rest[..at]);
-        out.extend(attribute.then_some('\u{fffd}'));
-        let length = rest[at..].chars().next().map_or(1, char::len_utf8);
-        rest = &rest[at + length..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-/// Offsets into `repair_characters(raw, offset, attribute, ..)` mapped back
-/// to the input; `original` takes offsets in increasing order, so mapping
-/// every error of a token reads it once.
-pub(crate) struct Unrepair<'a> {
-    rest: &'a str,
-    /// Where `rest` starts in the input and in the repaired text.
-    raw: usize,
-    repaired: usize,
-    next: Option<usize>,
-    attribute: bool,
-}
-
-impl<'a> Unrepair<'a> {
-    pub(crate) fn new(raw: &'a str, offset: usize, attribute: bool) -> Self {
-        let next = invalid_char(raw);
-        let (rest, repaired) = (raw, offset);
-        Self {
-            rest,
-            raw: offset,
-            repaired,
-            next,
-            attribute,
-        }
-    }
-
-    /// The input offset of repaired offset `at`: past every character
-    /// dropped before it, at the character a U+FFFD covering it replaced.
-    pub(crate) fn original(&mut self, at: usize) -> usize {
-        let width = if self.attribute {
-            '\u{fffd}'.len_utf8()
-        } else {
-            0
-        };
-        while let Some(i) = self.next.filter(|&i| at >= self.repaired + i + width) {
-            let length = self.rest[i..].chars().next().map_or(1, char::len_utf8);
-            self.rest = &self.rest[i + length..];
-            (self.raw, self.repaired) = (self.raw + i + length, self.repaired + i + width);
-            self.next = invalid_char(self.rest);
-        }
-        let limit = self.next.unwrap_or(self.rest.len());
-        self.raw + at.saturating_sub(self.repaired).min(limit)
-    }
 }
 
 /// XML end-of-line (`physical_eol`: physical input, not replacement text,
@@ -271,37 +209,15 @@ impl<'a> Unrepair<'a> {
 /// except that an attribute value fails at a character reference libxml2
 /// reads as zero (an `InvalidReference` error at the offset where libxml2
 /// reads on).
+#[inline(always)]
 pub(crate) fn normalize_text(
     raw: &str,
     offset: usize,
-    (attribute, references, physical_eol): (bool, bool, bool),
-    output: &mut String,
+    (kind, physical_eol): (ValueKind, bool),
+    out: &mut String,
     mut recover: impl FnMut(Error) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    output
-        .try_reserve(raw.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-    // A local buffer stays in registers across the loop's appends.
-    let mut out = std::mem::take(output);
-    let result = normalize_runs(
-        raw,
-        offset,
-        (attribute, references, physical_eol),
-        &mut out,
-        &mut recover,
-    );
-    *output = out;
-    result
-}
-
-#[inline(always)]
-fn normalize_runs(
-    raw: &str,
-    offset: usize,
-    (attribute, references, physical_eol): (bool, bool, bool),
-    out: &mut String,
-    recover: &mut impl FnMut(Error) -> Result<(), Error>,
-) -> Result<(), Error> {
+    out.try_reserve(raw.len()).at(offset)?;
     let bytes = raw.as_bytes();
     // Unchanged runs between special bytes are copied whole; every special
     // byte is ASCII, so run boundaries are character boundaries.
@@ -309,28 +225,26 @@ fn normalize_runs(
     // Recovery can leave another ampersand before the same semicolon.
     // Keep its offset (or the end of the input) to bound total search work.
     let mut terminator = 0;
+    let attribute = kind == ValueKind::Attribute;
+    let special = |b| kind.special(b, physical_eol);
     while let Some(&byte) = bytes.get(i) {
-        let special = match byte {
-            b'&' => references,
-            b'\r' => physical_eol || attribute,
-            b'\n' | b'\t' => attribute,
-            _ => false,
-        };
-        if !special {
+        if !special(byte) {
             i += 1;
+            // A single literal between references needs no block search.
+            if i - run == 2 && bytes.len() - i >= 16 {
+                i = find_byte(bytes, i, special, |b| (b < b' ') | (b == b'&'))
+                    .unwrap_or(bytes.len());
+            }
             continue;
         }
         if run != i {
-            out.push_str(&raw[run..i]);
+            push_run(out, &raw[run..i]);
         }
         match byte {
-            b'&' => {
+            b'&' => loop {
                 let start = i + 1;
-                match reference(raw, start, &mut terminator) {
-                    Ok((value, end)) => {
-                        out.push(value);
-                        i = end;
-                    }
+                match reference(raw, start, &mut terminator, out) {
+                    Ok(end) => i = end,
                     Err(kind) => {
                         recover(Error::new(kind, offset + i))?;
                         let (value, end) = malformed_reference(&raw[start..]);
@@ -342,22 +256,29 @@ fn normalize_runs(
                         i = start + end;
                     }
                 }
-            }
-            b'\r' if physical_eol => {
-                i += 1 + usize::from(bytes.get(i + 1) == Some(&b'\n'));
+                if bytes.get(i) != Some(&b'&') {
+                    break;
+                }
+            },
+            byte => {
+                let crlf = physical_eol && byte == b'\r' && bytes.get(i + 1) == Some(&b'\n');
+                i += 1 + usize::from(crlf);
                 out.push(if attribute { ' ' } else { '\n' });
-            }
-            // A tab, newline or (replacement text's) carriage return in an
-            // attribute value.
-            _ => {
-                i += 1;
-                out.push(' ');
             }
         }
         run = i;
     }
-    out.push_str(&raw[run..]);
+    push_run(out, &raw[run..]);
     Ok(())
+}
+
+#[inline(always)]
+fn push_run(out: &mut String, run: &str) {
+    match run.as_bytes() {
+        [] => {}
+        [b] => out.push(char::from(*b)),
+        _ => out.push_str(run),
+    }
 }
 
 /// How libxml2 reads a malformed reference whose body (after `&`) starts
@@ -388,13 +309,22 @@ fn malformed_reference(rest: &str) -> (Option<char>, usize) {
 /// offset after its semicolon. A missing delimiter takes precedence over
 /// an unknown name, even when recovery consumes only part of that name.
 #[inline(always)]
-fn reference(raw: &str, start: usize, terminator: &mut usize) -> Result<(char, usize), ErrorKind> {
+fn reference(
+    raw: &str,
+    start: usize,
+    terminator: &mut usize,
+    out: &mut String,
+) -> Result<usize, ErrorKind> {
     let bytes = &raw.as_bytes()[start..];
     if let Some((value, [b';', tail @ ..])) = predefined_prefix(bytes) {
-        return Ok((value, raw.len() - tail.len()));
+        out.push(value);
+        return Ok(raw.len() - tail.len());
     }
     if start > *terminator {
-        *terminator = memchr(b';', bytes).map_or(raw.len(), |n| start + n);
+        *terminator = bytes
+            .iter()
+            .position(|&b| b == b';')
+            .map_or(raw.len(), |n| start + n);
     }
     if *terminator == raw.len() {
         return Err(ErrorKind::InvalidReference);
@@ -403,7 +333,8 @@ fn reference(raw: &str, start: usize, terminator: &mut usize) -> Result<(char, u
         .strip_prefix('#')
         .ok_or(ErrorKind::UnknownEntity)?;
     let value = numeric_reference(number).ok_or(ErrorKind::InvalidReference)?;
-    Ok((value, *terminator + 1))
+    out.push(value);
+    Ok(*terminator + 1)
 }
 
 /// Match the five fixed names once. Raw XML requires a semicolon next;
@@ -427,18 +358,15 @@ pub(crate) fn predefined(name: &str) -> Option<char> {
 
 /// The character named by the digits of a character reference after `&#`,
 /// with a leading `x` for hexadecimal.
+#[inline(always)]
 pub(crate) fn numeric_reference(number: &str) -> Option<char> {
-    let (digits, radix) = match number.strip_prefix('x') {
-        Some(digits) => (digits, 16),
-        None => (number, 10),
+    // XML disallows the leading plus accepted by unsigned integer parsing.
+    let value = match number.as_bytes() {
+        [b'+', ..] | [b'x', b'+', ..] => return None,
+        [b'x', ..] => u32::from_str_radix(&number[1..], 16),
+        _ => number.parse::<u32>(),
     };
-    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
-        return None;
-    }
-    u32::from_str_radix(digits, radix)
-        .ok()
-        .and_then(char::from_u32)
-        .filter(|c| xml_char(*c))
+    value.ok().and_then(char::from_u32).filter(|c| xml_char(*c))
 }
 
 #[cfg(test)]
@@ -463,7 +391,10 @@ mod tests {
                 ("é;", Err(ErrorKind::UnknownEntity)),
             ] {
                 let raw = format!("&{name}{suffix}");
-                assert_eq!(super::reference(&raw, 1, &mut 0), expected);
+                let mut out = String::new();
+                let result = super::reference(&raw, 1, &mut 0, &mut out);
+                assert_eq!(result.map(|end| (out.pop().unwrap(), end)), expected);
+                assert!(out.is_empty());
             }
         }
     }
@@ -482,7 +413,7 @@ mod tests {
         ] {
             let mut found = Vec::new();
             let mut out = String::new();
-            normalize_text(raw, 8, (false, true, true), &mut out, |error| {
+            normalize_text(raw, 8, (ValueKind::Text, true), &mut out, |error| {
                 found.push((error.kind, error.offset - 8));
                 Ok(())
             })
@@ -493,7 +424,7 @@ mod tests {
         let input = "&".repeat(65536);
         let mut count = 0;
         let mut out = String::new();
-        normalize_text(&input, 0, (false, true, true), &mut out, |error| {
+        normalize_text(&input, 0, (ValueKind::Text, true), &mut out, |error| {
             assert_eq!(error, Error::new(Invalid, count));
             count += 1;
             Ok(())
@@ -532,10 +463,10 @@ mod tests {
                 Ok(())
             };
             let mut recovered = String::from("kept:");
-            normalize_text(text, 0, (false, true, true), &mut recovered, recover).unwrap();
+            normalize_text(text, 0, (ValueKind::Text, true), &mut recovered, recover).unwrap();
             assert_eq!(recovered, format!("kept:{value}"), "{text}");
             assert_eq!(found, *errors, "{text}");
-            let strict = normalize_text(text, 0, (false, true, true), &mut String::new(), Err);
+            let strict = normalize_text(text, 0, (ValueKind::Text, true), &mut String::new(), Err);
             let first = errors
                 .first()
                 .map(|&(kind, offset)| Error::new(kind, offset));
@@ -600,7 +531,6 @@ mod tests {
 
     #[test]
     fn invalid_char_matches_the_char_production() {
-        let filler = "a".repeat(62);
         let cases: &[(&str, Option<usize>)] = &[
             ("", None),
             ("plain\ttext\r\nok", None),
@@ -618,10 +548,14 @@ mod tests {
             assert_eq!(invalid_char(text), *expected, "{text:?}");
             assert_eq!(invalid_char(text), reference(text), "{text:?}");
         }
-        // A U+FFFE sequence straddling the 64-byte screening block boundary.
-        for pad in 60..66 {
-            let text = format!("{}\u{fffe}", &format!("{filler}aaaa")[..pad]);
+        // Include both sides of the screen boundary and a valid EF neighbor.
+        for pad in (60..66).chain(124..132).chain(252..260) {
+            let text = format!("{}\u{fffe}\u{feff}\x01", "a".repeat(pad));
             assert_eq!(invalid_char(&text), Some(pad));
+            assert_eq!(
+                invalid_spans(&text).collect::<Vec<_>>(),
+                [pad..pad + 3, pad + 6..pad + 7]
+            );
         }
         let every: String = (0..=0x10ffff).filter_map(char::from_u32).collect();
         assert_eq!(invalid_char(&every), reference(&every));

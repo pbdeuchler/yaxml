@@ -108,6 +108,40 @@ const CASES: &[Case] = &[
         &[1871],
     ),
     (
+        "unexpected grandchild skips only through its parent",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:element name='p'><xs:complexType><xs:sequence>
+             <xs:element name='wanted'/></xs:sequence></xs:complexType></xs:element>
+           <xs:element name='next' type='xs:int'/></xs:sequence></xs:complexType></xs:element>",
+        "<r xmlns='urn:t'><p><x><y/></x><z/></p><next>invalid</next></r>",
+        0,
+        &[1871, 1824],
+    ),
+    (
+        "skipped wildcard validates the next sibling",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:any processContents='skip'/><xs:element name='next' type='xs:int'/>
+         </xs:sequence></xs:complexType></xs:element>",
+        "<r xmlns='urn:t'><x><nested/></x><next>bad</next></r>",
+        0,
+        &[1824],
+    ),
+    (
+        "malformed xsi:type under anyType",
+        "<xs:element name='r' type='xs:anyType'/>",
+        "<r xmlns='urn:t' xmlns:i='http://www.w3.org/2001/XMLSchema-instance'><x i:type='p:missing'/></r>",
+        0,
+        &[1824],
+    ),
+    (
+        "malformed xsi:type under lax wildcard also reports an absent type",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:any processContents='lax'/></xs:sequence></xs:complexType></xs:element>",
+        "<r xmlns='urn:t' xmlns:i='http://www.w3.org/2001/XMLSchema-instance'><x i:type='p:missing'/></r>",
+        0,
+        &[1824, 1875],
+    ),
+    (
         "missing child",
         "<xs:element name='r'><xs:complexType><xs:sequence>
            <xs:element name='c'/></xs:sequence></xs:complexType></xs:element>",
@@ -228,6 +262,63 @@ const CASES: &[Case] = &[
         &[],
     ),
     (
+        "derived strings still check element and attribute facets",
+        "<xs:simpleType name='one'><xs:restriction base='xs:string'>
+           <xs:length value='1'/></xs:restriction></xs:simpleType>
+         <xs:element name='r'><xs:complexType><xs:simpleContent>
+           <xs:extension base='t:one'><xs:attribute name='a' type='t:one'/></xs:extension>
+         </xs:simpleContent></xs:complexType></xs:element>",
+        "<r xmlns='urn:t' a='bad'>also bad</r>",
+        0,
+        &[1830, 1830],
+    ),
+    (
+        "token element keys compare collapsed text",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:element name='k' type='xs:token' maxOccurs='2'/>
+         </xs:sequence></xs:complexType>
+         <xs:key name='key'><xs:selector xpath='t:k'/><xs:field xpath='.'/></xs:key>
+         </xs:element>",
+        "<r xmlns='urn:t'><k>a  b</k><k> a b </k></r>",
+        0,
+        &[1877],
+    ),
+    (
+        "default and explicit values share a typed identity key",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:element name='c' maxOccurs='2'><xs:complexType>
+             <xs:attribute name='k' type='xs:token' default='abc'/>
+           </xs:complexType></xs:element></xs:sequence></xs:complexType>
+           <xs:key name='key'><xs:selector xpath='t:c'/><xs:field xpath='@k'/></xs:key>
+         </xs:element>",
+        "<r xmlns='urn:t'><c/><c k=' abc '/></r>",
+        0,
+        &[1877],
+    ),
+    (
+        "shadowed prefixes are resolved at the attribute's element",
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+           <xs:element name='c' maxOccurs='3'><xs:complexType>
+             <xs:attribute name='k' type='xs:QName'/>
+           </xs:complexType></xs:element></xs:sequence></xs:complexType>
+           <xs:key name='key'><xs:selector xpath='t:c'/><xs:field xpath='@k'/></xs:key>
+         </xs:element>",
+        "<r xmlns='urn:t' xmlns:p='urn:a'><c k='p:x' xmlns:p='urn:b'/><c k='p:x'/><c k='p:x'/></r>",
+        0,
+        &[1877],
+    ),
+    (
+        "typed errors precede wildcard and fixed diagnostics in attribute order",
+        "<xs:element name='r'><xs:complexType>
+           <xs:attribute name='i' type='xs:int'/>
+           <xs:attribute name='a' type='xs:string' fixed='x'/>
+           <xs:attribute name='b' use='required'/><xs:anyAttribute processContents='strict'/>
+         </xs:complexType></xs:element>",
+        "<r xmlns='urn:t' z='' a='y' i='bad'/>",
+        0,
+        &[1824, 1878, 1874, 1868],
+    ),
+    (
         "keyref resolves",
         KEYS,
         "<r xmlns='urn:t'><k>1</k><k>2</k><f>2</f></r>",
@@ -245,6 +336,36 @@ const CASES: &[Case] = &[
         "QNames resolve in nested scopes",
         QNAMES,
         "<r xmlns='urn:t' xmlns:p='urn:a'><q xmlns:p='urn:b'>p:x</q><q>p:y</q><q>xml:z</q></r>",
+        0,
+        &[],
+    ),
+    (
+        "type names and QName facets use their own nearest declarations",
+        "<xs:element name='r' xmlns:p='urn:outer'><xs:simpleType>
+           <xs:restriction xmlns:p='http://www.w3.org/2001/XMLSchema' base='p:QName'>
+             <xs:enumeration xmlns:p='urn:inner' value='p:a'/>
+             <xs:enumeration xmlns='urn:default' value='b'/>
+           </xs:restriction></xs:simpleType></xs:element>",
+        "<t:r xmlns:t='urn:t' xmlns:q='urn:inner'>q:a</t:r>",
+        0,
+        &[],
+    ),
+    (
+        "undeclaring the default namespace clears it for an unprefixed QName",
+        "<xs:element name='r' xmlns='urn:outer'><xs:simpleType>
+           <xs:restriction base='xs:QName'><xs:enumeration xmlns='' value='a'/>
+           </xs:restriction></xs:simpleType></xs:element>",
+        "<t:r xmlns:t='urn:t'>a</t:r>",
+        0,
+        &[],
+    ),
+    (
+        "QName lists resolve each item where the facet or value appears",
+        "<xs:simpleType name='names'><xs:list itemType='xs:QName'/></xs:simpleType>
+         <xs:element name='r'><xs:simpleType><xs:restriction base='t:names'>
+           <xs:enumeration xmlns:p='urn:a' xmlns:q='urn:b' value='p:x q:y p:z'/>
+         </xs:restriction></xs:simpleType></xs:element>",
+        "<r xmlns='urn:t' xmlns:p='urn:b' xmlns:q='urn:a'>q:x p:y q:z</r>",
         0,
         &[],
     ),
@@ -325,6 +446,25 @@ fn diagnostics_name_elements_by_document_order() {
 }
 
 #[test]
+fn counter_limits_include_the_first_configuration() {
+    // The second c can complete the first group or begin a second one.
+    let groups = "<xs:element name='r'><xs:complexType><xs:sequence maxOccurs='2'>
+        <xs:element name='c' maxOccurs='2'/></xs:sequence></xs:complexType></xs:element>";
+    for (cap, n, want) in [
+        (0, 1, &[Code::VInternal][..]),
+        (1, 1, &[]),
+        (1, 2, &[Code::VInternal]),
+        (2, 4, &[]),
+        (2, 5, &[Code::ElementContent]),
+    ] {
+        let schema = schema_with(groups, Limits::default().max_counter_vectors(cap));
+        let input = format!("<r xmlns='urn:t'>{}</r>", "<c/>".repeat(n));
+        let stream = streamed(&schema, &input, 0);
+        assert_eq!(stream.iter().map(|d| d.code).collect::<Vec<_>>(), want);
+    }
+}
+
+#[test]
 fn identity_constraint_tables_are_bounded() {
     let limits = Limits::default().max_idc_keys(2);
     let schema = schema_with(KEYS, limits);
@@ -341,6 +481,25 @@ fn identity_constraint_tables_are_bounded() {
         assert_eq!(codes(&stream), want, "{instance}");
         let tree = OwnedDocument::parse(instance).unwrap();
         assert_eq!(project(&schema.validate(&tree)), project(&stream));
+    }
+}
+
+#[test]
+fn attribute_checks_start_fresh_after_wide_siblings() {
+    let schema = schema(
+        "<xs:element name='r'><xs:complexType><xs:sequence>
+        <xs:element name='c' maxOccurs='unbounded'><xs:complexType>
+        <xs:attribute name='n' type='xs:int' use='required'/>
+        <xs:anyAttribute processContents='skip'/>
+        </xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element>",
+    );
+    for width in [0, 127, 128] {
+        let fields: String = (0..width).map(|i| format!(" a{i}='v'")).collect();
+        let xml = format!("<r xmlns='urn:t'><c n='1'{fields}/><c n='bad'/><c/><c n='2'/></r>");
+        let diagnostics = streamed(&schema, &xml, 0);
+        assert_eq!(diagnostics.len(), 2);
+        let tree = OwnedDocument::parse(&xml).unwrap();
+        assert_eq!(project(&diagnostics), project(&schema.validate(&tree)));
     }
 }
 
@@ -370,4 +529,38 @@ fn failures_without_a_document() {
     }
     let unsupported = ParseOptions::new(yaxml::options::DTDVALID);
     assert!(schema.validate_stream(&b"<r/>"[..], unsupported).is_err());
+}
+
+#[test]
+fn child_models_start_empty_and_remember_partial_matches() {
+    for group in ["sequence", "all"] {
+        for (min, required, empty_valid) in [("0", "1", true), ("1", "0", true), ("1", "1", false)]
+        {
+            let schema = schema(&format!(
+                "<xs:element name='r'><xs:complexType mixed='true'><xs:{group} minOccurs='{min}'>
+                <xs:element name='a' minOccurs='{required}'/><xs:element name='b' minOccurs='{required}'/>
+                </xs:{group}></xs:complexType></xs:element>"
+            ));
+            for (body, valid) in [
+                ("", empty_valid),
+                ("text", empty_valid),
+                ("<a/>", required == "0"),
+                ("<a/><b/>", true),
+            ] {
+                let xml = format!("<r xmlns='urn:t'>{body}</r>");
+                let diagnostics = streamed(&schema, &xml, 0);
+                assert_eq!(
+                    diagnostics.is_empty(),
+                    valid,
+                    "{group} {min} {required} {xml}"
+                );
+                if !valid {
+                    assert_eq!(diagnostics[0].code, Code::ElementContent);
+                    assert!(diagnostics[0].message.contains("Expected"));
+                }
+                let tree = OwnedDocument::parse(&xml).unwrap();
+                assert_eq!(project(&diagnostics), project(&schema.validate(&tree)));
+            }
+        }
+    }
 }

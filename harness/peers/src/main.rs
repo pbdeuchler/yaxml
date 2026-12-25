@@ -50,8 +50,7 @@ fn quick(s: &str) -> (usize, usize) {
     count
 }
 
-fn yax(s: &str) -> (usize, usize) {
-    let mut r = yaxml::Reader::new(s.as_bytes()).unwrap();
+fn yax(mut r: yaxml::Reader<'_>) -> (usize, usize) {
     let mut count = (0, 0);
     while let Some(e) = r.read_event().unwrap() {
         match e {
@@ -95,7 +94,8 @@ fn rox(s: &str) -> roxmltree::Document<'_> {
 }
 
 fn preflight(s: &str) {
-    let counts = yax(s);
+    let counts = yax(yaxml::Reader::new(s.as_bytes()).unwrap());
+    assert_eq!(yax(yaxml::Reader::from_str(s).unwrap()), counts);
     assert_eq!(quick(s), counts, "reader element and attribute counts");
     let doc = yaxml::Document::parse(s).unwrap();
     let reference = rox(s);
@@ -145,6 +145,7 @@ const ROUNDS: usize = 12;
 #[derive(Clone, Copy, Debug)]
 enum Api {
     Reader,
+    ReaderStr,
     NsReader,
     Document,
     Roxmltree,
@@ -156,7 +157,10 @@ fn measure(api: Api, input: &str, iterations: usize) -> u128 {
         let s = keep(input);
         match api {
             Api::Reader => {
-                keep(yax(s));
+                keep(yax(yaxml::Reader::new(s.as_bytes()).unwrap()));
+            }
+            Api::ReaderStr => {
+                keep(yax(yaxml::Reader::from_str(s).unwrap()));
             }
             Api::NsReader => {
                 keep(quick(s));
@@ -174,9 +178,14 @@ fn measure(api: Api, input: &str, iterations: usize) -> u128 {
 
 fn main() {
     use Api::*;
-    let paths = std::env::args().skip(1);
+    let mut paths = std::env::args().skip(1).peekable();
+    let source = if paths.next_if(|arg| arg == "--str").is_some() {
+        ReaderStr
+    } else {
+        Reader
+    };
     if paths.len() == 0 {
-        eprintln!("Usage: yaxml-peers FILE.xml [FILE.svg ...]");
+        eprintln!("Usage: yaxml-peers [--str] FILE.xml [FILE.svg ...]");
         std::process::exit(2);
     }
     println!("input\tapi\tround\titerations\telapsed_ns");
@@ -186,12 +195,14 @@ fn main() {
         preflight(&input);
         let iterations = (1_500_000 / input.len()).clamp(2, 2000);
         let mut samples = [[0; ROUNDS]; 4];
-        let mut order = [Reader, NsReader, Document, Roxmltree];
+        let apis = [source, NsReader, Document, Roxmltree];
+        let mut order = [0, 1, 2, 3];
         for round in 0..=ROUNDS {
-            for api in order {
+            for index in order {
+                let api = apis[index];
                 let ns = measure(api, &input, iterations);
                 if round > 0 {
-                    samples[api as usize][round - 1] = ns;
+                    samples[index][round - 1] = ns;
                     println!("{path}\t{api:?}\t{round}\t{iterations}\t{ns}");
                 }
             }
@@ -202,7 +213,7 @@ fn main() {
             (row[ROUNDS / 2 - 1] + row[ROUNDS / 2]) as f64 / 2.0
         });
         eprintln!(
-            "Reader vs NsReader {:.3}×   Document vs roxmltree {:.3}×",
+            "{source:?} vs NsReader {:.3}×   Document vs roxmltree {:.3}×",
             quick / reader,
             rox / dom
         );

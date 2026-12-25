@@ -208,14 +208,11 @@ fn appended_errors_keep_their_absolute_offset() {
 fn subtrees_gain_undeclared_namespaces_in_first_use_order() {
     let input = "<r xmlns='urn:d' xmlns:a='urn:a' xmlns:b='urn:b'>\
                  <a:x b:y='1' xml:lang='en'>t<z xmlns:a='urn:o'><a:w/></z><c/></a:x></r>";
-    let entry = |ordinal, prefix: Option<&str>, uri: &str| {
-        (ordinal, prefix.map(str::to_owned), uri.to_owned())
-    };
     // The default z and c use is hoisted to the root: one declaration, not two.
     let expected = [
-        entry(0, Some("a"), "urn:a"),
-        entry(0, Some("b"), "urn:b"),
-        entry(0, None, "urn:d"),
+        (0, Some("a"), "urn:a"),
+        (0, Some("b"), "urn:b"),
+        (0, None, "urn:d"),
     ];
     let document = Document::parse(input).unwrap();
     let x = document.root_element().first_child().unwrap();
@@ -233,10 +230,7 @@ fn subtrees_gain_undeclared_namespaces_in_first_use_order() {
     let owned =
         OwnedDocument::parse("<r xmlns='urn:d'><x><y xmlns=''><z/></y><w/></x></r>").unwrap();
     let x = owned.root_element().first_child().unwrap();
-    assert_eq!(
-        missing_namespaces(Tree::Owned(x)),
-        [entry(0, None, "urn:d")]
-    );
+    assert_eq!(missing_namespaces(Tree::Owned(x)), [(0, None, "urn:d")]);
     let y = x.first_child().unwrap();
     assert!(missing_namespaces(Tree::Owned(y)).is_empty());
 }

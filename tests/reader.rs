@@ -1,6 +1,168 @@
 use std::borrow::Cow;
 
-use yaxml::{Error, ErrorKind, Event, Limit, Limits, Reader};
+use yaxml::{
+    Document, Error, ErrorKind, Event, Limit, Limits, OwnedDocument, ParseOptions, Reader, options,
+};
+
+#[test]
+fn string_reader_borrows_and_still_checks_xml_characters() {
+    let input = String::from("<根>é</根>");
+    let mut reader = Reader::from_str(&input).unwrap();
+    assert!(matches!(reader.read_event(), Ok(Some(Event::Start(_)))));
+    let Some(Event::Text(Cow::Borrowed(value))) = reader.read_event().unwrap() else {
+        panic!("expected borrowed text");
+    };
+    assert_eq!(reader.event_range(), Some(5..7));
+    assert!(std::ptr::eq(value, &input[5..7]));
+    let err = Reader::from_str("<根>\0</根>").err().unwrap();
+    assert_eq!((err.kind, err.offset), (ErrorKind::InvalidCharacter, 5));
+}
+
+#[test]
+fn normalized_suffix_borrows_without_changing_extent_or_budget() {
+    let input = "<r>\r\né</r>";
+    let options = |bytes| ParseOptions::DEFAULT.limits(Limits::DEFAULT.max_owned_bytes(bytes));
+    let mut reader = Reader::from_str_with_options(input, options(4)).unwrap();
+    reader.read_event().unwrap();
+    let Some(Event::Text(Cow::Borrowed(text))) = reader.read_event().unwrap() else {
+        panic!("expected a normalized slice");
+    };
+    assert!(std::ptr::eq(text, &input[4..7]));
+    assert_eq!(reader.event_range(), Some(3..7));
+    let doc = Document::parse_str_with(input, options(4)).unwrap();
+    let child = doc.root_element().first_child().unwrap();
+    assert_eq!(child.range(), Some(3..7));
+    assert_eq!(child.text(), Some("\né"));
+    let err = Document::parse_str_with(input, options(3)).unwrap_err();
+    assert_eq!(
+        (err.kind, err.offset),
+        (ErrorKind::LimitExceeded(Limit::OwnedBytes), 3)
+    );
+
+    // NOCDATA can reuse the normalized allocation for an adjacent chunk.
+    let joined = Document::parse_str_with(
+        "<r>\r\n<![CDATA[x]]></r>",
+        ParseOptions::new(options::NOCDATA).limits(Limits::DEFAULT.max_owned_bytes(2)),
+    )
+    .unwrap();
+    assert_eq!(joined.root_element().content().as_deref(), Some("\nx"));
+    for (raw, expected) in [
+        ("\r\n&amp;", "\n&"),
+        ("\r\nx\ry", "\nx\ny"),
+        ("\r\n\r\n", "\n\n"),
+    ] {
+        let input = format!("<r>{raw}</r>");
+        let doc = Document::parse(&input).unwrap();
+        assert_eq!(doc.root_element().content().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn string_options_preserve_events_origins_and_errors() {
+    for (input, flags) in [
+        ("\u{feff}<前:根 xmlns:前='urn:u'>é</前:根>", 0),
+        ("<r><a>\0</b></r>", options::RECOVER),
+        (
+            "<!DOCTYPE r [<!ENTITY e '<中/>'>]><r>&e;</r>",
+            options::NOENT,
+        ),
+        ("<r><🙂/></r>", options::OLD10),
+        ("<?xml version='1.0' encoding='ISO-8859-1'?><r>é</r>", 0),
+        ("<?xml version='1.x'?><r>\0</r>", 0),
+        ("<r/>", options::NOBLANKS),
+    ] {
+        let text = Reader::from_str_with_options(input, ParseOptions::new(flags));
+        let bytes = Reader::with_options(input.as_bytes(), ParseOptions::new(flags));
+        match (text, bytes) {
+            (Ok(mut text), Ok(mut bytes)) => loop {
+                let event = text.read_event();
+                assert_eq!(event, bytes.read_event(), "{input}");
+                assert_eq!(text.position(), bytes.position(), "{input}");
+                assert_eq!(text.event_origin(), bytes.event_origin(), "{input}");
+                assert_eq!(text.errors(), bytes.errors(), "{input}");
+                if !matches!(event, Ok(Some(_))) {
+                    break;
+                }
+            },
+            (text, bytes) => assert_eq!(text.err(), bytes.err(), "{input}"),
+        }
+    }
+}
+
+#[test]
+fn string_entry_points_apply_byte_limits_and_recovery() {
+    let input = "<根>é</根>";
+    let short = || ParseOptions::DEFAULT.limits(Limits::DEFAULT.max_input_bytes(input.len() - 1));
+    for err in [
+        Reader::from_str_with_options(input, short()).err().unwrap(),
+        Document::parse_str_with(input, short()).unwrap_err(),
+        OwnedDocument::parse_str_with(input, short()).unwrap_err(),
+    ] {
+        assert_eq!(err.kind, ErrorKind::LimitExceeded(Limit::InputBytes));
+    }
+    let broken = "<根>é\0</根>";
+    let recover = || ParseOptions::new(options::RECOVER);
+    let tree = Document::parse_str_with(broken, recover()).unwrap();
+    let owned = OwnedDocument::parse_str_with(broken, recover()).unwrap();
+    assert_eq!(tree.root_element().content().as_deref(), Some("é"));
+    assert_eq!(
+        tree.root_element().content(),
+        owned.root_element().content()
+    );
+    assert_eq!(tree.errors(), owned.errors());
+    assert_eq!(tree.errors()[0].kind, ErrorKind::InvalidCharacter);
+    assert_eq!(tree.errors()[0].offset, 7);
+}
+
+#[test]
+fn string_parsers_preserve_forced_encoding_behavior() {
+    let input = "<r>é</r>";
+    let forced = || {
+        ParseOptions::DEFAULT.encoding(Some(yaxml::encoding::Handler::open("ISO-8859-1").unwrap()))
+    };
+    assert_eq!(
+        Reader::from_str_with_options(input, forced())
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::UnsupportedOption
+    );
+    assert_eq!(
+        Document::parse_str_with(input, forced()).unwrap_err().kind,
+        ErrorKind::UnsupportedOption
+    );
+    let owned = OwnedDocument::parse_str_with(input, forced()).unwrap();
+    assert_eq!(
+        owned.root_element().content().as_deref(),
+        Some("\u{c3}\u{a9}")
+    );
+}
+
+#[test]
+fn unicode_tag_names_respect_every_token_boundary() {
+    let input = "<前:根 xmlns:前='urn:u' 前:属='é'/>";
+    for limit in 0..=input.len() {
+        let options = ParseOptions::DEFAULT.limits(Limits::DEFAULT.max_token_bytes(limit));
+        let mut reader = Reader::from_str_with_options(input, options).unwrap();
+        let event = reader.read_event();
+        if limit < input.len() {
+            assert_eq!(
+                event.unwrap_err().kind,
+                ErrorKind::LimitExceeded(Limit::TokenBytes)
+            );
+        } else {
+            let Some(Event::Empty(element)) = event.unwrap() else {
+                panic!("expected an empty element");
+            };
+            assert_eq!(element.name.prefix(), Some("前"));
+            assert_eq!(element.name.local(), "根");
+            assert_eq!(element.attributes[1].name.namespace(), Some("urn:u"));
+        }
+    }
+    // The compact scanner's u16 window can split a multi-byte character.
+    let long = format!("<根{}前/>", "a".repeat(u16::MAX as usize - 5));
+    read(long.as_bytes()).unwrap();
+}
 
 /// The events, or the first error: the one that stopped the reader, or a
 /// namespace error it kept (warnings, such as a relative default namespace
@@ -49,6 +211,7 @@ fn malformed_documents_are_rejected() {
         ("<r>", UnexpectedEof),
         ("<r", UnexpectedEof),
         ("<r a='x>", UnexpectedEof),
+        ("<r a='&amp;<", UnexpectedEof),
         ("<r><!--", UnexpectedEof),
         ("<r><![CDATA[x", UnexpectedEof),
         ("<?pi", UnexpectedEof),
@@ -66,12 +229,15 @@ fn malformed_documents_are_rejected() {
         ("<r a=x/>", Syntax),
         ("<r a 'v'/>", Syntax),
         ("<r a='<'/>", Syntax),
+        ("<r a='&bad;<x'/>", Syntax),
         ("<r a='v'b='v'/>", Syntax),
         ("<r / >", InvalidName),
         ("<r></r a>", Syntax),
         ("<r></ r>", InvalidName),
         ("< r/>", InvalidName),
         ("<1/>", InvalidName),
+        ("<\u{300}/>", InvalidName),
+        ("<根 属='1' 属='2'/>", DuplicateAttribute),
         ("<a:b:c/>", Namespace),
         ("<:a/>", Namespace),
         ("<a:/>", Namespace),
@@ -102,6 +268,7 @@ fn malformed_documents_are_rejected() {
         ("<r>&#x;</r>", InvalidReference),
         ("<r>&#X41;</r>", InvalidReference),
         ("<r>&#+1;</r>", InvalidReference),
+        ("<r>&#01_2;</r>", InvalidReference),
         ("<r>&#-1;</r>", InvalidReference),
         ("<r>&#x+41;</r>", InvalidReference),
         ("<r>&#xGG;</r>", InvalidReference),
@@ -215,6 +382,20 @@ fn logical_values_and_source_ranges() {
         "</r>",
     ]) {
         assert_eq!(&input[range.clone()], expected);
+    }
+}
+
+#[test]
+fn xmlns_as_a_local_name_is_an_ordinary_attribute() {
+    for sep in ["=", " = "] {
+        let input = format!("<r p:xmlns{sep}'v' xmlns='urn:d' xmlns:p='urn:p'/>");
+        let events = read(input.as_bytes()).unwrap();
+        let Event::Empty(element) = &events[0] else {
+            panic!()
+        };
+        assert_eq!(element.name.namespace(), Some("urn:d"));
+        assert_eq!(element.attributes[0].name.namespace(), Some("urn:p"));
+        assert_eq!(element.attributes[0].name.local(), "xmlns");
     }
 }
 
@@ -460,6 +641,105 @@ fn unchanged_values_borrow_input() {
 }
 
 #[test]
+fn long_attribute_values_preserve_reference_whitespace_across_splits() {
+    let prefix = "x".repeat(127);
+    for eq in ["=", " = "] {
+        let input = format!("<r a{eq}'{prefix}\r\nβ\t\"' b{eq}\"{prefix}&#13;&#10;&amp;'\"/>");
+        let events = read(input.as_bytes()).unwrap();
+        let Event::Empty(tag) = &events[0] else {
+            panic!("expected empty element")
+        };
+        assert_eq!(tag.attributes[0].value, format!("{prefix} β \""));
+        assert_eq!(tag.attributes[1].value, format!("{prefix}\r\n&'"));
+        let source = std::io::BufReader::with_capacity(1, input.as_bytes());
+        let mut buffered = yaxml::BufferedReader::new(source);
+        assert_eq!(buffered.read_event().unwrap().unwrap().0, events[0]);
+    }
+}
+
+#[test]
+fn long_replacement_attributes_do_not_fold_line_ends_twice() {
+    let prefix = "x".repeat(127);
+    let input = format!("<!DOCTYPE r [<!ENTITY e \"<a k='{prefix}&#13;&#10;z'/>\">]><r>&e;</r>");
+    let doc = Document::parse_str_with(&input, ParseOptions::new(options::NOENT)).unwrap();
+    let child = doc.root_element().first_child().unwrap();
+    assert_eq!(child.attribute("k").unwrap(), format!("{prefix}  z"));
+}
+
+#[test]
+fn normalized_unprefixed_attributes_stay_outside_element_namespaces() {
+    let input = b"<r xmlns='urn:d' xmlns:p='urn:p'><p:a k='a&amp;b'/><b k='&#x9;' v='2'/></r>";
+    let events = read(input).unwrap();
+    for (event, uri, value) in [(&events[1], "urn:p", "a&b"), (&events[2], "urn:d", "\t")] {
+        let Event::Empty(element) = event else {
+            panic!("expected empty element")
+        };
+        assert_eq!(element.name.namespace(), Some(uri));
+        assert_eq!(element.attributes[0].name.namespace(), None);
+        assert_eq!(element.attributes[0].value, value);
+    }
+    for (raw, kind) in [
+        ("<r k='a&amp;b' k='c'/>", ErrorKind::DuplicateAttribute),
+        ("<r k='a&amp;b' k='&#x+1;'/>", ErrorKind::InvalidReference),
+    ] {
+        assert_eq!(read(raw.as_bytes()).unwrap_err().kind, kind);
+    }
+}
+
+#[test]
+fn wide_recovery_records_resolution_errors_before_the_duplicate() {
+    for count in [9, 128, 129] {
+        let fields: String = (0..count - 3).map(|i| format!(" a{i}=''")).collect();
+        let input = format!("<r x='' x=''{fields} p:y=''/>");
+        let doc = Document::parse_str_with(&input, ParseOptions::new(options::RECOVER)).unwrap();
+        let errors: Vec<_> = doc.errors().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            errors,
+            [ErrorKind::Namespace, ErrorKind::DuplicateAttribute]
+        );
+    }
+}
+
+#[test]
+fn wide_duplicate_precedes_a_later_namespace_copy_failure() {
+    // Normalization, binding and interning use all 14 bytes. Resolving
+    // p:c fails, but a duplicate already seen takes precedence.
+    for count in [8, 9, 128, 129] {
+        let fields: String = (0..count - 3).map(|i| format!(" a{i}=''")).collect();
+        for (key, kind) in [
+            ("a0", ErrorKind::DuplicateAttribute),
+            ("b", ErrorKind::LimitExceeded(Limit::OwnedBytes)),
+        ] {
+            let input = format!("<r xmlns:p='u&#x72;n'{fields} {key}='' p:c=''/>");
+            let options = ParseOptions::DEFAULT.limits(Limits::DEFAULT.max_owned_bytes(14));
+            let error = Document::parse_str_with(&input, options).unwrap_err();
+            assert_eq!(error.kind, kind, "count={count}, key={key}");
+        }
+    }
+}
+
+#[test]
+fn tree_close_charges_only_copied_namespace_uris() {
+    let options = |n| ParseOptions::DEFAULT.limits(Limits::DEFAULT.max_owned_bytes(n));
+    for (literal, normalized) in [
+        (
+            "<p:r xmlns:p='urn'></p:r>",
+            "<p:r xmlns:p='u&#x72;n'></p:r>",
+        ),
+        ("<r xmlns='urn'></r>", "<r xmlns='u&#x72;n'></r>"),
+    ] {
+        Document::parse_str_with(literal, options(0)).unwrap();
+        // The raw URI costs 8, then 3 each for interning, binding and
+        // the two names. Only the last copy exceeds the smaller quota.
+        let error = Document::parse_str_with(normalized, options(19)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LimitExceeded(Limit::OwnedBytes));
+        assert_eq!(error.offset, normalized.find("</").unwrap() + 2);
+        let doc = Document::parse_str_with(normalized, options(20)).unwrap();
+        assert_eq!(doc.root_element().name().unwrap().namespace(), Some("urn"));
+    }
+}
+
+#[test]
 fn normalized_namespace_copies_share_one_cumulative_budget() {
     let input = b"<r xmlns:p='u&#x72;n'><p:c/><p:c/></r>";
     // 8 bytes for normalization, 3 each for the interner and binding, then 3 per name.
@@ -492,9 +772,23 @@ fn namespace_interning_preserves_aliases_and_scope() {
         );
     }
     assert!(read(b"<r xmlns:p='urn:a' xmlns:q='urn:b' p:a='1' q:a='2'/>").is_ok());
-    let input = b"<r xmlns:p='u&#x72;n' xmlns:q='urn'><p:a q:b=''/><q:a/></r>";
-    let mut reader = Reader::with_limits(input, Limits::default().max_owned_bytes(17)).unwrap();
-    while reader.read_event().unwrap().is_some() {}
+    // Only p owns its URI. Interning costs another copy when p comes first.
+    for (start, bytes) in [
+        ("<r xmlns:p='u&#x72;n' xmlns:q='urn'>", 20),
+        ("<r xmlns:q='urn' xmlns:p='u&#x72;n'>", 17),
+    ] {
+        let input = format!("{start}<p:a q:b=''/><q:a p:b=''/></r>");
+        let parse = |n| -> Result<(), Error> {
+            let mut reader =
+                Reader::with_limits(input.as_bytes(), Limits::DEFAULT.max_owned_bytes(n))?;
+            while reader.read_event()?.is_some() {}
+            Ok(())
+        };
+        parse(bytes).unwrap();
+        let error = parse(bytes - 1).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LimitExceeded(Limit::OwnedBytes));
+        assert_eq!(error.offset, input.find("<q:a").unwrap());
+    }
 }
 
 #[test]

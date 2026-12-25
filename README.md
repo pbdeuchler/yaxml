@@ -46,6 +46,11 @@ for UTF-16 or single-byte input, `Transcoded` decodes it once and
 `Document::parse_transcoded` borrows that. `OwnedDocument` owns its strings,
 decodes any input itself, and can be edited.
 
+When you already have a string, `Reader::from_str` and both trees' `parse`
+methods reuse its UTF-8 guarantee. For custom options, use
+`Reader::from_str_with_options`, `Document::parse_str_with` or
+`OwnedDocument::parse_str_with`. XML character checks and byte limits still apply.
+
 ## Stream
 
 Pull events from a slice, push byte chunks of any size, or use libxml2's

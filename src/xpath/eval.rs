@@ -13,6 +13,7 @@ use crate::chars::is_blank;
 use crate::fallible::{TryPush, collected, copied};
 
 type Result<T> = std::result::Result<T, Error>;
+type OrderKey = (usize, u8, usize);
 
 #[derive(Clone, Copy)]
 struct Focus<Id> {
@@ -39,7 +40,7 @@ struct Eval<'a, T: Navigate> {
     context: &'a Context<T::Id>,
     operations: u64,
     max_operations: u64,
-    ranks: OnceCell<Option<Vec<usize>>>,
+    ranks: OnceCell<Result<Option<Vec<usize>>>>,
 }
 
 /// Evaluates within the context's limits and at most `budget` operations,
@@ -66,7 +67,9 @@ pub(crate) fn evaluate<T: Navigate>(
         position: 1,
         size: 1,
     };
-    let value = (eval.checked(Value::NodeSet(vec![node]))).and_then(|_| eval.expr(ast.root, focus));
+    let value = eval
+        .validate(&[node])
+        .and_then(|_| eval.expr(ast.root, focus));
     *budget -= eval.operations.min(*budget);
     value
 }
@@ -279,41 +282,35 @@ impl<'a, T: Navigate> Eval<'a, T> {
         Ok((uri, name.local.text(self.source)))
     }
 
-    /// Requires [`Self::ranked`].
-    fn rank(&self, id: T::Id) -> usize {
-        let slot = self.tree.slot(id);
-        match self.ranks.get() {
-            Some(Some(ranks)) => ranks.get(slot).copied().unwrap_or(usize::MAX),
-            _ => slot,
-        }
-    }
-
-    /// Computes the document-order ranks [`Self::rank`] reads, once.
-    fn ranked(&self) -> Result<()> {
-        if self.ranks.get().is_none() {
-            let _ = self.ranks.set(self.tree.ranks()?);
-        }
-        Ok(())
-    }
-
-    /// Document order: a node, then its namespace nodes, then its attributes.
-    fn key(&self, node: Node<T::Id>) -> (usize, u8, usize) {
-        match node {
-            Node::Tree(id) => (self.rank(id), 0, 0),
-            Node::Namespace(id, index) => (self.rank(id), 1, index),
-            Node::Attribute(id, index) => (self.rank(id), 2, index),
-        }
+    /// A key can only be constructed after obtaining the tree's order.
+    fn order(&self) -> Result<impl Fn(Node<T::Id>) -> OrderKey + '_> {
+        let ranks = self
+            .ranks
+            .get_or_init(|| self.tree.ranks().map_err(Error::from))
+            .as_ref()
+            .map_err(|&error| error)?
+            .as_deref();
+        let tree = self.tree;
+        Ok(move |node: Node<T::Id>| {
+            let slot = tree.slot(node.owner());
+            let rank = ranks.map_or(slot, |r| r.get(slot).copied().unwrap_or(usize::MAX));
+            match node {
+                Node::Tree(_) => (rank, 0, 0),
+                Node::Namespace(_, index) => (rank, 1, index),
+                Node::Attribute(_, index) => (rank, 2, index),
+            }
+        })
     }
 
     /// Document order without duplicates, sorted in place: equal keys are
     /// the same node, so an unstable sort is exact.
     fn sort(&self, mut nodes: Vec<Node<T::Id>>) -> Result<Vec<Node<T::Id>>> {
-        self.ranked()?;
-        if !nodes
-            .windows(2)
-            .all(|pair| self.key(pair[0]) < self.key(pair[1]))
-        {
-            nodes.sort_unstable_by_key(|&node| self.key(node));
+        if nodes.len() < 2 {
+            return Ok(nodes);
+        }
+        let key = self.order()?;
+        if !nodes.windows(2).all(|pair| key(pair[0]) < key(pair[1])) {
+            nodes.sort_unstable_by_key(|&node| key(node));
             nodes.dedup();
         }
         Ok(nodes)
@@ -321,12 +318,19 @@ impl<'a, T: Navigate> Eval<'a, T> {
 
     /// Validates caller-supplied node-sets and restores document order.
     fn checked(&mut self, value: Value<T::Id>) -> Result<Value<T::Id>> {
-        let Value::NodeSet(mut nodes) = value else {
+        let Value::NodeSet(nodes) = value else {
             return Ok(value);
         };
-        self.reserve(&mut nodes, 0)?;
+        self.validate(&nodes)?;
+        Ok(Value::NodeSet(self.sort(nodes)?))
+    }
+
+    fn validate(&mut self, nodes: &[Node<T::Id>]) -> Result<()> {
+        if nodes.len() > self.context.limits.max_nodes {
+            return error(ErrorKind::LimitExceeded(Limit::Nodes));
+        }
         let tree = self.tree;
-        for &node in &nodes {
+        for &node in nodes {
             let valid = match node {
                 Node::Tree(id) => tree.contains(id),
                 Node::Attribute(id, index) => tree
@@ -338,7 +342,7 @@ impl<'a, T: Navigate> Eval<'a, T> {
                 return error(ErrorKind::InvalidContext);
             }
         }
-        Ok(Value::NodeSet(self.sort(nodes)?))
+        Ok(())
     }
 
     /// [`tree::namespaces`], charging one operation per ancestor.
@@ -403,6 +407,7 @@ impl<'a, T: Navigate> Eval<'a, T> {
         }
     }
 
+    #[inline]
     fn number(&mut self, expr: u32, focus: Focus<T::Id>) -> Result<f64> {
         let value = self.expr(expr, focus)?;
         self.cast_number(value)
@@ -432,12 +437,18 @@ impl<'a, T: Navigate> Eval<'a, T> {
             Expr::Binary(op, left, right) => self.binary(op, left, right, focus)?,
             Expr::Negate(operand) => Value::Number(-self.number(operand, focus)?),
             Expr::Path(start, steps) => {
-                let mut nodes = match start {
-                    Start::Root => vec![Node::Tree(self.tree.root())],
-                    Start::Context => vec![focus.node],
-                    Start::Expr(base) => self.nodes(base, focus)?,
+                let mut steps = ast.steps[steps.range()].iter();
+                let tree = self.tree;
+                let mut first = |node| match steps.next() {
+                    Some(step) => self.step(&[node], step),
+                    None => Ok(vec![node]),
                 };
-                for step in &ast.steps[steps.range()] {
+                let mut nodes = match start {
+                    Start::Root => first(Node::Tree(tree.root())),
+                    Start::Context => first(focus.node),
+                    Start::Expr(base) => self.nodes(base, focus),
+                }?;
+                for step in steps {
                     nodes = self.step(&nodes, step)?;
                 }
                 Value::NodeSet(nodes)
@@ -463,7 +474,12 @@ impl<'a, T: Navigate> Eval<'a, T> {
             BinOp::Union => {
                 let left = self.nodes(left, focus)?;
                 let right = self.nodes(right, focus)?;
-                let (left, right) = (self.sort(left)?, self.sort(right)?);
+                // Steps, id() and checked external values establish order.
+                // Filters preserve it, so even nested unions need only merge.
+                if left.is_empty() || right.is_empty() {
+                    return Ok(Value::NodeSet(if left.is_empty() { right } else { left }));
+                }
+                let key = self.order()?;
                 // Merged in document order: a sort of the concatenation would
                 // not be linear without a buffer.
                 let mut nodes = Vec::new();
@@ -471,7 +487,7 @@ impl<'a, T: Navigate> Eval<'a, T> {
                 let (mut left, mut right) =
                     (left.into_iter().peekable(), right.into_iter().peekable());
                 while let (Some(&a), Some(&b)) = (left.peek(), right.peek()) {
-                    let order = self.key(a).cmp(&self.key(b));
+                    let order = key(a).cmp(&key(b));
                     nodes.push(if order.is_le() { a } else { b });
                     if order.is_le() {
                         left.next();
@@ -590,6 +606,7 @@ impl<'a, T: Navigate> Eval<'a, T> {
     }
 
     /// Node tests for non-namespace nodes; the namespace axis tests its own nodes.
+    #[inline]
     fn matches(&self, node: Node<T::Id>, axis: Axis, matcher: Matcher<'_>) -> bool {
         let tree = self.tree;
         let item = match node {
@@ -652,45 +669,33 @@ impl<'a, T: Navigate> Eval<'a, T> {
             Node::Tree(id) => (Some(id), id),
             Node::Attribute(owner, _) | Node::Namespace(owner, _) => (None, owner),
         };
-        let parent = id.map_or(Some(owner), |id| tree.parent(id));
-        let ancestors = successors(parent, |&id| tree.parent(id)).map(Node::Tree);
+        let parent = || id.map_or(Some(owner), |id| tree.parent(id));
+        let ancestors = || successors(parent(), |&id| tree.parent(id)).map(Node::Tree);
         let start = out.len();
         match axis {
             Axis::Self_ => self.collect(once(node), axis, matcher, out),
-            Axis::Child => {
-                let children = successors(id.and_then(|id| tree.first_child(id)), |&id| {
-                    tree.next_sibling(id)
+            Axis::Child | Axis::FollowingSibling => {
+                let first = id.and_then(|id| match axis {
+                    Axis::Child => tree.first_child(id),
+                    _ => tree.next_sibling(id),
                 });
-                self.collect(children.map(Node::Tree), axis, matcher, out)
+                let nodes = successors(first, |&id| tree.next_sibling(id)).map(Node::Tree);
+                self.collect(nodes, axis, matcher, out)
             }
-            Axis::Descendant => {
+            Axis::Descendant | Axis::DescendantOrSelf => {
+                if axis == Axis::DescendantOrSelf {
+                    self.collect(once(node), axis, matcher, out)?;
+                }
                 let descendants = id
                     .into_iter()
                     .flat_map(|id| tree::visible_descendants(tree, id));
                 self.collect(descendants.map(Node::Tree), axis, matcher, out)
             }
-            Axis::DescendantOrSelf => {
-                let descendants = id
-                    .into_iter()
-                    .flat_map(|id| tree::visible_descendants(tree, id));
-                self.collect(
-                    once(node).chain(descendants.map(Node::Tree)),
-                    axis,
-                    matcher,
-                    out,
-                )
-            }
-            Axis::Parent => self.collect(parent.map(Node::Tree).into_iter(), axis, matcher, out),
-            Axis::Ancestor => self.collect(ancestors, axis, matcher, out),
-            Axis::AncestorOrSelf => self.collect(once(node).chain(ancestors), axis, matcher, out),
-            Axis::FollowingSibling => {
-                let siblings = successors(id.and_then(|id| tree.next_sibling(id)), |&id| {
-                    tree.next_sibling(id)
-                });
-                self.collect(siblings.map(Node::Tree), axis, matcher, out)
-            }
+            Axis::Parent => self.collect(parent().map(Node::Tree).into_iter(), axis, matcher, out),
+            Axis::Ancestor => self.collect(ancestors(), axis, matcher, out),
+            Axis::AncestorOrSelf => self.collect(once(node).chain(ancestors()), axis, matcher, out),
             Axis::PrecedingSibling => {
-                let first = id.and(parent).and_then(|parent| tree.first_child(parent));
+                let first = id.and(parent()).and_then(|p| tree.first_child(p));
                 let siblings = successors(first, |&id| tree.next_sibling(id))
                     .take_while(|&sibling| Some(sibling) != id);
                 self.collect(siblings.map(Node::Tree), axis, matcher, out)?;
@@ -713,9 +718,10 @@ impl<'a, T: Navigate> Eval<'a, T> {
             }
             Axis::Preceding => {
                 // Nodes before `owner`, except its ancestors; an attribute's owner is its parent.
-                let mut ancestors: Vec<T::Id> =
-                    successors(tree.parent(owner), |&id| tree.parent(id)).collect();
-                let before = tree::visible_preorder(tree, Some(tree.root()), None)
+                let mut ancestors =
+                    collected(successors(tree.parent(owner), |&id| tree.parent(id)))?;
+                let root = ancestors.last().copied().unwrap_or(owner);
+                let before = tree::visible_preorder(tree, Some(root), None)
                     .take_while(|&other| other != owner)
                     .filter(|other| {
                         let ancestor = ancestors.last() == Some(other);
@@ -763,6 +769,19 @@ impl<'a, T: Navigate> Eval<'a, T> {
     fn step(&mut self, input: &[Node<T::Id>], step: &Step) -> Result<Vec<Node<T::Id>>> {
         let matcher = self.matcher(step.test)?;
         let mut output = Vec::new();
+        // A single axis is unique and already ordered. Reverse only after
+        // predicates have used the positions in axis order.
+        if let &[node] = input {
+            self.axis(node, step.axis, matcher, &mut output)?;
+            self.filter(&mut output, step.predicates)?;
+            if matches!(
+                step.axis,
+                Axis::Ancestor | Axis::AncestorOrSelf | Axis::Preceding | Axis::PrecedingSibling
+            ) {
+                output.reverse();
+            }
+            return Ok(output);
+        }
         let mut scratch = Vec::new();
         for &node in input {
             if step.predicates.is_empty() {
@@ -884,10 +903,12 @@ impl<'a, T: Navigate> Eval<'a, T> {
             if value.is_some_and(|value| tokens.remove(value))
                 && found.last() != Some(&Node::Tree(id))
             {
-                found.try_push(Node::Tree(id))?;
+                self.reserve(&mut found, 1)?;
+                found.push(Node::Tree(id));
             }
         }
-        Ok(found)
+        // The ID index follows stable slots, which edits can reorder.
+        self.sort(found)
     }
 
     fn call(

@@ -7,6 +7,25 @@ impl Tokenizer {
 }
 
 #[test]
+fn complete_windows_charge_the_opening_delimiter_once() {
+    let tag = b"<a x='>' y=\"&amp;\"/>";
+    for end in 1..=tag.len() {
+        let expected = (end == tag.len()).then_some((TokenKind::Start, end, 2));
+        assert_eq!(complete_token::<false>(&tag[..end], false), expected);
+        assert_eq!(
+            complete_token::<true>(&tag[1..end], true),
+            expected.map(|(kind, n, count)| (kind, n - 1, count))
+        );
+    }
+    let text = b"a&ref;<b/>";
+    assert_eq!(complete_token::<true>(text, false), None);
+    assert_eq!(
+        complete_token::<false>(text, false),
+        Some((TokenKind::Text, 6, 0))
+    );
+}
+
+#[test]
 fn suspension_retains_completed_tokens_and_replays_lookahead_once() {
     let mut tokenizer = Tokenizer::new(3, 3);
     assert_eq!(tokenizer.advance(b"abc<r/>").unwrap(), 4);
@@ -264,6 +283,21 @@ fn short_delimiter_search_finds_the_first_occurrence() {
 }
 
 #[test]
+fn delimiter_prefixes_do_not_cross_false_closes() {
+    for (body, marker) in [
+        (b">->>--->tail".as_slice(), b'-'),
+        (b"]>x>]]]>tail", b']'),
+        (b">>>??>tail", b'?'),
+    ] {
+        let end = body.len() - 4;
+        for split in 0..end {
+            let run = delimited_end(&body[..split], marker, 0).unwrap_err();
+            assert_eq!(delimited_end(&body[split..], marker, run), Ok(end - split));
+        }
+    }
+}
+
+#[test]
 fn delimited_ends_continue_carried_marker_runs() {
     for (input, marker, run, expected) in [
         // Complete within the input.
@@ -369,6 +403,95 @@ fn dtd_runs_and_individual_bytes_charge_the_same_prefix() {
                 } else {
                     assert_eq!(result, Err(Error::new(ErrorKind::LimitExceeded(which), n)));
                     assert!(scanner.current().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quote_counts_follow_one_token_across_chunks_and_lookahead() {
+    let tag = br#"<r a='">' b="'>" c='' d="last" broken/>"#;
+    for split in 1..tag.len() {
+        let mut tokenizer = Tokenizer::new(4096, 4096);
+        assert_eq!(tokenizer.advance(b"text<").unwrap(), 5);
+        tokenizer.release();
+        // The '<' belongs to the next token, even when it arrives with text.
+        if split > 1 {
+            assert_eq!(tokenizer.advance(&tag[1..split]).unwrap(), split - 1);
+            assert!(tokenizer.current().is_none());
+        }
+        assert_eq!(tokenizer.advance(&tag[split..]).unwrap(), tag.len() - split);
+        assert_eq!(tokenizer.current().unwrap().1, tag);
+        assert_eq!(tokenizer.quoted_values(), 4, "split {split}");
+        tokenizer.release();
+        tokenizer.advance(b"<x/>").unwrap();
+        assert_eq!(tokenizer.quoted_values(), 0);
+    }
+}
+
+#[test]
+fn quote_counts_saturate_and_ignore_unclosed_values() {
+    let wide = format!("<r{}/>", " a='x'".repeat(256));
+    for size in [1, wide.len()] {
+        let mut tokenizer = Tokenizer::new(4096, 4096);
+        for chunk in wide.as_bytes().chunks(size) {
+            assert_eq!(tokenizer.advance(chunk).unwrap(), chunk.len());
+        }
+        assert_eq!(tokenizer.quoted_values(), u8::MAX);
+        let mut tokenizer = tokenizer.recycled(4096, 4096);
+        tokenizer.advance(b"<r a='v' b='unfinished>").unwrap();
+        assert!(tokenizer.finish_cut_start());
+        assert_eq!(tokenizer.quoted_values(), 1);
+    }
+}
+
+#[test]
+fn wide_tags_count_only_complete_values_before_the_first_unquoted_close() {
+    fn scalar(bytes: &[u8]) -> Option<(usize, usize)> {
+        let mut values = 0;
+        let mut quote = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            match quote {
+                Some(q) if q == b => {
+                    values += 1;
+                    quote = None;
+                }
+                None if b == b'>' => return Some((i + 1, values)),
+                None if matches!(b, b'\'' | b'"') => quote = Some(b),
+                _ => {}
+            }
+        }
+        None
+    }
+    for pad in 0..=33 {
+        let mut input = b" a='v'".repeat(8);
+        input.push(b'"');
+        input.extend(std::iter::repeat_n(b'v', pad));
+        let start = input.len();
+        input.extend(br#"'" a='b"c' z="d'e" k='inside > literal'/>trailing>"#);
+        let inner = input.iter().position(|&b| b == b'>').unwrap();
+        for b in *b">v" {
+            input[inner] = b;
+            for end in start..=input.len() {
+                let window = &input[..end];
+                assert_eq!(tag_close_counting(window), scalar(window), "{window:?}");
+            }
+        }
+    }
+    for quote in *b"'\"" {
+        for pad in 0..=33 {
+            let mut input = b" a='v'".repeat(8);
+            let start = input.len();
+            input.push(quote);
+            input.extend(std::iter::repeat_n(b'v', pad));
+            let at = input.len();
+            input.extend([quote, b' ', quote, quote, b'/', b'>', b'\'', b'>']);
+            for byte in 0..=255 {
+                input[at] = byte;
+                for end in start..=input.len() {
+                    let window = &input[..end];
+                    assert_eq!(tag_close_counting(window), scalar(window), "{window:?}");
                 }
             }
         }

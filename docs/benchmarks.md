@@ -1,12 +1,1858 @@
 # Parser, serialization and mutation benchmark evidence
 
-Matched parsing and structural runners compare yaxml with pinned libxml2;
-other runners measure yaxml alone. Results apply to their recorded workloads
-and lifecycles. Build release binaries before recording runs; debug execution
-under `cargo test --all-targets` is only a functional smoke check. The
+Matched parsing and structural runners compare yaxml with pinned libxml2.
+Separate drivers compare revisions and other Rust and C++ parsers.
+Results apply to their recorded workloads and lifecycles. Build release
+binaries before recording runs. Debug execution under
+`cargo test --all-targets` is only a functional smoke check. The
 `cargo` commands and relative paths below run in `harness/` (its own Cargo
-workspace); `./bench.sh` at the repository root wraps the matched parse
+workspace). `./bench.sh` at the repository root wraps the matched parse
 comparison.
+
+## Value scanning and normalization
+
+Both tag scanners now return the [same evidence about a quoted value](design.md).
+Ordinary attributes need no second search for references or whitespace.
+The normalizer skips long literal runs and consumes adjacent references
+together. XML character validation screens 128 bytes at a time. Recovery
+and error offsets share one iterator over invalid source ranges.
+
+These results compare the build immediately before those changes with
+the combined change, on arm64 macOS with Rust 1.97.0, default features
+and thin LTO. Negative numbers mean less elapsed time. The benchmark
+bundle contains the two library patches against `eaa832b3e`, raw times
+and a replay script. Run `sh replay.sh /absolute/path/to/yaxml` in a
+fresh copy of the bundle. Timings come from one machine.
+
+### SVG results
+
+Twelve paired rounds shuffled the [public corpus](#public-svg-corpus)
+and alternated which build ran first. Document, OwnedDocument and Reader
+received UTF-8 strings. TextReader received bytes. The first three columns
+give geometric means of per-file time ratios. The sum compares the time
+to parse each file once, using its median. The whitespace group contains
+literal tabs or line breaks in attributes.
+
+| API | 31 with whitespace | Other 208 | All 239 | Sum | Faster files |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Document | −24.29% | −4.21% | −7.08% | −10.62% | 197 |
+| OwnedDocument | −21.61% | −2.66% | −5.35% | −7.87% | 158 |
+| Reader | −25.99% | −5.08% | −8.10% | −10.40% | 227 |
+| TextReader | −16.34% | −2.74% | −4.62% | −5.95% | 174 |
+
+Borrowed tree time summed to 2.336 ms, down from 2.613 ms. All 31
+whitespace files improved for Document and Reader. The ISO-8859-1
+file measured separately with transcoding took 12.87 µs versus 12.88 µs.
+Of 198 initial slowdowns across file and API combinations, 120 remained
+slower in 20 more pairs with larger batches. Twenty-seven exceeded 1%.
+The two above 2% were both borrowed trees, `emoji-01` (+3.13%, slower
+in all 20 pairs) and `flags-07` (+2.83%, slower in 18).
+
+A clean rebuild repeated the full run. Summed times fell 10.67% for
+Document, 7.67% for OwnedDocument, 10.35% for Reader and 6.40% for
+TextReader. Per-file rankings were less stable. Six cases were slower
+by more than 1% in both longer rechecks. Owned trees accounted for five
+of them (`icons-11`, `icons-14`, `icons-17`, `charts-03`, `spec-11`).
+The sixth was Reader on `charts-03`. Neither of the two largest initial
+losses cleared that threshold in both builds.
+
+The cumulative comparison with `eaa832b3e` uses a separate driver.
+Reader takes bytes in both builds because the original revision has
+no `Reader::from_str`. Both tree APIs take strings and TextReader takes
+bytes as above. All 956 per-file medians improved. The smallest change
+was −4.87% on TextReader for `emoji-01`.
+
+| API vs original | Geometric mean | Sum of medians |
+| --- | ---: | ---: |
+| Document | −29.24% | −35.36% |
+| OwnedDocument | −28.92% | −33.77% |
+| Reader | −25.97% | −32.36% |
+| TextReader | −18.68% | −24.96% |
+
+Recompiling the original driver and repeating all twelve pairs again
+gave lower times on all 956 medians. Summed times fell 35.21%, 31.42%,
+31.94% and 24.28% respectively. The owned result varied most between
+runs, so use the range when estimating the overall improvement.
+
+The peer run used twelve rounds and the projection checks described
+[below](#public-svg-corpus). Ratios divide peer time by yaxml time.
+The C++ parsers differ in output and validation. RapidXML includes
+the mutable copy and excludes the 31 mismatched results.
+
+| Peer vs yaxml | Geometric mean | Ratio of sums | Faster for yaxml |
+| --- | ---: | ---: | ---: |
+| roxmltree 0.21.3 vs Document | 1.43× | 1.54× | 236/239 |
+| quick-xml 0.42.0 NsReader vs Reader | 2.69× | 4.77× | 236/239 |
+| pugixml 1.16 vs Document | 0.46× | 0.74× | 24/239 |
+| Boost 1.90 RapidXML vs Document | 0.75× | 1.30× | 42/208 |
+
+Pugixml still led overall. Regional maps accounted for 21 of yaxml's
+24 wins against it. RapidXML won on most matching files, while yaxml
+spent less time in total on those 208 files.
+
+### XML checks
+
+Twelve rounds rotated three builds and reversed their order. Timings
+include parsing and drop. Tree observation runs separately. Event APIs
+include observation. All builds produced the same observations. Of 85
+byte-input medians, 64 improved over the preceding build and 82 improved
+over `eaa832b3e`. The exceptions against that original revision were
+Reader text (+0.03%), PushParser text (+0.08%) and PushParser mixed
+(+0.83%). The table compares with the preceding build.
+
+| XML | Document | OwnedDocument | Reader | PushParser | BufferedReader |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flat | −1.22% | −0.48% | −0.40% | −0.33% | −4.64% |
+| Mixed | +2.28% | +0.55% | +1.28% | +1.86% | −9.24% |
+| Normalized | −2.92% | −1.33% | −0.27% | −1.18% | −2.84% |
+| Attributes | −5.91% | −3.21% | −1.98% | −1.93% | −1.72% |
+| DocBook | −1.05% | −0.38% | −0.82% | −0.19% | +1.46% |
+
+Longer batches rechecked 22 cases, including every slowdown above 0.5%,
+every loss to the original revision and all flat, mixed and DocBook cases.
+Borrowed mixed fell to +0.27% and buffered mixed held at −9.35%.
+Five slowdowns exceeded 1% on repeat. Owned `parser_8c` (+1.80%),
+owned Unicode (+1.65%) and buffered DocBook (+1.29%) lost all 12 pairs.
+Reader mixed (+1.42%) and buffered nested DTD (+1.28%) lost ten each.
+
+The rebuild improved 58 of 85 over the preceding build. Against the
+starting revision 84 improved and buffered text was within 0.01%.
+On the second longer run, owned Unicode (+2.09%), Reader mixed (+1.57%),
+buffered DocBook (+1.30%) and buffered nested DTD (+1.18%) remained
+above 1%. Owned `parser_8c` moved to +0.96% and PushParser mixed to +1.19%.
+
+A separate 16-pair driver dropped trees immediately and passed each
+event to `black_box` without the observation digest. Owned `parser_8c`
+improved on bytes (−0.88%) and strings (−0.91%). Owned Unicode moved
+by +0.44% and +0.09%. The owned results depend on the driver. Switching
+between bytes and validated strings alone did not reverse their signs.
+Reader mixed took 0.49% more on bytes. Replacing `&amp;` with five
+literal bytes made the change −0.31%. Buffered nested DTD still cost
+2.29% more. The clearest split was buffered DocBook. On the original
+input with 9,141 CRs it took 1.64% more time. With CRLF converted to LF
+it took 8.27% less. Each comparison uses identical input on both builds.
+Measure physical line endings and chunk boundaries together next.
+
+The new build improved 66 of 68 width, quoting, split and control cases
+and 44 of 50 synthetic borrowed tree cases. Adjacent named references
+fell 27.15%, numeric references 15.98% and 1 KiB literal paths 20.54%.
+With 1 KiB gaps, references and line breaks each took about 53% less
+time. Eight-byte gaps between references cost 2.64% more.
+
+Testing 64-byte character checks in place of 128 helped small SVGs, but
+owned `parser_8c` rose 4.26% and owned `index` rose 2.08% relative to
+the retained build. Summed SVG time also rose for both trees. Keep the
+128-byte screen. A ten-line reduction that replaced the block search
+with a single enumerated loop helped owned Unicode by 2.60% in a
+12-pair recheck. It also cost 5.54% on owned namespaces and 18.31% on
+32 KiB runs between references, losing every pair on both. Keep the
+existing shared search.
+
+Differential checks matched on 60,095 cases. Allocation requests and
+peak live requested bytes matched on 130 XML and 956 SVG cases. The
+release drivers' code sections shrank by 14,028 bytes for XML and
+18,068 for SVG. This pass removed 19 production lines and added a net
+29 test lines, six of them under `src/`.
+
+## Public SVG corpus
+
+These initial measurements and the exploratory probe predate the
+[combined changes](#value-scanning-and-normalization).
+
+The SVG run sampled 24 distinct files at evenly spaced size ranks from
+each of ten collections. The sample includes Feather, Simple Icons,
+Twemoji, flag-icons, Mapsicon, svg-maps, Vega, the Rust book, Pro Git
+and the W3C SVG working group. The benchmark bundle records archive
+revisions, member paths and SHA-256 hashes in `manifest.tsv`. Run
+`uv run --no-project restore.py` in the bundle to reconstruct the input.
+One ISO-8859-1 example used `Transcoded` separately. The remaining 239
+documents total 5,210,085 bytes. No rendering or external resources are
+part of these timings.
+
+On arm64 macOS with Rust 1.97.0 and thin LTO, ten alternating pairs
+compared the pre-change library with `eaa832b3e`. The geometric mean elapsed
+time per file fell 28.25% for borrowed trees, 23.90% for owned trees,
+19.23% for byte Reader and 14.10% for TextReader. All 27 initial
+per-file losses were Mapsicon outlines. Sixteen still had higher
+medians in a longer 20-pair check. The largest was Reader on Senegal
+at +2.80%, losing all 20 pairs.
+
+Twelve rounds on UTF-8 strings compared each peer's median time with
+yaxml's. Equal weighting gives a different answer from summing the time
+to parse each file once. Ratios above one favor yaxml.
+
+| Reference | Matched | Geometric mean | Ratio of sums |
+| --- | ---: | ---: | ---: |
+| roxmltree 0.21.3 vs Document | 239 | 1.32× | 1.37× |
+| quick-xml 0.42.0 NsReader vs Reader | 239 | 2.50× | 4.31× |
+| pugixml 1.16 vs Document | 239 | 0.42× | 0.67× |
+| Boost 1.90 RapidXML vs Document | 208 | 0.72× | 1.21× |
+
+The Rust peer checks use the harness projections. The C++ checks compare
+ordered names, attribute values and coalesced text. They omit prolog,
+comments and processing instructions. RapidXML includes the mutable copy.
+Its 31 mismatches disappeared after replacing literal attribute whitespace
+with spaces. Those modified inputs are excluded from the comparison.
+
+In 2,276 borrowed DOM stack samples, value scanning accounted for about
+23%, the tree loop including inlined work 21%, other start-tag scanning
+13%, capacity estimation 9% and XML character checks 9%. The US counties
+and world maps contributed 31% of summed parse time. Across the two book
+collections, Vega and Feather, the tree loop alone reached 35%.
+
+On the original 31 whitespace cases, a temporary `normalize_text` probe
+used `memchr3` to skip literal runs in long attributes without references.
+Borrowed medians fell on all 31 in two runs, with geometric mean reductions
+of 23.57% and 24.14%. On the other 208, the first run rose 1.29% and
+the repeat fell 0.56%. The probe remains outside the library. Recheck
+short values, references, recovery and both tree owners before adopting
+any change to that loop.
+
+## TextReader and schema validation
+
+The reference for this pass is [attribute reuse](#short-chunks-and-attribute-reuse).
+These are changes in median elapsed time on arm64 macOS with Rust 1.97.0,
+default features and thin LTO. Negative numbers mean less time. Runs rotated
+the builds and reversed their order. Allocation counts include reallocations
+and come from separate runs. This pass removed 149 lines under `src/`
+and added 148 integration test lines.
+
+### Reading without moving the current node
+
+One deque holds the live prefix and up to four spare nodes. A forward read
+can reload the same slot. Each TextReader case saved one allocation request
+and 608 peak requested bytes. The table includes 18 rounds of four reads or stream
+validations each. The schema accepts arbitrary attributes without assessing
+their values. Counts in parentheses are faster pairs.
+
+| Input | TextReader | Streaming XSD |
+| --- | ---: | ---: |
+| No attributes | −13.60% (18) | −2.43% (18) |
+| One attribute | −12.73% (18) | −3.26% (17) |
+| Two attributes | −11.62% (18) | −6.75% (18) |
+| Eleven attributes | −2.95% (17) | −7.38% (18) |
+| 128 attributes | −0.89% (14) | −6.29% (18) |
+| Wide then small | −13.68% (18) | −3.36% (17) |
+| Namespaces and references | −4.16% (17) | −5.51% (18) |
+| Mixed content | −11.91% (18) | −2.76% (18) |
+
+Against the build *before* attribute reuse, TextReader recovered the two
+previous losses. Attribute-free documents took 7.70% less time and mixed
+content 6.48% less. The 128-attribute case took 1.11% more. Flat input
+went from 4,109 requests before reuse to 14 after reuse and now 13.
+
+Twelve paired rounds also checked subtree output, counts, lengths and
+digests. Group serialization took 1.25% less time, blank removal 8.16%
+less, draining a buffered root 2.07% less, attribute navigation 3.49%
+less, escaping 3.53% less and long text 22.51% less. The reader now
+shares the serializer's escape tables.
+
+### Validation and compilation
+
+Each of twelve rounds contributed five related samples per case. Tree
+measurements use prebuilt documents. Streaming includes parsing. The
+second run compared only the preceding and final builds.
+
+| Workload | Borrowed | Owned | Stream |
+| --- | ---: | ---: | ---: |
+| Tiny | −10.48% | −10.90% | −3.73% |
+| Empty | −6.36% | +0.33% | −4.58% |
+| Default | −7.21% | −1.21% | −4.49% |
+| One string | −24.78% | −28.19% | −23.44% |
+| Sixteen strings | −51.20% | −49.90% | −41.33% |
+| Shadowed QName | −23.91% | −23.15% | −19.14% |
+| IDs | −0.11% | +0.51% | −3.45% |
+| Duplicate ID | +0.14% | +1.12% | −3.78% |
+| Identity key | −5.10% | −4.01% | −7.05% |
+| Wide then small | −3.08% | −0.05% | −4.26% |
+
+On 240 elements with 16 string attributes, omitting unobserved values
+reduced tree validation from 3,849 requests to 9. The initial rewrite
+slowed borrowed QName validation by 5.01%. Searching the active namespace
+stack removed 2,240 requests across 1,120 values and reversed that loss.
+The identity matcher visits states in reverse order, so it can remove each
+finished state immediately. This saved 751 requests on 750 keys. The
+recheck confirmed the key gains across all three paths. Owned IDs and
+duplicate IDs remained slower by 1.05% and 1.57% in the recheck.
+
+Schema compilation exposed a different cost. A default with 512 QNames on
+a declaration with 128 extra attributes took 136 µs before this pass.
+Searching ancestors anew for every item took 668 µs. Loading bindings once
+on first use took 138 µs. In a 24-round recheck, one QName took 2.29% less
+time on a narrow declaration and 0.92% less on a wide one. Lists still
+took 1.17% and 0.94% more respectively.
+
+### Parser controls
+
+The parser and tree benchmark executables had identical instruction
+hashes across the final schema revisions. Two separate experiments
+combined field readers or factored out prefix handling. Namespace Push
+slowed by 8.5% and 3.4% in short screens. Neither change was retained.
+
+Over eight rounds, 42 of 85 byte medians fell against the preceding build
+and 78 moved by at most 1% either way. Borrowed `parser_8c` rose 1.51%
+and 2.06% on recheck. Against `eaa832b3e`, 82 of 85 byte medians fell
+and all 14 tree operations improved. With longer runs, borrowed DocBook,
+borrowed mixed content and flat Reader took 47.80%, 14.77% and 15.17%
+less time than the original respectively. All three won eight of eight
+pairs. Reader and Push on long text remained 0.29% and 0.30% slower.
+These figures describe the local samples, with no significance threshold.
+
+## Short chunks and attribute reuse
+
+The baseline here is [token delivery](#token-delivery). The earlier
+[streaming counts](#streaming-counts-and-short-tags) build predates the
+seven-byte mixed Push regression. Runs used the previous arm64 macOS
+configuration, Rust 1.97.0, default features and thin LTO. Each change
+compares median elapsed times including disposal. Counts in parentheses
+are faster pairs. The order rotates in both directions. These local
+measurements describe the indicated workloads.
+
+### Where the short-chunk time went
+
+The complete-token loop used to reject a window shorter than 32 bytes
+*inside* an out-of-line function. Moving the check to the caller skips
+the function even if the chunk could never use that loop. In the arm64
+driver the remaining-length comparison and branch now precede argument
+setup and the call. On seven-byte mixed Push the medians were 1,038 µs
+before, 991 µs with just the check moved and 985 µs after integration.
+Most of that improvement was present with the guard alone.
+
+The delimiter scan also lost two mutable variables. A failed `>` already
+interrupts a run of `-`, `]` or `?`. Looking at the last one or two
+bytes before each candidate accounts for the previous chunk exactly
+when that entire prefix consists of markers. A scalar loop, smaller
+lookahead representations and forced outlining were screened separately.
+None showed a consistent advantage across the controls. We kept the
+existing lookahead and duplicate filter.
+
+| 16 rounds | vs token delivery | vs streaming counts |
+|---|---:|---:|
+| Mixed Push, 1 B | −8.96% (16) | −8.12% (16) |
+| Mixed Push, 7 B | −5.06% (16) | −2.63% (16) |
+| Equal-length literal Push, 7 B | −4.01% (15) | −2.64% (16) |
+| Flat Push, 7 B | −3.39% (16) | −3.08% (16) |
+| Flat Push, 64 B | +2.17% (1) | +1.55% (6) |
+| Mixed Push, 8 KiB | −1.44% (15) | −1.51% (14) |
+| Mixed buffered, 1 B | −3.55% (15) | −3.26% (15) |
+| Mixed buffered, 7 B | −0.86% (15) | −0.40% (15) |
+
+The separate six-round run found −5.10% on seven-byte mixed Push
+and +0.88% on 64-byte flat Push. Instrumented builds agreed across 88
+cases on suffix searches, boundary counts, bytes copied to token storage,
+bytes passed to stream validation and start-tag scan attempts. Both
+token types remain 88 bytes. The parse driver's `__text` section grew
+from 1,310,708 to 1,312,476 bytes. Library source grew by 31 lines,
+leaving it 266 lines below `eaa832b3e`.
+
+### Consumers that finish with an event
+
+Public Reader and buffered pull still hand an attribute list to their
+caller. The flat input made 4,097 and 4,100 allocation requests
+respectively in both builds. Push made four. An internal consumer can
+instead [borrow the event for one call](design.md#consuming-a-buffered-event).
+The parser takes the emptied list back, and the validator also reuses
+its own list of assessed attributes. Each new cache accepts up to 128
+slots by capacity. Finally, `Run::Initial` can accept empty content
+without materializing the matcher. Closing a frame borrows its run.
+
+On 4,096 one-attribute items, each optimization removed roughly one
+request per element from streaming XSD. The first reuse saves 4,095
+requests, the second another 4,095, and lazy matching removes 4,097.
+Flat TextReader shows why request counts alone are insufficient.
+
+| Flat input | Requests | Peak requested bytes | Median µs |
+|---|---:|---:|---:|
+| TextReader before | 4,109 | 11,856 | 1,315 |
+| TextReader after | 14 | 11,856 | 1,311 |
+| Streaming XSD before | 12,296 | 11,184 | 1,505 |
+| Reuse parser list | 8,201 | 11,184 | 1,458 |
+| Reuse validator list too | 4,106 | 11,216 | 1,345 |
+| Start matching on demand | 9 | 11,184 | 1,234 |
+
+Timings use four operations per process, with separate allocation probes.
+The no-attribute, one-attribute and two-attribute fixtures have equal
+byte counts. The transition starts with 128 attributes and continues
+with 4,095 small siblings. TextReader peak rose by 368 bytes on the
+transition. The other TextReader peaks were unchanged.
+
+| 16 rounds | TextReader | Streaming XSD |
+|---|---:|---:|
+| No attributes | +6.03% (1) | −5.47% (15) |
+| One | −0.32% (9) | −17.99% (16) |
+| Two | −1.00% (14) | −16.12% (16) |
+| Eleven | −3.59% (16) | −20.22% (16) |
+| 128 | +0.98% (3) | −5.16% (16) |
+| Transition | +0.16% (7) | −17.51% (16) |
+| Namespace and normalized values | −4.41% (15) | −11.34% (16) |
+| Mixed | +4.40% (1) | +2.64% (9) |
+
+A second 18-round comparison reproduced the TextReader losses on
+attribute-free and mixed content at 6.25% and 5.39%. Forcing the scoped
+consumer inline removed the call in the release driver and reduced
+these losses to 4.19% and 3.81%. It also turned the streaming XSD
+no-attribute improvement into a 5.37% loss and made mixed XSD 11.52%
+slower. The delivered version leaves inlining to the compiler. Its
+mixed XSD time fell 1.15% in that recheck, reversing the first result.
+
+A separate ten-input XSD comparison on two prebuilt trees and a stream
+improved 26 of 30 medians. Each of twelve processes per version emitted
+five samples per case. With a declared string attribute, borrowed,
+owned and streaming times fell 13.84%, 9.93% and 12.82%. A 1,024-field
+element followed by 1,200 small siblings reduced stream requests from
+2,431 to 32 with unchanged peak and 15.81% less time. Empty and
+defaulted cases rose 3.58% and 2.47% on borrowed trees and 2.08% and
+2.20% on streams. Both improved on owned trees.
+
+### Checks against earlier builds
+
+In eight rounds the new build won 82 of 85 medians over `eaa832b3e`,
+including all 25 real-document cases. Borrowed DocBook fell 47.76%,
+borrowed mixed content 14.42% and flat Reader 15.12%. The three small
+losses persisted when doubling the repetitions. Reader on long text
+rose 0.22%, buffered long text 0.49% and buffered DTD references 0.85%.
+The 14 tree operations all beat the original revision.
+
+Against token delivery, 31 of 85 byte medians fell, 54 rose and 73 were
+within 1% in either direction. Six rose more than 1% and six fell more
+than 1%. In twelve confirmation rounds, 8 KiB mixed Push fell 1.19%
+(11 wins), yet still took 1.22% longer than the ten-field parser
+(1 win). For the same chunks, Push namespaces rose 1.53%, normalized
+Push rose 1.03% and buffered variable-width 11 rose 2.09% vs token
+delivery. The last case still beat the ten-field parser by 20.24%.
+
+Ten further rounds isolated the guard, then the delimiter scan, both
+list caches and finally lazy matching. This covered the 26 increases
+over 1% across the main, extra, confirmation and short-chunk comparisons,
+the three losses against the original build and three controls. Nine
+of the 26 remained over 1%. Seven-byte mixed Push improved 5.57%
+(10 wins). Flat 64-byte Push regressed 1.17% (1 win). Push namespaces
+rose 2.85% (0 wins), 3.81% vs guard plus delimiter scan and only
+0.16% vs list reuse. The regression was already present before lazy
+matching. Push does not call the XSD consumer on this workload, so
+the timings alone cannot attribute that loss to validation. The
+4.58% confirmation loss on owned alternating 128 did not repeat.
+Variable-width 11 stayed slower on Push and buffered at both 64 B and
+8 KiB, and on buffered at 7 B. Nested DTD and variable-width 32
+remained slower on borrowed trees.
+
+The separate [C++ comparison](#edited-xpath-and-c-comparisons) repeated
+the string-input lifecycle including disposal and a fresh mutable copy
+for RapidXML. The geometric mean elapsed-time ratios were 1.82× pugixml
+on five real documents and 1.40× RapidXML on four. RapidXML again
+differed on DocBook and the synthetic normalization case. For mixed
+content, yaxml took 243 µs, pugixml 102 µs and RapidXML 116 µs.
+For long text they took 55, 118 and 192 µs. The shared projection
+omits some node kinds and the parsers differ on malformed input.
+
+### Verification scope
+
+The three differential probes agreed on 18,495 inputs. The full test
+run with list reuse passed replay and structure comparisons with
+libxml2 and retained 9,810 required XML conformance pairs. It also passed
+the minimal and allocator feature suites. After lazy matching, the
+default tests including ignored cases ran in two groups, alongside
+doctests, targeted allocator tests, three Clippy configurations, the
+release libxml2 schema suite and 5,000 random XSD comparisons including
+streaming. A separate compile probe allowed returning a count from the
+consumer and rejected a borrowed attribute value.
+
+## Token delivery
+
+This round compares the integrated parser with [streaming counts](#streaming-counts-and-short-tags),
+the immediately preceding build. The ten-field parser predates continuation.
+An additional comparison includes the [resumable parser](#resuming-wide-start-tags)
+to check whether the losses introduced by streaming counts reversed.
+All builds use default features, Rust 1.97.0 and thin LTO on arm64 macOS.
+
+### What changed in the release build
+
+After scanning a token, both tree builders moved it out of the option and
+then borrowed it for the append. On this target that moved five 16-byte
+blocks and one 8-byte word on every successful iteration, even for text.
+Matching by reference lets both loops dispatch on the original slot.
+The existing Reader path already does this. Both `PlainToken` and `Tag`
+still occupy 88 bytes.
+
+The complete-token scan now accepts either a replayed opening delimiter
+or a fresh window. Stripping a fresh `<` gives both cases the same markup
+suffix. The DTD specialization still yields control at a reference in
+text. In the release driver both adoption paths now call `tag_close_counting`
+directly for tags. The `__text` section grew from 1,302,812 to 1,310,708
+bytes while the rounded `__TEXT` segment remained 1,507,328 bytes.
+Library source grew by one line this round.
+
+Instrumented copies agreed on suffix searches, total tag boundary
+searches, token bytes appended, bytes entering validation and start tag
+scan attempts for eleven inputs, two streaming APIs and four chunk sizes.
+With 8 KiB chunks, both the mixed fixture and its equal-length literal
+control sent 153 bytes through the push token buffer and 100,405 through
+the buffered reader. For the Doxygen index the counts were 9,850 and
+1,177,067. The buffered reader still copies each complete token.
+
+### Selecting the implementation
+
+Twenty variants were screened in groups against the same preceding
+parser. A twelve-round repeat compared four finalists. Just borrowing the
+tree token cut mixed DOM time by 6.2% but left buffered deep input
+0.4% slower. Forcing both original helpers inline helped buffered deep
+input by 3.8% while push deep took 2.9% longer. Running complete non-text
+tokens through the strict slice scanner improved buffered mixed by 11.0%
+but repeated delimiter work and recovered only 1.0% on buffered deep
+input. The shared markup suffix improved buffered mixed by 4.1%, buffered
+deep by 3.7% and push deep by 1.8% in that screen.
+
+### What allocates
+
+All 115 allocation and peak-byte measurements matched the previous
+parser. A separate control kept the same byte count and 4,096 elements
+with either ten spaces, ` a='value'` or ` a='' b=''` after each item name.
+The last two columns compare 2,048 repetitions of mixed content with
+`&amp;` or the five bytes `12345`. Each cell counts allocation requests
+including reallocations on a warmed process.
+
+| API | No fields | One | Two | Mixed | Literal |
+|---|---:|---:|---:|---:|---:|
+| Borrowed DOM | 2 | 3 | 3 | 2,050 | 2 |
+| Owned DOM | 17 | 29 | 30 | 20 | 17 |
+| Reader | 1 | 4,097 | 4,097 | 2,049 | 1 |
+| Push | 3 | 4 | 4 | 6 | 3 |
+| Buffered | 4 | 4,100 | 4,100 | 7 | 4 |
+
+The two pull APIs return an event with its own attribute vector. The
+first attribute costs one allocation per list. The second doubles the
+space needed for a list but leaves the allocation count unchanged.
+Push can reclaim the list after the callback returns. On mixed input
+the borrowed DOM and slice Reader allocate once per replaced reference
+in this fixture. The two streaming APIs add only three requests over
+the literal control. This makes a single allocation-based explanation
+for the mixed timings unlikely.
+
+### Time against streaming counts
+
+The main run rotated four builds for eight rounds on 17 byte inputs
+and five APIs. Negative numbers indicate less time for parsing and
+disposal. The two streaming APIs used 8 KiB chunks. Observation of a
+finished tree was timed separately. Every comparison checked the
+output first.
+
+Against streaming counts, 63 of 85 medians fell. Of these, 34 fell
+by more than 1%. Four rose by more than 1%. All 25 real-document
+medians fell, 15 by more than 1%. Against `eaa832b3e`, 82 of 85 fell.
+The three higher medians were long text on owned DOM (+0.19%), Reader
+(+0.23%) and buffered input (+0.04%). Each split its eight pairs evenly.
+
+| Byte input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -1.84% | +1.32% | -0.35% | +0.98% | +0.75% |
+| flat | -5.52% | -2.64% | +0.07% | -0.67% | -2.57% |
+| text | +0.92% | -1.53% | +0.30% | -0.29% | -0.23% |
+| mixed | -8.29% | +1.08% | -0.08% | -0.49% | -3.77% |
+| normalized | -2.42% | -0.03% | -0.02% | -0.66% | -1.93% |
+| unicode | -3.22% | -0.79% | -0.69% | +0.27% | -1.56% |
+| attributes | +0.27% | -0.92% | +0.06% | +0.03% | -0.28% |
+| namespaces | -1.30% | +0.84% | -0.05% | +0.05% | -1.08% |
+| deep | -3.09% | -5.61% | +0.94% | -1.11% | -3.85% |
+| dtd | +0.88% | -0.26% | -0.18% | +0.57% | -0.49% |
+| dtd-refs | +1.16% | -4.57% | +0.46% | +0.20% | -0.15% |
+| dtd-nested | +2.25% | -1.16% | -0.76% | +0.47% | +0.16% |
+| index | -5.76% | -2.65% | -0.80% | -0.37% | -3.56% |
+| parser_8c | -2.11% | -3.61% | -0.30% | -0.44% | -1.58% |
+| comps_0 | -5.70% | -2.66% | -0.26% | -0.46% | -1.25% |
+| docbook | -2.00% | -2.97% | -2.08% | -1.34% | -0.70% |
+| apache_pb | -1.46% | -2.08% | -0.27% | -0.29% | -0.65% |
+
+### Rechecking recent losses
+
+The twelve-round run rotated streaming counts, the ten-field parser
+and the integrated build, doubling inner iterations. A win means
+the integrated build took less time in that pair. Large outliers
+occurred on the index and deep inputs. Medians describe this run
+on one machine.
+
+| Case | vs streaming counts | Wins | vs ten-field | Wins |
+|---|---:|---:|---:|---:|
+| Flat DOM | -6.02% | 12 | -11.01% | 12 |
+| Flat owned DOM | -3.46% | 12 | -7.15% | 12 |
+| Flat Reader | -0.49% | 7 | -8.36% | 12 |
+| Borrowed DocBook | -3.72% | 12 | -6.96% | 12 |
+| Mixed DOM | -6.15% | 12 | -6.23% | 12 |
+| Mixed owned DOM | -2.60% | 10 | -1.51% | 10 |
+| Mixed Reader | +0.62% | 5 | -2.57% | 10 |
+| Mixed push | -0.59% | 7 | +1.16% | 3 |
+| Mixed buffered | -3.64% | 12 | -0.65% | 8 |
+| Buffered deep | -3.77% | 11 | -1.96% | 9 |
+| Buffered index | -3.97% | 10 | -0.09% | 7 |
+| Buffered comps_0 | -0.76% | 8 | +0.23% | 6 |
+| Buffered alternating 128 | -1.47% | 8 | -5.57% | 12 |
+| Buffered variable 11 | -1.75% | 9 | -20.56% | 12 |
+
+Eight more rounds included the resumable build immediately before
+streaming counts. Against that build, deep buffered input fell 1.15%
+(6 wins), the buffered index fell 1.04% (7), mixed buffered fell 2.13%
+(8) and borrowed mixed DOM fell 4.41% (7). Owned mixed fell only 0.26%
+(5). Buffered comps_0 was within 0.10% (5). Mixed push was still 2.51%
+slower (1). Its literal control was also 1.62% slower (1), even though
+it had no references. The slowdown extends beyond entity replacement.
+
+In a separate 16-round check, all three long-text losses reversed
+against the original revision, each winning 11 pairs. Against streaming
+counts the higher main medians on nested DTD, DTD references, tiny
+owned DOM and mixed owned DOM also reversed. These changes of direction
+are a reason to keep those cases in the benchmark.
+
+**Short chunks remain a loss.** With seven-byte feeds, mixed push took
+4.21% longer than streaming counts (1 win in 16) and 2.17% longer than
+the tree-borrow change alone (4 wins). The literal control rose 2.07%
+against streaming counts. Buffered mixed rose 1.94% at seven bytes
+but fell 1.77% at 64 and 3.03% at 8 KiB. Both complete-window shortcuts
+require 32 bytes. The seven-byte cases never use the new scan, and the
+counters agree on 100,405 appended and validated bytes. Compare code
+layout and incremental dispatch before changing delimiter recognition.
+
+The three differential probes matched on 18,495 inputs. The pinned
+libxml2 replay and structure suites reported no disagreements and XML
+conformance retained all 9,810 required pairs.
+
+### Edited XPath and C++ comparisons
+
+The general tree driver doubles its batch until it takes at least 2 ms.
+For `self::a` this puts the switch between 32,768 and 65,536 calls at
+61.04 ns. The edited query measured 63.76 ns in the integrated binary,
+62.52 ns with streaming counts and 62.53 ns in the ten-field binary.
+The earlier 57.17 ns ten-field result did not repeat.
+
+A separate executable checked the same result before and after timing,
+with independent processes for parsed and edited trees. Each process
+warmed one batch and measured seven. The table gives medians over twelve
+rotated process medians, in ns per edited query. The gap did not
+reproduce with equal work. This does not establish calibration as the
+only cause. No XPath source changed.
+
+| Calls per batch | Ten-field | Streaming counts | Integrated |
+|---|---:|---:|---:|
+| 32,768 | 61.187 | 60.966 | 61.141 |
+| 65,536 | 62.231 | 62.486 | 62.197 |
+
+For the separate UTF-8 comparison, `Document::parse` received a string,
+pugixml 1.16 used `load_buffer` and Boost 1.90 RapidXML received a fresh
+mutable copy inside each measurement. All times include destruction.
+Across five real files the geometric mean of the yaxml/pugixml ratios
+was 1.81. Against RapidXML it was 1.34 across four. RapidXML differed
+on DocBook line endings and on the synthetic normalization case. Both
+were excluded from its comparisons. The tree check compares ordered
+names and attribute values and coalesces text and CDATA. It omits the
+prolog, comments and processing instructions. Namespace diagnostics
+and malformed-input behavior still differ.
+
+| UTF-8 DOM, median µs | yaxml | pugixml | RapidXML |
+|---|---:|---:|---:|
+| Doxygen index | 1,513.37 | 805.43 | 1,102.50 |
+| parser_8c | 811.03 | 397.03 | 576.51 |
+| comps_0 | 1,211.85 | 675.97 | 887.27 |
+| DocBook | 544.70 | 312.99 | mismatch |
+| Apache SVG | 205.42 | 127.52 | 170.22 |
+| Mixed | 248.44 | 102.82 | 118.21 |
+| Long text | 56.69 | 120.13 | 199.64 |
+
+## Streaming counts and short tags
+
+This round compares four builds on arm64 macOS using Rust 1.97.0,
+default features and thin LTO. The ten-field build predates continuation.
+The [resumable parser](#resuming-wide-start-tags) immediately precedes
+this change. The original revision is `eaa832b3e`.
+
+### Where the work went
+
+Neither the one-attribute flat fixture nor the namespace fixture reaches
+the eleventh field. In the resumable build the ARM64 code after
+`Tag::scan` moved the table twice in each tree builder and three times
+in Reader. The scanner now checks limits before returning the final
+`PlainToken` directly. Reader borrows that result in place. Prefixed
+elements with no fields and an immediate close also skip the table.
+Both `Tag` and `PlainToken` remain 88 bytes. The release driver's
+`__TEXT` segment remains 1,507,328 bytes.
+
+The tokenizer already visits each closing quote. It now preserves the
+number of closed pairs on whole-token adoption and across chunk splits.
+A counted window can use the complete token's boundary and reserve up
+to 128 attributes. A malformed suffix still goes through the grammar,
+even if it has no quotes. Ordinary input slices still need a delimiter
+search when the inline table fills.
+
+The following counts come from separately instrumented copies of both
+builds. They measure calls to the suffix search with 8 KiB chunks.
+
+| Input | Buffered before | Buffered after | Push before | Push after |
+|---|---:|---:|---:|---:|
+| Eleven variable-length fields | 1,489 | 0 | 1,491 | 1,443 |
+| 128 fields with alternating quotes | 128 | 0 | 173 | 123 |
+
+With 1, 7 and 64 byte chunks, the new build made zero suffix searches
+on both inputs in both modes. Across five files, four chunk sizes and
+two APIs, bytes copied to the token buffer, bytes entering stream
+validation and start-tag scan attempts were unchanged. This change
+eliminates repeated boundary work on already complete tokens. Push can
+still try a short window before finishing a split token.
+
+The two builds agreed on 18,495 differential inputs. The pinned libxml2
+replay and structure checks reported zero disagreements and all 9,810
+required XML conformance pairs passed. All 115 allocation comparisons
+matched in both request count and peak requested bytes. In particular,
+buffered parsing of the alternating 128-field file still made 139
+requests with a peak of 23,354 bytes. A prior boundary-only trial
+needed 651 requests. Four production files added 136 lines and removed
+67. The three internal test files grew by 48 lines net.
+
+### Trial selection
+
+Returning the token directly and borrowing it in Reader both helped
+flat input. Dropping the short-list duplicate filter slowed the eight
+qualified attribute control by 32–34%. Moving value scanning out of
+line made the 128-field DOM control about 5% slower than the ten-field
+build, giving up a double-digit improvement. Both trials were rejected.
+Skipping an empty count update reduced a slowdown on deep buffered
+input from 11.2% to 4.8% in the four-round selection run.
+
+### Eight-round comparison
+
+All four builds rotated through every process position twice. The byte
+timings include destruction and streaming event consumption, excluding
+traversal of a completed tree. Push and buffered input use 8 KiB chunks.
+The table compares median elapsed time with the resumable parser.
+Negative means faster. Of 85 medians, **59 fell and 26 rose**. Forty
+fell by more than 1% and fourteen rose by more than 1%. Against the
+ten-field build 54 improved. Against the original revision 81 improved,
+including 24 of 25 real-file results.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -0.66% | -0.84% | -2.72% | +1.70% | -1.27% |
+| flat | -8.32% | -6.26% | -11.58% | -5.97% | +1.26% |
+| text | -0.83% | -0.01% | +0.01% | -0.63% | +0.27% |
+| mixed | +3.13% | +3.03% | -2.04% | +3.06% | +0.95% |
+| normalized | -5.21% | -3.53% | -5.62% | -1.31% | +0.63% |
+| unicode | -6.02% | -3.26% | -1.80% | -1.61% | -0.53% |
+| attributes | -3.15% | +0.49% | -0.68% | -0.97% | -1.25% |
+| namespaces | -13.58% | -8.85% | -10.34% | -7.33% | -3.36% |
+| deep | +1.22% | +0.37% | -0.66% | -0.12% | +1.80% |
+| dtd | -1.77% | -1.13% | -1.25% | +1.19% | +1.61% |
+| dtd-refs | -0.64% | -1.27% | +0.50% | +0.77% | +0.07% |
+| dtd-nested | -2.12% | -0.17% | -0.39% | -0.62% | +0.14% |
+| index | -2.46% | -2.84% | -4.30% | -0.18% | +3.16% |
+| parser_8c | -0.80% | -1.41% | -2.09% | +0.90% | +2.08% |
+| comps_0 | -1.76% | +2.74% | -2.09% | +1.90% | +0.93% |
+| docbook | -3.24% | -2.64% | -1.37% | -0.70% | -0.30% |
+| apache_pb | -7.90% | -2.94% | -1.26% | +2.07% | -0.55% |
+
+A separate six-round comparison used 1, 7, 64 and 8,192 byte chunks
+on 128 fields with alternating quotes per element. Buffered time fell 6.6%, 10.1%,
+13.2% and 11.3% respectively against the resumable parser. Push time
+fell 5.6%, 6.7%, 11.7% and 6.2%. Every pair favored the new parser.
+
+### Rechecking the tradeoffs
+
+Twelve additional rounds with double the inner iterations gave the
+following changes. The first three rows won all twelve pairs against
+both baselines. Paired results include outliers, so the medians and
+individual wins are more informative than any single run.
+
+| Input | Versus resumable | Versus ten-field |
+|---|---:|---:|
+| Flat Reader | -10.57% | -8.18% |
+| Flat borrowed DOM | -9.90% | -6.58% |
+| Owned namespaces | -9.33% | -0.95% |
+| Buffered alternating 128 | -13.29% | -3.76% |
+| Push alternating 128 | -7.24% | -2.54% |
+| Buffered variable 11 | -2.76% | -19.45% |
+| Borrowed DocBook | -5.25% | -5.32% |
+| Mixed borrowed DOM | +3.03% | -0.19% |
+| Mixed owned DOM | +2.47% | -0.74% |
+| Mixed push | +2.81% | +3.60% |
+| Mixed buffered | +0.87% | +2.41% |
+| Flat buffered | +1.28% | +2.17% |
+
+Buffered variable 11 had risen 3.0% in the shorter run. The direction
+reversed in ten of twelve new pairs. The edited XPath `self::a` query
+still took 61.86 ns, compared with 62.71 ns in the resumable build and
+57.17 ns in the ten-field build. No XPath source changed.
+
+An eight-round recheck of additional losses found higher buffered times
+for deep input (+4.85%) and the Doxygen index (+3.64%) against the
+resumable build in every pair. Against the original revision, the long
+text losses reversed, while mixed push (+1.56%) and buffered comps_0
+(+0.48%) remained slower. Both mixed content and buffered delivery
+need further work.
+
+On validated UTF-8 input the geometric mean of the per-file ratios
+was **1.88× pugixml's time** over five real files and **1.45× RapidXML's
+time** over four matching real files. The [peer settings](#current-c-comparison)
+include C++ copies and disposal. RapidXML's DocBook result differs
+at a carriage return. Validation and namespace semantics differ across
+the three libraries.
+
+## Resuming wide start tags
+
+The previous [ten-field parser](#start-tags-across-the-eight-field-boundary)
+discarded its table at the eleventh field. This version keeps the table
+and resumes in the general grammar at the end of the tenth value. The
+remaining delimiter search starts in the suffix. The parser still needs
+a complete token before staging any attributes. An incomplete window,
+a wide DTD tag or a spelling the prefix scanner cannot recognize still
+uses the established fallback.
+
+### What changed in the parser
+
+`Fields::Complete` carries an exact count. `Fields::Continue` carries
+only a bounded reservation hint. Consider ten valid fields followed by
+` broken/>`. There are no more quote pairs, yet the suffix must be read
+to diagnose the missing equals sign. A late namespace declaration can
+also bind an earlier field. The parser stages fields in their destination
+in source order, then resolves the element and the current slice of
+attributes together. No event is delivered in between.
+
+For 9–64 unprefixed, ordinary fields, distinct bits in a name filter
+prove that a table lookup is unnecessary. Each bit mixes the last byte
+with 17 times the byte length. A prefix, `xmlns` or a collision sends
+the list through full resolution. In particular, `a` and `xR` share a
+bit. The tests check both a valid collision and a real duplicate.
+
+The prefix table and temporary token stayed at 60 and 88 bytes
+respectively. The arm64 release driver's Mach-O `__TEXT` segment grew
+from 1,474,560 to 1,507,328 bytes. Three production files added 186 lines
+and removed 77. The total under `src/` is 367 lines below `eaa832b3e`.
+The two internal test files grew by 45 lines net.
+
+### Space and correctness checks
+
+Of 105 allocation comparisons, 12 used fewer allocations, none used
+more, and 20 had a lower peak. The borrowed DOM saved one allocation
+and 880 peak bytes on eleven fields. On the standard 128-field input
+it saved one allocation and 10,240 peak bytes. Owned SVG needed three
+fewer allocations and 720 more peak bytes, the only peak increase.
+
+All 9,360 existing comparisons, 5,616 field and Unicode cases and 3,519
+additional continuation cases matched the previous build. The latter
+compare Reader, both tree owners, push and buffered input on each case.
+They cover quota errors, malformed and truncated suffixes, late namespace
+declarations, DTD defaults, recovery and splits around UTF-8 boundaries.
+The pinned libxml2 replay and structural checks had zero disagreements.
+All 9,810 required XML conformance pairs passed.
+
+### The ten-to-eleven transition
+
+These UTF-8 inputs have exactly 15,840 child attributes in 403,943 bytes.
+Changing the number of fields changes the number of elements. Shorter
+markup is offset with longer values, each 18 or 19 bytes. Alternating
+quotes changes only the delimiters. Qualified names replace an underscore
+with a colon and use the binding on the root. Values below are median
+build and disposal times in µs over all 24 execution orders.
+
+| Fields per element | Previous | Resumed | pugixml | RapidXML |
+|---|---:|---:|---:|---:|
+| Single 8 | 428.0 | 437.1 | 206.0 | 295.2 |
+| Single 9 | 421.0 | 428.7 | 204.0 | 291.8 |
+| Single 10 | 413.4 | 421.9 | 202.8 | 288.4 |
+| Single 11 | 731.1 | 426.4 | 201.9 | 286.1 |
+| Alternating 8 | 425.1 | 438.7 | 216.3 | 288.3 |
+| Alternating 9 | 420.6 | 430.9 | 213.5 | 284.4 |
+| Alternating 10 | 412.9 | 422.7 | 211.8 | 281.3 |
+| Alternating 11 | 998.5 | 427.3 | 210.5 | 279.0 |
+| Qualified 8 | 601.1 | 612.4 | 206.2 | 294.6 |
+| Qualified 9 | 647.2 | 651.5 | 207.4 | 293.5 |
+| Qualified 10 | 627.5 | 631.7 | 202.6 | 287.6 |
+| Qualified 11 | 915.5 | 648.3 | 201.1 | 286.0 |
+
+With single quotes, the cost of moving from ten to eleven fields fell
+from **76.8% to 1.1%**. With alternating quotes it fell from **141.8%
+to 1.1%**. With qualified names it fell from **45.9% to 2.6%**.
+At eleven fields the parser saved 41.7%, 57.2% and 29.2% respectively.
+Part of the smaller jump comes from a slower ten-field result, up 2.0%,
+2.4% and 0.7%. On the same inputs at eleven fields, the other two parsers
+still take less time.
+
+A separate ten-pair byte test varied value lengths and held total field
+count near 16,384. At eleven fields DOM time fell 43.6%, owned DOM
+35.7%, Reader 15.2%, push 17.4% and buffered input 17.8%. The DOM
+improvement persisted at 16, 32, 64, 128 and 129 fields (36.6%, 18.4%,
+14.4%, 11.5% and 8.9%). An additional eighteen pairs put the eleven-field
+gain at 42.8%, but nine and ten fields lost 2.3% and 4.0%.
+
+### Incremental and cumulative results
+
+The following changes are relative to the preceding ten-field parser,
+using Rust 1.97.0 default features and thin LTO on arm64 macOS.
+Twelve alternating pairs include disposal and event consumption and
+exclude traversal of the finished tree. Push and buffered use 8 KiB
+chunks. Negative is faster. **32 of 85 medians fell and 53 rose** before
+rounding. Fourteen fell by more than 1% and twenty rose by more than 1%.
+The standard attribute fixture has 128 fields.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -0.3% | +0.2% | +1.3% | +0.4% | +0.6% |
+| flat | +3.0% | +1.9% | +3.6% | +0.4% | -0.4% |
+| text | -0.2% | +0.6% | +0.0% | -1.3% | +0.7% |
+| mixed | -2.5% | -3.3% | -0.2% | -0.4% | +1.6% |
+| normalized | +1.9% | +0.8% | +0.1% | +1.1% | -0.3% |
+| unicode | +1.6% | +0.6% | +0.4% | +1.0% | +0.7% |
+| attributes | -12.1% | -5.2% | -3.3% | -4.3% | -6.3% |
+| namespaces | +1.7% | +8.1% | -1.7% | -0.9% | +1.9% |
+| deep | -2.5% | +0.9% | -0.3% | -0.8% | +0.1% |
+| dtd | -0.3% | -0.6% | -2.4% | +2.4% | +0.9% |
+| dtd-refs | -1.7% | +0.0% | +0.3% | +0.3% | +1.5% |
+| dtd-nested | -0.6% | +2.0% | +0.3% | -0.4% | +1.5% |
+| index | +0.2% | +0.1% | +0.7% | -0.1% | -0.1% |
+| parser_8c | -0.6% | -1.9% | +0.6% | +0.8% | +0.5% |
+| comps_0 | -1.7% | +0.8% | +0.2% | -0.1% | +0.5% |
+| docbook | +1.1% | +0.7% | +1.3% | +0.3% | +0.5% |
+| apache_pb | +1.9% | +2.6% | +0.2% | -0.7% | +0.0% |
+
+A recheck used the original, previous and current builds in all six orders
+twice. Owned namespaces (+9.4%), flat Reader (+4.0%) and flat DOM (+3.3%)
+lost every pair in both runs. Borrowed mixed content improved 2.4% in
+the recheck. The edited XPath `self::a` query rose from 58.1 to 62.9 ns
+in four pairs and from 57.1 to 62.8 ns in twelve more. No XPath source
+changed. The cause of this sensitivity to unrelated changes is unresolved.
+
+Compared with `eaa832b3e`, **81 of 85 medians improved** over six
+alternating pairs, including all 25 real-file and API combinations.
+Borrowed DocBook took 43.2% less time, mixed borrowed DOM 11.8% less,
+mixed owned DOM 31.5% less and flat Reader 4.1% less. The four losses
+were Reader, push and buffered long text and buffered DTD references.
+In eighteen extra pairs these changed by +0.69%, −0.20%, +0.33% and
++1.06% respectively. Each won 8–10 of 18 pairs. There is no consistent
+winner on these four cases.
+
+### Why keep the suffix scan for buffered input?
+
+An additional 128-field fixture alternates single and double quotes.
+Borrowed DOM time fell 10.4%, owned DOM 5.4% and Reader 2.5%, while
+push rose 4.5% and buffered input rose 10.1%. On a complete token
+the scanner rediscovers the closing delimiter to count quoted values.
+With both quote styles present it has to follow individual pairs.
+
+Two trials passed the known boundary through a runtime argument or a
+constant parameter. In twelve rotated rounds they brought the buffered
+change from +11.3% to −2.1% and −1.5% respectively, and push from +3.1%
+to −2.9% for both. But they reserved space for only ten attributes.
+Buffered allocations rose from 139 to 651 and peak requested bytes from
+23,354 to 25,914 on that file. At eleven fields allocations rose from
+1,500 to 2,989. Push recycled the storage and its counts stayed flat.
+On the standard attribute fixture the buffered saving shrank from 5.9%
+to 3.1%. Both trials were rejected.
+
+Three other trials changed how the prefix reached the general parser.
+Moving the tag reader out of line, specializing the continuation and
+using an optional hint still cost 14.4%, 10.4% and 11.0% on owned
+namespaces and 4.5%, 3.1% and 3.2% on flat Reader against the previous
+build. These trials do not establish the cause of the short-tag losses.
+
+### UTF-8 peer timings for the continuation build
+
+On the five real files yaxml took **1.95× pugixml's time**. On the four
+matching RapidXML files yaxml took **1.50× RapidXML's time**. These are
+geometric means of the per-file median time ratios. Construction alone
+gave 1.88× and 1.44×. The results use the [same peer configuration](#current-c-comparison)
+as the preceding round, including the C++ input copies. They measure
+different validation and namespace semantics. RapidXML still returned
+a different character for DocBook and normalized XML, so these cells
+are excluded. The timings include disposal and omit traversal.
+
+| UTF-8 input | yaxml (µs) | pugixml 1.16 (µs) | RapidXML (µs) |
+|---|---:|---:|---:|
+| Doxygen index | 1,613 | 764 | 1,036 |
+| Doxygen parser | 835 | 390 | 530 |
+| comps_0 | 1,260 | 649 | 779 |
+| DocBook | 581 | 307 | — |
+| Apache SVG | 215 | 125 | 168 |
+| Wide attributes | 379 | 147 | 286 |
+| Namespaces | 690 | 140 | 271 |
+| Long text | 55 | 119 | 196 |
+
+Compare builds using the paired timings above. Independent runs of the
+peers vary enough to move the ratios even when yaxml's elapsed time falls.
+
+## Start tags across the eight-field boundary
+
+This round begins after the [qualified-name and attribute changes](#qualified-names-wide-tags-and-dtd-references).
+The four source files remove 76 lines and add 60. The three test files
+add 42 lines net. That leaves the
+library 476 lines smaller than `eaa832b3e`. The release driver's
+`__TEXT` segment remains 1,474,560 bytes on arm64 macOS.
+
+### What caused the discontinuity
+
+Previously, a ninth attribute discarded eight scanned fields. The
+general tokenizer then searched their quote pairs one at a time before
+trying its bulk count. The general parser built a separate attribute
+list and switched duplicate checks from the small filter to hashing.
+Meanwhile, on the eight-field side, the filter tested only length. Names
+such as `a0` through `a7` sent every field after the first into a linear
+comparison with earlier fields.
+
+In separate short screens, moving quote counting to the beginning saved
+23% on the nine-field DOM case. Mixing the last byte into the length
+filter saved 35% on eight fields. Replaying only the suffix after eight
+cut nine-field time in half but raised variable-length 128-field time by 26%.
+A bounded replay still raised time by 16% on seventeen. These trials
+overlap and their gains cannot be added.
+
+The selected layout retains three 16-bit offsets per field, for the
+name, equals sign and closing quote. Ten fields fit the same grammar
+regardless of namespace or normalization work. Both masks cover all ten
+positions. The table has 60 bytes of offsets. The temporary token grows from 72 to 88 bytes on this target. This
+change adds no storage to a retained node or attribute.
+
+Why stop at ten? In a six-run screen of the same code at four capacities,
+twelve raised owned mixed content and flat Reader time by 6% each. A
+compact 72-byte version that reconstructed the name start lost 5% on
+flat DOM and 7% on SVG, confirmed in a three-way recheck. Packing
+sixteen fields into byte lengths made a single 256-byte value 89%
+slower and a 256-byte name 153% slower. Full offsets keep the
+same window limit for names, separators and values.
+
+A block scanner for mixed quotes saved 26% on short one-byte values
+but lost 68% on 126-byte values in the initial trial. The general
+tokenizer keeps its matching-quote scan for mixed or ambiguous inputs.
+The contiguous grammar accepts both quote styles independently.
+
+### Allocation and behavior checks
+
+Across 45 existing and 60 additional allocation cases, five reduced
+allocation counts, ten reduced peak requested bytes and none
+increased either metric. On the nine-field fixture the borrowing DOM
+went from seven allocations to six and the peak fell by 720 bytes.
+Reader allocation counts were unchanged. Two differential runs against
+the preceding release build matched 9,360 existing and 5,616 additional
+observations. They include Unicode and OLD10, recovery, long names and
+separator runs, duplicate diagnostics, quoted delimiters and byte limits.
+
+### Holding field count and byte length constant
+
+The variable-length sweep from the previous round holds the total
+attribute count near 16,384. It varies element count, attribute names,
+value lengths and file size. A second sweep uses exactly 15,840 child
+attributes in 403,943 bytes for each input. Removing an empty element
+frees four bytes, distributed across the first values, so values are
+18 or 19 bytes. One root binding appears in every file. Alternating
+quotes changes only the delimiters. Qualified names replace the
+underscore in each name with a colon and use the root binding.
+
+Each number is median µs to build and dispose of a UTF-8 tree
+over all 24 execution orders. The same peer settings and result checks
+apply as in the [C++ comparison](#current-c-comparison).
+
+| Quote style or name, fields | Previous | Current | pugixml | RapidXML |
+|---|---:|---:|---:|---:|
+| Single 8 | 669 | 434 | 207 | 306 |
+| Single 9 | 1023 | 430 | 206 | 294 |
+| Single 10 | 960 | 422 | 210 | 292 |
+| Single 11 | 898 | 748 | 203 | 288 |
+| Alternating 8 | 682 | 436 | 222 | 302 |
+| Alternating 9 | 1035 | 440 | 220 | 298 |
+| Alternating 10 | 996 | 430 | 218 | 291 |
+| Alternating 11 | 987 | 1030 | 216 | 283 |
+| Qualified 8 | 880 | 625 | 212 | 311 |
+| Qualified 9 | 1213 | 661 | 206 | 302 |
+| Qualified 10 | 1126 | 632 | 210 | 291 |
+| Qualified 11 | 1069 | 929 | 203 | 297 |
+
+With uniform quotes, nine fields previously cost 53% more than eight.
+They now cost 0.8% less. At nine fields, total time fell 58% with one
+quote style, 57% with alternating quotes and 45% with qualified names.
+The discontinuity **moved to eleven**. Time there rose 77% over ten
+with uniform quotes and 140% with alternating quotes. At eleven,
+alternating quotes also lost 4.4% to the preceding build. The C++
+parsers show no similar discontinuity. This identifies a cost in our
+speculative scan and restart strategy. A larger table cannot remove it.
+
+On the original variable-length UTF-8 fixtures, eight and nine fields
+went from 639 and 1,009 µs to 410 and 400 µs. In a separate ten-pair
+byte run, nine-field time fell 57.8% for DOM, 51.7% for owned DOM,
+27.5% for Reader, 27.9% for push and 28.0% for buffered input. At 128
+fields the borrowed DOM changed by less than 1% with both uniform
+and alternating quotes.
+
+Eighteen extra pairs confirmed a separate loss on tags with a single
+long value. The borrowed DOM took 4.4% more time for 255 bytes, 4.5%
+more for 256 and 7.2% more for 4,096. A 256-byte separator changed
+by −0.6%. Alternating quotes on sixteen fields cost 3.3% more. These
+are incremental changes from the previous build.
+
+### Incremental change on byte inputs
+
+The table compares the ten-field build with the immediately preceding
+eight-field build on arm64 macOS. Both use Rust 1.97.0, default features,
+thin LTO, the same fixtures and identical drivers. Twelve alternating
+pairs include disposal and event consumption, and exclude DOM traversal.
+Push and buffered input use 8 KiB chunks. Negative is faster.
+
+**36 of 85 medians fell and 49 rose** before rounding. Of these,
+18 fell by more than 1% and 25 rose by more than 1%. The standard
+attribute fixture has 128 fields. The nine-field gains are separate.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | +2.0% | +1.2% | +2.6% | +0.3% | +0.2% |
+| flat | +0.2% | +0.6% | +3.4% | +0.9% | +1.0% |
+| text | +0.8% | -1.3% | +0.1% | +0.7% | -0.0% |
+| mixed | -0.4% | +1.3% | +1.8% | -2.3% | -0.2% |
+| normalized | -0.8% | +0.2% | +0.4% | -0.0% | +3.2% |
+| unicode | -2.1% | -3.0% | -0.5% | -2.1% | -1.0% |
+| attributes | -5.0% | -3.7% | -2.1% | -1.3% | +0.1% |
+| namespaces | -0.6% | -5.6% | +1.3% | +0.6% | -0.6% |
+| deep | +0.6% | +0.9% | +0.7% | -1.7% | -0.7% |
+| dtd | -1.0% | +1.0% | +2.5% | -0.4% | +2.2% |
+| dtd-refs | +2.4% | +0.8% | +4.1% | +1.6% | -0.4% |
+| dtd-nested | -0.7% | -0.4% | +1.1% | -0.6% | -0.0% |
+| index | +2.3% | +0.6% | -2.1% | +2.1% | -1.4% |
+| parser_8c | +0.6% | +2.4% | -3.3% | -1.8% | +0.9% |
+| comps_0 | +2.7% | -1.2% | +0.3% | -0.1% | +1.8% |
+| docbook | +0.3% | +0.7% | +2.0% | +1.4% | +1.2% |
+| apache_pb | +0.5% | +3.2% | -0.6% | +1.1% | -4.9% |
+
+A second run rotated the original, preceding and current builds through
+all six orders twice. Relative to the preceding build, the Unicode
+improvements held for both trees (−3.9%, −3.2%). Owned namespaces won
+24 of 24 pairs across the two runs. In the second run **flat Reader
+rose 4.0%, Reader DTD references 2.2% and buffered normalized input
+3.0%**. Each lost all twelve pairs. The Doxygen index and comps_0
+also took 1.6% and 1.9% longer on the borrowed DOM. A separate six-pair
+chunk check found flat push up 3.2% at 8 KiB and 0.1% at one byte.
+These workloads need a follow-up. The larger token is a candidate
+explanation, but the capacity screens do not show a consistent
+relationship between token size and elapsed time.
+
+### Full redesign and repeat checks
+
+Against `eaa832b3e`, six alternating pairs showed **81 of 85 byte
+medians lower**, including all 25 real-file results. Borrowed DocBook
+fell 43.9%, borrowed mixed content 7.9%, owned mixed content 32.0%
+and flat Reader 8.0%. The three-build recheck found 43.2%, 10.1%,
+29.5% and 7.1% respectively. The four increases were all long text.
+In eighteen extra pairs the changes for owned DOM, Reader, push and
+buffered input were −0.78%, −0.08%, +0.06% and +0.13%. Reader DTD
+references won all eighteen pairs against the original.
+
+The separate edited `self::a` regression from the preceding round
+reversed, from 66.0 to 58.8 ns in four pairs and 62.7 to 56.8 ns
+in twelve more. Every pair in the longer run improved. The XPath
+source did not change. Treat this result as sensitive to the build.
+
+### Current C++ comparison
+
+With a UTF-8 string, yaxml took **1.93× pugixml's time** on five real
+documents and **1.41× RapidXML's time** on the four matching files.
+These are geometric means of per-file median time ratios. Counting
+only construction gives 1.85× and 1.35×. Even free destruction would
+leave most of the gap.
+
+| UTF-8 input | yaxml (µs) | pugixml 1.16 (µs) | RapidXML (µs) |
+|---|---:|---:|---:|
+| Doxygen index | 1,673 | 808 | 1,138 |
+| Doxygen parser | 856 | 405 | 592 |
+| comps_0 | 1,321 | 673 | 875 |
+| DocBook | 585 | 314 | — |
+| Apache SVG | 216 | 127 | 176 |
+| Long text | 56 | 126 | 201 |
+| Namespaces | 691 | 143 | 276 |
+| Same length with prefixes and declarations replaced | 393 | 140 | 277 |
+
+The table includes construction and disposal. Each engine runs twelve
+times with all six orders repeated twice. The C++ calls include a
+mutable copy. pugixml uses `parse_full | parse_ws_pcdata`, and Boost
+1.90's RapidXML uses `parse_full | parse_no_element_values`. The check
+covers lexical names, ordered attributes, nesting and coalesced text.
+It omits comments, processing instructions and the prolog. RapidXML
+retained CR on DocBook and normalized XML. Neither enters a matched
+ratio. The C++ parsers also accept some duplicates and invalid
+characters that yaxml rejects. The prefix control shows the cost of
+the qualified path in this workload. It cannot isolate URI lookup
+from the other work triggered by a qualified name.
+
+## Qualified names, wide tags and DTD references
+
+This round starts from the [parser experiments](#parser-experiments).
+The three production files add 110 lines and remove 120, bringing the
+net reduction under `src/` to 460 lines from `eaa832b3e`. The release
+driver's Mach-O `__TEXT` segment grew from 1,458,176 to 1,474,560 bytes.
+Heap allocation counts and peak requested bytes matched the previous
+build in all 45 measured cases. A 9,360-case differential run matched
+Reader events, origins, positions, tree observations, errors and limits.
+
+### Byte input compared with the previous parser
+
+Twelve alternating pairs on arm64 macOS use identical drivers, fixtures,
+Rust 1.97.0 default features and thin LTO. Values are median elapsed time
+changes, including disposal, excluding tree traversal and including
+event consumption. Push and buffered input use 8 KiB chunks. Negative is
+faster. All observations matched. **67 of 85 medians fell.** Wide
+attributes won 60 of 60 pairs. DTD references won 48 of 48 across the
+two trees, Reader and push. Buffered DTD references and namespaces
+changed by less than 1% in both this run and the three-build recheck.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -0.4% | -1.0% | -1.4% | -1.1% | -0.1% |
+| flat | +0.6% | -3.2% | -3.9% | -3.7% | -0.1% |
+| text | -0.1% | +0.0% | -0.2% | -0.2% | -0.0% |
+| mixed | -1.0% | -3.4% | +0.3% | -0.5% | -0.8% |
+| normalized | +0.6% | -0.2% | -2.1% | -1.9% | +0.0% |
+| unicode | +2.5% | +1.4% | -0.7% | -0.3% | +0.1% |
+| attributes | -36.8% | -29.6% | -17.5% | -16.0% | -14.4% |
+| namespaces | -2.3% | -3.2% | -6.0% | -1.4% | +0.0% |
+| deep | -3.4% | -6.0% | +0.3% | -1.8% | +1.8% |
+| dtd | -2.8% | -0.6% | -1.2% | -1.9% | -0.8% |
+| dtd-refs | -18.9% | -19.4% | -13.5% | -13.2% | -0.5% |
+| dtd-nested | -1.4% | -2.4% | -2.0% | -2.5% | -1.7% |
+| index | +0.8% | -0.8% | -2.7% | -0.7% | +1.0% |
+| parser_8c | -0.8% | -0.1% | -4.2% | -2.0% | +0.7% |
+| comps_0 | +1.8% | -0.3% | -1.8% | -1.4% | -0.1% |
+| docbook | +1.1% | -2.0% | -0.1% | -0.4% | +0.7% |
+| apache_pb | -0.6% | -0.2% | -1.0% | -0.0% | +0.5% |
+
+The recheck used all six execution orders of original, previous and final
+twice. Relative to the previous parser, Unicode DOM took 2.64% longer
+and owned Unicode 2.62% longer. They still beat the original by 29.27%
+and 24.85%. DOM on comps_0 and DocBook took 0.86% and 0.66% longer
+than the previous build in the recheck. In a separate six-pair chunk
+check, flat one-byte push and buffered time fell 1.5% and 2.1%.
+Mixed seven-byte chunks fell 0.5% and 1.7% respectively.
+
+### Full redesign against eaa832b3e
+
+In six alternating pairs **82 of 85 medians improved**, including all 25
+real document and API combinations. DOM DocBook took 42.3% less time,
+mixed DOM 8.1% less, mixed owned DOM 31.5% less and flat Reader 9.8%
+less. The three-build recheck put DOM DocBook at −43.7%, mixed DOM at
+−10.6% and flat Reader at −9.7%. The table includes all three losses
+in the six-pair run and two previously sensitive cases.
+
+| Input | Six pairs | Eighteen extra pairs | Wins in extra pairs |
+|---|---:|---:|---:|
+| Reader DTD references | −12.7% | −12.3% | 18/18 |
+| Owned tiny | −4.4% | −3.8% | 17/18 |
+| Reader long text | +0.1% | −0.2% | 10/18 |
+| Push mixed | +1.2% | −1.0% | 13/18 |
+| Buffered long text | +0.5% | +0.4% | 9/18 |
+
+The separate tree driver also exposed a repeatable loss **against the
+preceding build**. Evaluating `self::a` on the edited tree rose from
+57.7 to 64.7 ns in four pairs and 57.2 to 62.9 ns in twelve more.
+All twelve process medians moved in the same direction. The original
+revision took 33.8 µs. The parsed-tree query and the other twelve
+tree measurements were within 1% of the previous build in the longer
+run. No XPath code changed in this round. The cause is unresolved.
+
+### What changed
+
+The wide synthetic workload spends a large fraction of its time finding
+the end of a tag before reading the fields. In six rounds, changing just
+the tokenizer reduced DOM time by 35.4% on the standard
+128-attribute fixture and 31.3% on varied lengths. Alternating quote
+styles eliminated that gain. The tokenizer makes a single probe at the ninth
+opening quote. It can count the remaining pairs in bulk when one kind of
+quote occurs before the next `>` and the count is even. The scalar
+differential test covers both quotes, every replacement byte, 34 padding
+lengths and partial windows.
+
+A separate publication path for ordinary attributes performed well on
+some wide tags. It required a second way to construct attributes or
+an extra flag through the general grammar. The integrated version keeps
+one publication path. For 9–128 attributes it probes the duplicate table
+while resolving each name. Recording a collision and reporting it are
+distinct. Reporting immediately can reorder recovery diagnostics. The
+new Reader tests run on both sides of the sorting threshold.
+
+Resolving an element and an attribute separately cut namespace time in
+the first screen but increased flat owned time about 7% in two runs.
+Carrying an extra prefix length inside each field also slowed flat
+owned input and limited the fast grammar to 255-byte attribute names.
+The shared lookup returns the binding URI together with its identity.
+An absent binding needs a different diagnostic at each call site.
+
+For physical DTD text such as ` and &b;`, the previous scanner saw
+`&`, discarded its progress and sent the whole text run to the controller.
+The controller found the same boundary before consuming the reference.
+A complete ASCII name and semicolon, excluding predefined names, now
+prove the end of short text. The controller still owns expansion, limits
+and diagnostics. The isolated change cut Reader time on the reference
+fixture by 11.3% against the original in six rounds. A nested reference
+without the same physical text prefix showed no comparable gain.
+
+### UTF-8 trees against C++ parsers
+
+The same peer setup as in the [previous comparison](#c-comparison-after-the-parser-experiments)
+uses Rust 1.97.0 on arm64 macOS, pugixml 1.16 and Boost 1.90's RapidXML.
+Twelve runs per engine rotate all six orders twice. The C++ timings include
+the mutable input copy. The Rust parser takes `&str`. All totals include
+disposal. The preflight compares ordered lexical names, attributes, nesting
+and coalesced text. It omits comments, processing instructions and prolog.
+It does not establish equal namespace handling, validation or resource
+limits. RapidXML preserved CR where yaxml normalized it in DocBook and
+the normalization case. Those cells are excluded from ratios.
+
+| Input | yaxml µs | pugixml µs | RapidXML µs | yaxml / pugixml | yaxml / RapidXML |
+|---|---:|---:|---:|---:|---:|
+| index | 1643.12 | 800.78 | 1100.07 | 2.05× | 1.49× |
+| parser_8c | 835.78 | 396.92 | 542.57 | 2.11× | 1.54× |
+| comps_0 | 1325.66 | 682.81 | 830.83 | 1.94× | 1.60× |
+| docbook | 585.26 | 312.39 | — | 1.87× | Infinity× |
+| apache_pb | 217.47 | 127.70 | 170.47 | 1.70× | 1.28× |
+| flat | 286.88 | 133.54 | 183.86 | 2.15× | 1.56× |
+| mixed | 257.00 | 103.75 | 118.23 | 2.48× | 2.17× |
+| normalized | 740.35 | 224.92 | — | 3.29× | Infinity× |
+| namespaces | 691.41 | 142.66 | 276.62 | 4.85× | 2.50× |
+| unicode | 569.15 | 121.64 | 207.92 | 4.68× | 2.74× |
+| attributes | 473.04 | 148.85 | 290.14 | 3.18× | 1.63× |
+| text | 56.17 | 120.58 | 198.98 | 0.47× | 0.28× |
+| docbookLF | 544.76 | 263.20 | 337.05 | 2.07× | 1.62× |
+| unqualified | 405.44 | 146.37 | 277.65 | 2.77× | 1.46× |
+| literal | 355.21 | 119.58 | 172.70 | 2.97× | 2.06× |
+
+The geometric mean of the time ratios on the real files was 1.93×
+pugixml (five matches) and 1.47× RapidXML (four). The largest gain was
+on wide attributes, a synthetic workload. It moved from 4.96× to 3.18×
+pugixml and from 2.56× to 1.63× RapidXML across separate benchmark runs.
+On the qualified workload, replacing declarations and prefixes with
+ordinary names of equal length reduced yaxml time from 691 to 405 µs.
+Both C++ parsers moved less than 3%. The 286 µs difference covers
+declaration handling, scope changes, expanded-name checks and different
+scanner paths. It cannot be assigned entirely to the cost of a lookup.
+Even the unqualified case took 2.77× pugixml time.
+
+### Where the wide-tag gain stops
+
+A second UTF-8 run rotated both yaxml builds and both C++ engines
+through all 24 orders. The generated width sweep uses about 16,384
+attributes per file and changes the number of elements to fit. Varying
+values have lengths from 0 to 36 bytes. The two 128-field variable
+cases differ only in quote style. Times include disposal, in µs.
+
+| Input | Previous | Final | pugixml | RapidXML |
+|---|---:|---:|---:|---:|
+| Standard 128 | 715.77 | 452.64 | 147.21 | 283.22 |
+| Variable 8 | 636.54 | 631.09 | 201.80 | 351.72 |
+| Variable 9 | 1006.08 | 1004.11 | 199.18 | 341.85 |
+| Variable 16 | 890.81 | 770.91 | 201.27 | 324.22 |
+| Variable 64 | 785.86 | 531.80 | 202.24 | 328.10 |
+| Variable 128 | 757.93 | 499.11 | 200.61 | 323.20 |
+| Alternating 128 | 768.32 | 755.01 | 210.07 | 332.23 |
+| Variable 129 | 900.39 | 638.06 | 204.31 | 333.52 |
+| Qualified 64 | 1002.64 | 755.02 | 213.61 | 345.58 |
+| Namespace declarations | 695.74 | 671.55 | 138.87 | 267.55 |
+| Unqualified control | 402.24 | 389.86 | 139.44 | 273.47 |
+| Unicode | 541.94 | 558.40 | 117.53 | 206.90 |
+
+Nine fields still cost 59% more than eight at roughly constant total
+field count. That transition loses the small tag representation and
+changes duplicate handling. At 129 the sorted fallback replaces hashing.
+The quote count helps when there is enough uniform input beyond the
+eighth value. In ten byte-input pairs variable 128 fell 33.1% on DOM,
+14.3% on Reader, 26.7% on owned DOM, 13.3% on push and 10.6% on
+buffered. Alternating quotes changed DOM by +0.7% and Reader by −0.2%.
+The 3.5% namespace improvement in this four-engine run is close to the
+3.1% on its unqualified control. These results show little evidence
+that the extra cost specific to namespaces has been removed.
+
+## Parser experiments
+
+This round starts at the end of the first M6 follow-up, the
+424-line reduction described below. The production changes touch
+`parser.rs`, `parser/plain.rs` and `owned.rs`. They remove another 26
+lines in total. The arm64 macOS release parse driver's `__TEXT` segment
+fell from 1,490,944 to 1,458,176 bytes.
+
+### Full redesign against the original revision
+
+Six alternating pairs against `eaa832b3e` put **81 of 85 medians
+below the original**, including every real document on all five APIs.
+DocBook DOM fell 43.9%, mixed DOM 11.9% and flat Reader 6.7%. In a
+separate twelve-round comparison the same cases fell 44.2%, 10.6% and
+5.6%. These measurements use byte inputs and include destruction.
+
+| Cases rechecked against the original | Six pairs | Eighteen more pairs | Wins in the extra pairs |
+|---|---:|---:|---:|
+| Tiny owned | −1.8% | −2.9% | 15/18 |
+| Owned long text | +0.4% | −1.3% | 12/18 |
+| Push long text | +0.3% | +0.4% | 8/18 |
+| Buffered long text | +0.1% | −0.4% | 12/18 |
+| Reader with DTD references | +0.9% | +2.0% | 2/18 |
+
+Forcing either Reader boundary inline did not close the reference gap.
+Across eight rounds against the original, the integrated build took
+1.3% longer, inlining `read_session` took 3.0% longer and inlining
+`read_general` took 1.4% longer. Inlining the session did help both
+trees on DTD inputs. Neither variant improved flat Reader compared
+with the integrated build. The [next round](#qualified-names-wide-tags-and-dtd-references) resolved the Reader loss.
+
+### Byte input compared with the preceding build
+
+The same default features, Rust 1.97.0, thin LTO, fixtures and drivers
+were used for both builds. Twelve alternating pairs include disposal,
+exclude tree traversal and include consuming events in the stream APIs.
+All observations matched. Push and buffered input used 8 KiB chunks.
+Negative means less time. 62 of 85 medians fell. One very small change
+rounds to −0.0%. Across wide attributes, DocBook and Apache SVG, the
+five APIs won 173 of 180 pairs.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -3.8% | -2.6% | -2.7% | -1.0% | +1.3% |
+| flat | -3.9% | +1.8% | -2.1% | +2.2% | -0.2% |
+| text | -0.6% | -0.4% | +0.1% | -0.1% | +0.2% |
+| mixed | +2.5% | -10.6% | +1.7% | -0.2% | -0.5% |
+| normalized | +1.2% | -15.0% | -0.2% | +1.2% | -0.6% |
+| unicode | -15.3% | -12.7% | -1.2% | -0.8% | +0.2% |
+| attributes | -7.4% | -7.1% | -5.1% | -5.1% | -5.9% |
+| namespaces | -5.9% | +0.1% | -0.8% | -0.0% | +0.1% |
+| deep | -2.1% | -3.3% | -2.1% | +1.6% | -0.2% |
+| dtd | +3.1% | +3.1% | -0.5% | +0.2% | -0.5% |
+| dtd-refs | -0.6% | +0.5% | -0.9% | -0.1% | +1.0% |
+| dtd-nested | -0.3% | +1.0% | +1.3% | -0.3% | -0.4% |
+| index | -8.3% | -5.1% | -2.2% | -4.1% | -0.7% |
+| parser_8c | -4.3% | -0.4% | -3.3% | -1.2% | +0.2% |
+| comps_0 | -0.3% | +1.7% | -0.4% | -0.4% | +1.2% |
+| docbook | -19.9% | -13.3% | -3.9% | -2.7% | -0.5% |
+| apache_pb | -20.0% | -16.9% | -5.4% | -5.5% | -3.3% |
+
+The recheck used twelve rounds, rotating three builds through all six
+orderings twice. Against the previous build, DTD DOM lost 11 of 12
+rounds (+2.84%), normalized DOM lost 10 (+2.46%) and normalized push
+lost all 12 (+1.85%). Flat push was +1.76% and mixed DOM +0.97%,
+with mixed DOM winning half the rounds. Flat owned was +0.48%.
+The owned DTD and nested DTD medians were +1.49% and +2.61%.
+In six separate pairs, flat push with 64-byte chunks was +1.5% and
+lost every pair. At one byte it was −0.2% with four wins. Small changes
+and individual outliers on this shared machine warrant caution.
+
+### C++ comparison after the parser experiments
+
+Times below are median microseconds per document for construction and
+disposal together. Twelve processes per parser per file ran all six
+orderings twice. Each process warmed up once. File reads and output
+checks were outside the clock. The Rust driver used `Document::parse`
+on a UTF-8 string. Both C++ drivers included their input copy. The
+[earlier comparison](#comparison-with-other-parsers) describes the flags
+and the lexical projection. The projection omits processing instructions,
+comments and the prolog. Neither C++ parser resolves namespaces or
+performs all of yaxml's validation. Both accepted duplicate attributes,
+an unknown entity and a U+0001 character in separate checks.
+
+| Input | yaxml | pugixml 1.16 | Boost 1.90 RapidXML |
+|---|---:|---:|---:|
+| Doxygen index | 1,731 | 826 | 1,170 |
+| Doxygen parser | 897 | 397 | 602 |
+| comps_0 | 1,300 | 673 | 850 |
+| DocBook | 594 | 312 | mismatch |
+| Apache SVG | 222 | 128 | 170 |
+| Flat | 293 | 134 | 186 |
+| Mixed | 263 | 106 | 121 |
+| Normalized | 749 | 226 | mismatch |
+| Namespaces | 732 | 146 | 282 |
+| Unicode | 561 | 128 | 217 |
+| 128 attributes | 739 | 149 | 288 |
+| Long text | 56 | 118 | 196 |
+
+Across five real documents the geometric mean of yaxml time divided
+by pugixml time was **1.98×**. It was **1.45×** against RapidXML on
+four. RapidXML retained CR where normalized text required LF or a space,
+so DocBook and normalized XML were excluded from its ratios. Construction
+alone gave **1.89×** and **1.39×**. Disposal accounts for a small part
+of the gap.
+
+Replacing declarations and prefixes with equal-length ordinary names
+reduced yaxml time from 732 to 422 µs. Replacing normalization triggers
+with equal-length literal bytes took it from 749 to 334 µs. The same
+controls moved pugixml from 146 to 144 µs and 226 to 117 µs. The first
+comparison changes the semantics of the names. It estimates the work
+associated with qualification on this input, including its effect on
+scanner dispatch. It does not isolate a single lookup routine.
+
+### Which changes survived
+
+- Finding the first interesting byte directly in a 16-byte mask avoided
+  a second scalar scan of the matching block. In six screening rounds
+  the isolated change cut DocBook DOM time by 8%, the Doxygen index by
+  8.8% and Apache SVG by 17%. Flat DOM changed by +0.2%. Keeping one
+  generic loop for literal and deferred fields added 8.4% on flat DOM
+  and 7.3% on flat Reader. Moving a uniqueness proof into the scanner
+  still added 3.4% on flat Reader. Both experiments were dropped.
+- The parser keeps the namespace enum. Assigning each URI the stack slot
+  of its first live declaration removes reference counts. Both maps
+  are built together when needed. Skipping resolution of a matched tree
+  close before the first owned URI saved 12% on Unicode DOM in isolation.
+  A smaller integer identity and rewritten lookup lost 8.9% there.
+- Two lists of scratch keys became one for more than 128 attributes.
+  A counted tag can reserve up to 128 attributes, previously 64.
+  This can reserve more space up front for malformed XML.
+  One Reader pass over the 128-attribute fixture went from 257 allocator
+  calls to 129 at the same peak of 11,264 requested bytes.
+- Reusing temporary strings after copying into the owned tree cut
+  allocation and reallocation calls. The first version also slowed flat
+  owned XML by 14.8%. The integrated version checks the scanner's
+  normalization mask and keeps the recycling loop out of line. A
+  borrowed document can retain the strings for its public views.
+
+| Owned tree | Calls before | Calls after | Peak requested bytes before | After |
+|---|---:|---:|---:|---:|
+| Mixed | 2,065 | 20 | 3,091,248 | 3,091,408 |
+| Normalized | 8,222 | 34 | 3,416,536 | 3,416,692 |
+| Doxygen parser | 255 | 107 | 6,814,615 | 6,814,723 |
+| comps_0 | 62 | 39 | 16,461,840 | 16,462,198 |
+| Flat | 29 | 29 | 3,346,016 | 3,346,016 |
+
+These are separate single-parse allocation counts. The gains concern
+allocation frequency. Retaining scratch slightly raises the peak on
+some inputs. The same 9,360 generated inputs gave matching digests of
+Reader events, origins, positions, diagnostics and selected tree views
+before and after. Cases crossed the attribute and namespace thresholds
+under strict parsing, recovery, CDATA joining and four byte budgets.
+
+## Typed parser and tree changes
+
+The follow-up to M6 uses the same baseline `eaa832b3e`, arm64 macOS,
+Rust 1.97.0 and default features. The library and drivers were built
+before timing. Both builds used the same fixtures, flags, limits and
+release drivers with thin LTO. We ran 12 alternating process pairs per
+cell and required equal observations. The five real files also appear
+in the [peer comparison](#comparison-with-other-parsers).
+
+**All three priority cases won all 12 pairs and all 12 additional
+three-build rounds.** The first comparison uses matched byte inputs.
+The additional rounds rotate the original, M6 and final builds.
+
+| Case | Original | Current | Time change | Range across pairs | M6 vs original in recheck | Current vs original in recheck |
+|---|---:|---:|---:|---:|---:|---:|
+| DocBook DOM | 1,112 µs | 778 µs | −30.0% | −32.0 to −28.2% | +3.7% | −30.1% |
+| Mixed DOM | 329 µs | 289 µs | −12.2% | −19.1 to −5.1% | +2.7% | −10.7% |
+| Flat Reader | 772 µs | 735 µs | −4.7% | −6.9 to −3.3% | +3.3% | −6.0% |
+
+### Byte inputs after M6
+
+Time per document including disposal, relative to the original.
+Negative is faster. Tree traversal is timed separately. Streaming includes
+consuming and hashing each event. Push and buffered use 8 KiB chunks.
+Use the counts as a description of this run. Close outcomes can change sign.
+
+| Input | DOM | Owned DOM | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | -7.3% | +0.8% | -4.9% | -0.6% | -2.3% |
+| flat | -13.9% | -16.6% | -4.7% | -10.1% | -2.8% |
+| text | -2.1% | +0.0% | -0.1% | -0.7% | -0.2% |
+| mixed | -12.2% | -20.6% | -3.1% | -1.8% | -1.0% |
+| normalized | -16.4% | -13.7% | -5.9% | -12.8% | -5.7% |
+| unicode | -17.4% | -16.2% | -6.9% | -6.5% | -2.8% |
+| attributes | -0.1% | -2.2% | -0.2% | +0.5% | -0.6% |
+| namespaces | -7.0% | -14.9% | -1.2% | -2.8% | -0.9% |
+| deep | -20.3% | -33.9% | -16.4% | -12.3% | -8.5% |
+| dtd | -15.6% | -10.3% | -2.6% | -6.6% | -6.0% |
+| dtd-refs | -10.3% | -6.6% | +1.0% | -10.3% | -1.5% |
+| dtd-nested | -24.0% | -11.0% | -1.5% | -12.8% | -5.8% |
+| index | -11.0% | -15.8% | -5.4% | -3.8% | -4.6% |
+| parser_8c | -11.6% | -19.1% | -7.4% | -7.0% | -2.1% |
+| comps_0 | -13.5% | -31.2% | -8.2% | -6.8% | -4.7% |
+| docbook | -30.0% | -32.5% | -17.0% | -8.9% | -3.0% |
+| apache_pb | -2.6% | -8.1% | +0.1% | -1.4% | -1.5% |
+
+80 of 85 medians improved. In another 12 rounds, using all permutations
+of three builds twice, tiny owned documents lost 9 times (+2.27% at
+the median) and Reader on DTD references lost 10 times (+1.88%).
+Those two cells also lost 9 pairs each in the main run. The other three
+positive medians were inconclusive. Owned long text, Reader on Apache
+SVG and push on wide attributes came in at −1.95%, +0.32% and −0.53%
+on recheck. The tiny owned difference in the main run was about 4 ns.
+The DTD-reference change removes a copy but did not recover the last
+part of the Reader regression.
+
+Chunk size still matters. In six further pairs, 1-byte flat input was
+−5.0% buffered and +1.0% push. At 64 bytes it was −4.9% and −5.5%.
+With 7-byte mixed input, buffered was +0.7% and push +2.5%. All three
+slower chunk medians had individual pairs in both directions.
+The 12 XPath medians improved in four alternating pairs. Origin walks
+fell 45.0% on input nodes and 87.9% on replacement nodes.
+
+### What changed the result
+
+- In a ten-round isolation trial, forcing only the DOM text append into its
+  caller reduced mixed-content time from 335 to 309 µs and DocBook from
+  1,186 to 1,093 µs against M6. Moving only the outer reader call out of
+  line gave 340 and 1,179 µs. The literal control replaces `&amp;` with
+  five ordinary bytes. A gain there survives removing reference decoding.
+- The DocBook input has 9,141 CRLF pairs. For a plain token starting with
+  CRLF and requiring no other changes, its normalized value is the input
+  starting one byte later. Borrowing that suffix preserves the event span
+  and budget. In a separate run replacing all CRLFs with LF, the large
+  gain mostly disappeared. Across one parse of the original document,
+  the borrowed DOM requested 9,144 allocations or reallocations at M6 and
+  7 here. Owned DOM fell from 9,172 to 35 and Reader from 13,857 to 4,720.
+  The peak live requested bytes for borrowed DOM fell from 2,108,161 to
+  2,012,435. On flat and mixed inputs the allocation counts stayed equal.
+- Removing attributes from flat XML flipped the M6 Reader change from
+  slower to faster. The long-lived names in the stack now borrow a
+  source slice or record a single offset into a shared string. Retention
+  is selected by two zero-sized policies. On this build `nm -C` found
+  two implementations of `Events::tag` instead of 22. No frame has a
+  destructor. A change in symbol count alone cannot explain elapsed time.
+- Complete, unchanged DTD replacement text reuses the plain resolver.
+  Forcing all replacement tokens through the scanner for complete physical
+  tags made Reader slower on references. Keep the general replacement rules
+  for markup, changed values and diagnostics.
+- Schema compilation borrows facet values and caches fixed names.
+  The separate schema builder probe counted 6,411 → 3,851 allocation
+  calls for 256 defaulted attributes and 16,916 → 6,415 for 256 constrained
+  decimal types. Peak live requested bytes were unchanged at 329,052 for
+  the attributes and fell from 1,122,892 to 1,093,820 for decimals. These
+  numbers exclude validation and say nothing about elapsed time.
+- A tag with only unprefixed attributes used to run namespace logic
+  whenever a value needed normalization. Specialize the same field loop
+  on the scanner's mask. Element prefixes still resolve, and duplicate
+  attributes still fail after normalization. An isolated run with fixed
+  numeric radices alone left normalized owned input 2.3% slower than
+  the original. Adding this specialization made it 13.7% faster.
+- A physical reference entirely in the current window lends its spelling.
+  Coordinator and catalog references still use scratch. This reduced
+  push time on the reference-heavy case by a further four percentage
+  points in isolation, with smaller effects on Reader.
+
+On macOS the release driver's `__TEXT` segment went from 1,687,552
+bytes at M6 to 1,490,944. Whole-process retired instructions against
+the original fell 24.0% on DocBook DOM, 6.5% on mixed DOM and 4.0% on
+flat Reader. They also fell 0.6% on tiny owned input and 3.6% on Reader
+with DTD references, despite the timing losses. These separate counter
+runs include process setup, observation and disposal. Four paired
+peak RSS measurements on 250,000 empty elements and 50,000 references
+gave −0.2% and −4.1% for borrowed DOM, −7.6% and −7.3% for owned DOM.
+
+### Comparison with other parsers
+
+Five real documents are the two Doxygen files (`index`, `parser_8c`),
+`comps_0`, DocBook and the Apache SVG. The wider set adds nine synthetic
+fixtures. Each ratio is the geometric mean of **peer time divided by
+yaxml time** on matching inputs, with equal weight per file. Above one
+favors yaxml. The two input types use different drivers and observations.
+All runs include destruction and exclude disk I/O.
+
+| Operation | Peer | All matched | yaxml wins | Real files | yaxml wins |
+|---|---|---:|---:|---:|---:|
+| UTF-8 reader | quick-xml 0.42.0 NsReader | 1.509× | 13/14 | 1.890× | 5/5 |
+| UTF-8 borrowed tree | roxmltree 0.21.3 | 1.844× | 13/14 | 1.578× | 5/5 |
+| Byte reader | libxml2 2.15.4 | 2.242× | 14/14 | 2.198× | 5/5 |
+| Byte DOM | libxml2 2.15.4 | 3.214× | 14/14 | 3.329× | 5/5 |
+| UTF-8 tree | pugixml 1.16 | 0.364× | 1/14 | 0.455× | 0/5 |
+| UTF-8 tree | Boost 1.90 RapidXML | 0.579× | 1/12 | 0.655× | 0/4 |
+
+The [Rust driver](../harness/peers/src/main.rs) used `--str`, four
+processes and twelve measured batches per API per input per process.
+The reader loop resolves names, visits attributes and decodes values.
+It checks element and attribute counts, while the tree check compares
+expanded element names, ordinary attributes and concatenated text.
+The match is workload-specific. A tokenizer skipping attributes has a
+different cost. On long text quick-xml took 37.1 µs and yaxml 46.2 µs.
+On Unicode roxmltree took 621 µs and yaxml 683 µs. On DocBook the
+respective reader times were 1.430 ms and 0.789 ms, and tree times
+were 1.611 ms and 0.743 ms.
+
+The byte comparison uses the matched driver below with six alternating
+pairs, including event observations on both readers. Tree traversal and
+the result hash are checked separately from construction and drop.
+The C++ comparison uses Clang C++17 `-O3 -DNDEBUG` and six batches per
+file, with the input copy inside the timed loop. The Rust tree column
+for these ratios comes from the Rust driver. The C++ preflight checks
+ordered lexical element and attribute names, attribute values, nesting
+and coalesced text including CDATA. It ignores prolog, comments and PIs.
+[The pugixml loader](https://pugixml.org/docs/manual.html) used
+`parse_full | parse_ws_pcdata` and an explicit UTF-8 encoding.
+[Boost RapidXML](https://www.boost.org/doc/libs/latest/doc/html/property_tree/parsers.html)
+used `parse_full | parse_no_element_values` on a mutable copy. Its
+normalized text and DocBook projections differed, so both are excluded.
+The C++ parsers supply useful speed targets for tree construction. These
+checks establish neither namespace-resolution nor error-handling parity.
+
+## M1–M6 comparison
+
+M1–M6 against `eaa832b3e` on arm64 macOS, Rust 1.97.0, default features,
+release library and identical drivers. The [design plan](../detailed_design_and_plan.md)
+explains which experiments survived. XSD compares against M5 to separate
+the validator work. All percentages are changes in time per operation.
+Negative is faster. Alternating process order reduces drift. Small differences
+can still change sign, even on the same machine. A libxml2 differential
+was running during sampling. These measurements compare yaxml revisions.
+
+### Byte inputs
+
+Each cell compares medians over six alternating process pairs. Build
+`parse_bench` at each revision and run `parse_bench MODE FILE ITERATIONS 8192`
+with a trailing `dtd` on DTD fixtures. Compare every non-timing field including
+the hash. DOM columns include parsing and disposal. Streaming includes
+observation. The separate DOM walk clock is excluded. Use the
+[matched fixtures](#matched-dom-and-streaming-parsing) and
+[five real documents](#other-parsers-on-real-documents-2026-12-21-0cd0f87da).
+Iterations per batch were 10,000 for tiny, 350 for deep, 80 for text, three
+for DTDs, index, parser_8c and comps_0, and twelve for the remaining inputs.
+
+| Input | Borrowed | Owned | Reader | Push | Buffered |
+|---|---:|---:|---:|---:|---:|
+| tiny | +2.2% | -0.9% | +1.7% | +1.6% | +0.8% |
+| flat | +2.4% | -5.5% | +3.2% | -1.2% | +0.7% |
+| text | -1.6% | -0.4% | +0.6% | +0.3% | -0.5% |
+| mixed | +2.9% | -5.8% | -1.3% | -1.1% | +0.3% |
+| normalized | -3.3% | -1.4% | +0.0% | -1.7% | -0.1% |
+| unicode | -20.0% | -16.9% | -5.2% | -3.2% | -1.5% |
+| attributes | -1.1% | -0.6% | -0.3% | +0.4% | +4.2% |
+| namespaces | +0.4% | -1.8% | -0.3% | +0.5% | +1.3% |
+| deep | +1.9% | +1.2% | -0.1% | -3.1% | +0.3% |
+| dtd | -10.4% | -0.6% | +0.5% | +1.9% | -0.6% |
+| dtd-refs | -10.2% | -1.9% | +1.4% | +2.0% | -0.3% |
+| dtd-nested | -21.6% | -0.5% | +2.7% | +0.6% | -0.6% |
+| index | +0.3% | -3.7% | -0.5% | -1.2% | -1.6% |
+| parser_8c | -0.1% | -0.7% | +1.9% | -0.2% | +1.0% |
+| comps_0 | -0.2% | -17.1% | +0.0% | +1.0% | -0.1% |
+| docbook | +4.2% | -4.6% | -0.4% | -0.6% | -0.2% |
+| apache_pb | -0.2% | -0.9% | -0.1% | -0.9% | -1.2% |
+
+Of 85 cells, 53 medians fell, 30 rose and two rounded to zero change.
+The owned builder improved on 16 of 17 inputs. All five Unicode paths
+improved. A second run with twelve pairs confirmed the Unicode changes
+at -20.1% borrowed and -16.9% owned. The older mixed Reader loss of 3.8%
+fell to +0.2% in that run. Owned deep rose 2.1%.
+
+A separate recheck covered the 13 cases with an initial increase of at
+least 1.5%. Each used twelve rounds with every ordering of base, M5 and
+M6 twice. The following five still cost at least 1.5% more than the
+original. Both borrowed cases and the flat Reader lost every round.
+The other eight rechecks ranged from -0.4% to +1.0%.
+
+| Case | M5 vs original | M6 vs original | M6 vs M5 |
+|---|---:|---:|---:|
+| Borrowed mixed | +0.6% | +3.7% | +3.1% |
+| Borrowed DocBook | -2.6% | +4.3% | +7.0% |
+| Reader flat | +2.1% | +2.8% | +0.7% |
+| Reader nested DTD | -0.1% | +1.5% | +1.6% |
+| Push DTD references | +1.7% | +2.0% | +0.3% |
+
+Ten additional buffered pairs put the wide-attribute case at 0.0%, after
++4.2% in the first run. One-byte flat input fell 0.9% and seven-byte
+mixed input rose 1.3%. On 10,000 tags with spaces around the equals sign,
+a counter showed one append and one validation per byte across window
+sizes. The compact scanner missed each of those tags. The two proposed
+scanner extensions increased the tag size and slowed ordinary flat XML.
+
+### Origin walks and XPath
+
+Run `cargo run --release --example tree_bench` in the harness. For an older
+revision, compile the same example against both release rlibs using
+`rustc --edition 2024 -O -C lto=thin`, `--extern yaxml=...` and
+`-L dependency=...`. The driver checks results before timing. Each median
+covers four alternating process pairs with seven timed batches per process.
+The edited tree moves b before a across 10,000 siblings. Compilation and
+editing are outside the evaluation clock. Origin walks count nodes with
+an input range across 5,000 repetitions.
+
+| Tree | Operation | Base ns | New ns | Change |
+|---|---|---:|---:|---:|
+| input | origin | 16268.6 | 8591.1 | -47.2% |
+| replacement | origin | 163074.2 | 19491.2 | -88.0% |
+| parsed | scalar | 49.2 | 29.3 | -40.5% |
+| parsed | self | 104.8 | 63.6 | -39.3% |
+| parsed | head | 146539.1 | 134958.3 | -7.9% |
+| parsed | absent | 170052.1 | 97123.0 | -42.9% |
+| parsed | many | 237776.0 | 162066.4 | -31.8% |
+| parsed | union | 233899.7 | 219378.9 | -6.2% |
+| edited | scalar | 34671.5 | 29.0 | -99.9% |
+| edited | self | 34680.7 | 59.0 | -99.8% |
+| edited | head | 196910.2 | 135170.6 | -31.4% |
+| edited | absent | 214256.5 | 100688.1 | -53.0% |
+| edited | many | 295546.9 | 164178.4 | -44.4% |
+| edited | union | 284453.1 | 255317.8 | -10.2% |
+
+All twelve query medians improved in both runs. The second run measured
+-43.0% for a parsed miss and -10.0% for edited union. Both had regressed
+at M5. Scalar and self queries avoid ranking the edited tree. The extreme
+gains depend on the number of siblings. The axis walk looks for the next
+sibling only when needed and checks for retained references on descent.
+
+### Validation
+
+DTD validation used four alternating process pairs. Each timed batch
+validated a pre-parsed tree three times after a diagnostic preflight.
+All 32 medians fell, by 7.7% to 66.2%, across both owners, plain and
+prefixed names and eight declaration patterns. Plain names included
+the following cases.
+
+| Attributes per element | Elements | Borrowed | Owned |
+|---|---:|---:|---:|
+| 6 optional | 5,000 | -64.1% | -58.9% |
+| 8 required | 4,000 | -21.2% | -7.7% |
+| 1 required of 128 | 200 | -64.9% | -59.6% |
+| 1,024 required | 20 | -22.6% | -24.2% |
+
+Against M5, all 30 XSD medians fell by 10.4% to 54.4%. These cover ten
+schemas or inputs on prebuilt borrowed and owned trees and on streams
+including parsing. Six alternating pairs each used five batches. A separate
+allocator probe counted successful allocation and reallocation calls and
+the peak increase in live requested bytes. Both fell on every case.
+The following examples use the borrowed tree.
+
+| XSD case | M5 calls | M6 calls | Peak bytes M5 → M6 | Time |
+|---|---:|---:|---:|---:|
+| Empty child elements | 3,607 | 7 | 1,746 → 1,414 | -47.3% |
+| One attribute | 10,807 | 3,607 | 2,002 → 1,706 | -36.8% |
+| Identity key | 9,782 | 7,532 | 169,986 → 169,930 | -15.6% |
+| 1,024 attributes then 1,200 small elements | 4,819 | 1,216 | 91,590 → 83,302 | -37.4% |
+
+Two additional occurrence models used sixteen alternating pairs. A short
+sequence dropped from 1,500 to 1,269 ns. A deeper model over 60 children
+rose from 953 to 961 µs (+0.9%). The configuration vector can retain its
+largest capacity until the element closes.
+
+### Construction, serialization and string input
+
+Ten alternating pairs of eight batches timed appends to a fresh editable
+root. Bare elements took 1.5% less time and four ordinary attributes took
+2.1% less. One declaration and two attributes took 0.8% more. With 64
+ordinary attributes the cost fell from 19.37 to 14.68 µs (-24.2%).
+Each duplicate probe now pays for the first comparison at the same time.
+The number of comparisons is still quadratic and subject to the namespace
+work limit. Setup, checks and destruction are outside this clock.
+
+In four alternating pairs, saving a subtree with 4,096 children inheriting
+a prefix fell from 436 to 352 µs borrowed and 484 to 402 µs owned. The
+driver checks equal output before timing `save::to_vec` including disposal.
+Whole-document changes ranged from -3.1% for borrowed flat to +1.5% for
+owned kept values. Wide saves changed by -0.3% borrowed and +0.1% owned.
+
+The `harness/peers` driver uses a different observation loop. Its `--str`
+option adds `Reader::from_str` on the same prevalidated input. Each process
+runs twelve rounds. Conversion from arbitrary bytes is outside the clock.
+
+| Input | Original bytes | New bytes | New string | String vs original |
+|---|---:|---:|---:|---:|
+| Text, 500,013 bytes | 64.53 µs | 62.84 µs | 47.47 µs | -26.4% |
+| Unicode names | 1,001.12 µs | 867.82 µs | 738.13 µs | -26.3% |
+| Mixed | 263.85 µs | 260.16 µs | 257.43 µs | -2.4% |
+| Deep | 5.33 µs | 5.32 µs | 5.27 µs | -1.2% |
+
+### Storage and code size
+
+On this target `OwnedRecord` shrank from 200 to 184 bytes. The borrowed
+record kept its size. In four alternating pairs with one iteration each,
+macOS `/usr/bin/time -l` measured peak resident bytes on 250,000 empty
+children at 53,821,440 → 49,807,360 owned and about 29.4 MB borrowed.
+For 50,000 repetitions of `<p>&x;</p>`, with x expanding to `<a>t</a>`
+under `NOENT`, borrowed RSS fell from 27.5 to 26.3 MB and owned RSS from
+33.5 to 31.1 MB.
+
+Whole-process retired instructions fell in 47 of 85 cases over two pairs.
+The largest increase was 1.86% on deep owned XML. The separate 250,000-child
+borrowed case rose 2.50%. Counters include startup, traversal and disposal.
+
+M6 removed 454 net lines under `src/`, leaving 337 fewer lines than
+`eaa832b3e` by `git diff --numstat`, including documentation. With identical
+drivers, Mach-O `__TEXT` grew 16 KiB for parsing and was unchanged for the
+tree, save and construction drivers. These segments include alignment
+and driver code.
 
 ## Matched DOM and streaming parsing
 

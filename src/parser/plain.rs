@@ -4,11 +4,21 @@
 //! token, a limit or unusual spelling) can restart at the same byte.
 
 use super::*;
+use std::num::{NonZeroU8, NonZeroU16};
+
+/// A contiguous window may end inside a token. Only a completed
+/// streaming token has both an exact boundary and a reservation hint.
+#[derive(Clone, Copy)]
+enum Window {
+    Slice,
+    Dtd,
+    Counted(NonZeroU8),
+}
 
 pub(crate) enum PlainToken<'a> {
     Text(&'a str, bool),
     End(&'a str),
-    Bare(&'a str, bool),
+    Bare(&'a str, Option<NonZeroU16>, bool),
     Start(Tag<'a>),
     Leaf(Leaf<'a>, usize),
 }
@@ -56,15 +66,13 @@ impl<'a> Leaf<'a> {
 /// Only event delivery needs the closing name and a separate list.
 trait Destination<'a>: Sized {
     type Item;
-    fn tag<'s: 'a, F>(
+    fn tag<'s: 'a>(
         self,
         state: &mut ParserState<'s>,
         tag: &Tag<'a>,
         start: usize,
-        retain: &mut F,
-    ) -> Result<Self::Item, Error>
-    where
-        F: FnMut(&'a str, usize, &mut Budget) -> Result<Cow<'s, str>, Error>;
+        retain: impl Retain<'a, 's>,
+    ) -> Result<Self::Item, Error>;
     fn text(value: Cow<'a, str>) -> Self::Item;
     fn leaf(value: Leaf<'a>) -> Self::Item;
     fn end<'s: 'a>(
@@ -83,18 +91,15 @@ struct Tree<'store, 'a> {
 impl<'a> Destination<'a> for Tree<'_, 'a> {
     type Item = Resolved<'a>;
     #[inline(always)]
-    fn tag<'s: 'a, F>(
+    fn tag<'s: 'a>(
         self,
         state: &mut ParserState<'s>,
         tag: &Tag<'a>,
         start: usize,
-        retain: &mut F,
-    ) -> Result<Self::Item, Error>
-    where
-        F: FnMut(&'a str, usize, &mut Budget) -> Result<Cow<'s, str>, Error>,
-    {
+        retain: impl Retain<'a, 's>,
+    ) -> Result<Self::Item, Error> {
         let Tree { attributes, hint } = self;
-        if tag.count != 0 && attributes.capacity() == 0 && hint != 0 {
+        if !matches!(tag.fields, Fields::Complete(0)) && attributes.capacity() == 0 && hint != 0 {
             let _ = attributes.try_reserve_exact(hint);
         }
         let name = state.read_tag(tag, start, attributes, retain)?;
@@ -111,12 +116,7 @@ impl<'a> Destination<'a> for Tree<'_, 'a> {
         raw: &'a str,
         offset: usize,
     ) -> Result<Self::Item, Error> {
-        if state.default_binding.is_some()
-            || state
-                .stack
-                .last()
-                .is_some_and(|f| f.prefix_length.is_some())
-        {
+        if state.saw_owned_uri {
             state.close(Cow::Borrowed(raw), offset)?;
         } else {
             state.pop_frame();
@@ -133,16 +133,13 @@ struct Events;
 impl<'a> Destination<'a> for Events {
     type Item = Option<Event<'a>>;
     #[inline(never)]
-    fn tag<'s: 'a, F>(
+    fn tag<'s: 'a>(
         self,
         state: &mut ParserState<'s>,
         tag: &Tag<'a>,
         start: usize,
-        retain: &mut F,
-    ) -> Result<Self::Item, Error>
-    where
-        F: FnMut(&'a str, usize, &mut Budget) -> Result<Cow<'s, str>, Error>,
-    {
+        retain: impl Retain<'a, 's>,
+    ) -> Result<Self::Item, Error> {
         let mut attributes = state.take_attributes();
         let name = state.read_tag(tag, start, &mut attributes, retain)?;
         Ok(Some(element_event(name, attributes, tag.empty)))
@@ -153,6 +150,7 @@ impl<'a> Destination<'a> for Events {
     fn leaf(value: Leaf<'a>) -> Self::Item {
         Some(value.event())
     }
+    #[inline(always)]
     fn end<'s: 'a>(
         state: &mut ParserState<'s>,
         raw: &'a str,
@@ -165,38 +163,54 @@ impl<'a> Destination<'a> for Events {
     }
 }
 
+const INLINE_FIELDS: usize = 10;
+
+/// Only a complete list has an exact count. A full table can be followed
+/// by a malformed suffix with no quote pairs. Its count is only a hint.
+#[derive(Clone, Copy)]
+enum Fields {
+    Complete(u8),
+    Continue { reserve: u8 },
+}
+
 /// The two masks record which attributes need namespace processing and
 /// which values contain a reference or whitespace to normalize.
 /// The bound also limits the work lost on a late miss.
 pub(crate) struct Tag<'a> {
     raw: &'a str,
     name_end: u16,
-    prefix: Option<std::num::NonZeroU16>,
-    qualified: u8,
+    prefix: Option<NonZeroU16>,
+    qualified: u16,
     // Offsets of each attribute name, equals sign and closing quote.
-    attributes: [(u16, u16, u16); SMALL_ATTRIBUTES],
-    normalize: u8,
-    count: u8,
+    attributes: [(u16, u16, u16); INLINE_FIELDS],
+    normalize: u16,
+    fields: Fields,
     empty: bool,
 }
 
 impl PlainToken<'_> {
+    #[inline]
+    pub(crate) fn normalizes_attributes(&self) -> bool {
+        // The suffix may have normalized values in the owned tree's scratch.
+        matches!(self, Self::Start(tag) if tag.normalize != 0 || matches!(tag.fields, Fields::Continue { .. }))
+    }
+
     #[inline(always)]
     pub(crate) fn extent(&self) -> (TokenKind, usize) {
         match self {
             Self::Text(text, _) => (TokenKind::Text, text.len()),
             Self::End(name) => (TokenKind::End, name.len() + 3),
-            Self::Bare(name, empty) => (TokenKind::Start, name.len() + 2 + usize::from(*empty)),
+            Self::Bare(name, _, empty) => (TokenKind::Start, name.len() + 2 + usize::from(*empty)),
             Self::Start(tag) => (TokenKind::Start, tag.raw.len()),
             Self::Leaf(leaf, len) => (leaf.kind(), *len),
         }
     }
 }
 
-// Only the ASCII NCName subset shared by both editions. The following
+// The ASCII NCName subset shared by both editions. The following
 // delimiter must still be checked by the caller.
 #[inline(always)]
-fn name_end(bytes: &[u8], at: usize) -> Option<usize> {
+pub(super) fn name_end(bytes: &[u8], at: usize) -> Option<usize> {
     if NAME_BYTES[usize::from(*bytes.get(at)?)] != (START | CONTINUE) {
         return None;
     }
@@ -210,85 +224,96 @@ fn name_end(bytes: &[u8], at: usize) -> Option<usize> {
     Some(end)
 }
 
-/// The common NCName followed immediately by an equals sign and a
-/// quoted value. Returns the two exclusive ends and the value's status.
-#[inline(always)]
-pub(super) fn attribute(bytes: &[u8], at: usize) -> Option<(usize, usize, bool)> {
-    let key_end = name_end(bytes, at)?;
-    value(bytes, key_end).map(|(end, plain)| (key_end, end, plain))
-}
-
-#[inline(always)]
-fn value(bytes: &[u8], key_end: usize) -> Option<(usize, bool)> {
-    if bytes.get(key_end) != Some(&b'=') {
-        return None;
-    }
-    let quote = *bytes.get(key_end + 1)?;
-    if !matches!(quote, b'\'' | b'"') {
-        return None;
-    }
-    let (end, plain) = value_end(bytes, key_end + 2, quote)?;
-    Some((end, plain))
-}
-
 impl<'a> Tag<'a> {
-    fn scan(text: &'a str, bytes: &[u8], mut element_end: usize) -> Option<Self> {
-        let mut prefix = None;
-        if bytes.get(element_end) == Some(&b':') {
-            prefix = std::num::NonZeroU16::new((element_end - 1) as u16);
-            element_end = name_end(bytes, element_end + 1)?;
-        }
-        let mut qualified = 0;
+    fn scan(
+        text: &'a str,
+        bytes: &[u8],
+        element_end: usize,
+        prefix: Option<NonZeroU16>,
+        scan_name: impl Fn(usize) -> Option<usize>,
+        window: Window,
+        limit: usize,
+    ) -> Option<PlainToken<'a>> {
+        let mut qualified = 0u16;
         let mut at = element_end;
-        const { assert!(SMALL_ATTRIBUTES <= u8::BITS as usize) };
-        let mut attributes = [(0, 0, 0); SMALL_ATTRIBUTES];
+        const {
+            assert!(INLINE_FIELDS <= u16::BITS as usize);
+            assert!(
+                INLINE_FIELDS <= EXPECTED_ATTRIBUTES && EXPECTED_ATTRIBUTES <= u8::MAX as usize
+            );
+        }
+        let mut attributes = [(0, 0, 0); INLINE_FIELDS];
         let mut count = 0;
-        let mut normalize = 0;
-        let empty = loop {
+        let mut normalize = 0u16;
+        let (end, empty, fields) = loop {
             let before = at;
             while space(*bytes.get(at)?) {
                 at += 1;
             }
             match bytes[at] {
-                b'>' => break false,
-                b'/' if bytes.get(at + 1) == Some(&b'>') => break true,
-                _ if at == before || count == SMALL_ATTRIBUTES => return None,
+                b'>' => break (at + 1, false, Fields::Complete(count as u8)),
+                b'/' if bytes.get(at + 1) == Some(&b'>') => {
+                    break (at + 2, true, Fields::Complete(count as u8));
+                }
+                _ if at == before => return None,
+                _ if count == INLINE_FIELDS => {
+                    let (end, reserve) = match window {
+                        Window::Dtd => return None,
+                        Window::Counted(reserve) => {
+                            if bytes.len() != text.len() {
+                                return None;
+                            }
+                            (bytes.len(), reserve.get())
+                        }
+                        Window::Slice => {
+                            let (len, values) = crate::tokenizer::tag_close_counting(&bytes[at..])?;
+                            (at + len, (count + values).min(EXPECTED_ATTRIBUTES) as u8)
+                        }
+                    };
+                    break (end, bytes[end - 2] == b'/', Fields::Continue { reserve });
+                }
                 _ => {}
             }
-            let mut key_end = name_end(bytes, at)?;
+            let mut key_end = scan_name(at)?;
             if bytes.get(key_end) == Some(&b':') {
-                key_end = name_end(bytes, key_end + 1)?;
+                key_end = scan_name(key_end + 1)?;
                 // xml:id diagnostics are deferred until after namespace
                 // checks and any DTD defaults have been applied.
-                if &text[at..key_end] == "xml:id" {
+                if &bytes[at..key_end] == b"xml:id" {
                     return None;
                 }
                 qualified |= 1 << count;
-            } else if &text[at..key_end] == "xmlns" {
+            } else if &bytes[at..key_end] == b"xmlns" {
                 qualified |= 1 << count;
             }
-            let (end, plain) = value(bytes, key_end)?;
-            let start = key_end + 2;
-            if !plain {
-                if memchr(b'<', &bytes[start..end]).is_some() {
-                    return None;
+            let [b'=', quote @ (b'\'' | b'"'), ..] = &bytes[key_end..] else {
+                return None;
+            };
+            let end = match value_end(bytes, key_end + 2, *quote)? {
+                ValueEnd::Literal(end) => end,
+                ValueEnd::Normalize(end) => {
+                    normalize |= 1 << count;
+                    end
                 }
-                normalize |= 1 << count;
-            }
+                ValueEnd::Less(_) => return None,
+            };
             attributes[count] = (at as u16, key_end as u16, end as u16);
             count += 1;
             at = end + 1;
         };
-        Some(Self {
+        if count > limit || (matches!(window, Window::Dtd) && normalize != 0) {
+            return None;
+        }
+        Some(PlainToken::Start(Self {
             name_end: element_end as u16,
             prefix,
             qualified,
             attributes,
             normalize,
-            count: count as u8,
+            fields,
             empty,
-            raw: &text[..at + 1 + usize::from(empty)],
-        })
+            raw: &text[..end],
+        }))
     }
 }
 
@@ -313,48 +338,75 @@ fn long_text<'a>(text: &'a str, bytes: &[u8], changed: bool, dtd: bool) -> Optio
 
 impl<'source> ParserState<'source> {
     /// A bare start tag needs just its name. Only construct the field
-    /// table for prefixes, attributes or trailing whitespace.
+    /// table for attributes or trailing whitespace.
     #[inline(always)]
-    fn scan_start<'a>(&self, text: &'a str, bytes: &[u8], dtd: bool) -> Option<PlainToken<'a>> {
+    fn scan_start<'a>(
+        &self,
+        text: &'a str,
+        bytes: &[u8],
+        window: Window,
+    ) -> Option<PlainToken<'a>> {
         let bytes = &bytes[..bytes.len().min(u16::MAX as usize)];
-        let end = name_end(bytes, 1)?;
+        let scan_name = |at| {
+            name_end(bytes, at).or_else(|| {
+                if self.budget.old10() || bytes.get(at)?.is_ascii() {
+                    return None;
+                }
+                let raw = text.get(at..text.floor_char_boundary(bytes.len()))?;
+                let len = crate::name::name_prefix_len(raw, false);
+                (len != 0).then_some(at + len)
+            })
+        };
+        let mut end = scan_name(1)?;
+        let mut prefix = None;
+        if bytes.get(end) == Some(&b':') {
+            prefix = NonZeroU16::new((end - 1) as u16);
+            end = scan_name(end + 1)?;
+        }
+
         match &bytes[end..] {
-            [b'>', ..] => return Some(PlainToken::Bare(&text[1..end], false)),
-            [b'/', b'>', ..] => return Some(PlainToken::Bare(&text[1..end], true)),
+            [b'>', ..] => return Some(PlainToken::Bare(&text[1..end], prefix, false)),
+            [b'/', b'>', ..] => return Some(PlainToken::Bare(&text[1..end], prefix, true)),
             _ => {}
         }
-        Tag::scan(text, bytes, end)
-            .filter(|tag| {
-                (!dtd || tag.normalize == 0)
-                    && usize::from(tag.count) <= self.budget.limits.max_attributes
-            })
-            .map(PlainToken::Start)
+        Tag::scan(
+            text,
+            bytes,
+            end,
+            prefix,
+            scan_name,
+            window,
+            self.budget.limits.max_attributes,
+        )
     }
 
     /// For a validated, complete token. Keep the general parser for
     /// recovery and for spellings outside the contiguous grammar.
     #[inline]
-    pub(crate) fn process_complete<'event, F>(
+    pub(crate) fn process_complete<'event>(
         &mut self,
         kind: TokenKind,
         raw: &'event str,
         range: std::ops::Range<usize>,
-        retain: F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         // Complete text and end tags already have exact bounds. They
         // need no delimiter search. Recover fields only for start tags.
         if kind == TokenKind::Start
             && !self.recovers()
             && raw.starts_with('<')
-            && let Some(token) = self.scan_start(raw, raw.as_bytes(), false)
+            && let Some(ref token) = self.scan_start(
+                raw,
+                raw.as_bytes(),
+                NonZeroU8::new(self.expected_attributes).map_or(Window::Slice, Window::Counted),
+            )
             && token.extent().1 == raw.len()
         {
             self.expected_attributes = 0;
-            return self.read_plain(&token, range.start, retain);
+            return self.read_plain(token, range.start, retain);
         }
         self.process_token(kind, raw, range, retain)
     }
@@ -434,7 +486,9 @@ impl<'source> ParserState<'source> {
                 }
             }
             [b'<', b'!' | b'?', ..] if !dtd && self.in_content() => self.scan_leaf(text, bytes),
-            [b'<', ..] => self.scan_start(text, bytes, dtd),
+            [b'<', ..] => {
+                self.scan_start(text, bytes, if dtd { Window::Dtd } else { Window::Slice })
+            }
             [b'\n' | b' ' | b'\t', b'<', ..] if self.in_content() => {
                 Some(PlainToken::Text(&text[..1], false))
             }
@@ -447,6 +501,14 @@ impl<'source> ParserState<'source> {
                     match byte {
                         b'<' => return Some(PlainToken::Text(&text[..at], changed)),
                         b']' if bytes[at..].starts_with(b"]]>") => return None,
+                        // A complete general reference ends the preceding text.
+                        // Leave the reference itself to the DTD controller.
+                        b'&' if dtd && at > 0 => {
+                            let end = name_end(bytes, at + 1)?;
+                            return (bytes.get(end) == Some(&b';')
+                                && crate::escape::predefined(&text[at + 1..end]).is_none())
+                            .then_some(PlainToken::Text(&text[..at], false));
+                        }
                         b'&' | b'\r' if dtd => return None,
                         b'&' | b'\r' => changed = true,
                         _ => {}
@@ -459,17 +521,16 @@ impl<'source> ParserState<'source> {
     }
 
     #[inline(always)]
-    pub(crate) fn read_plain<'event, F>(
+    pub(crate) fn read_plain<'event>(
         &mut self,
         token: &PlainToken<'event>,
         start: usize,
-        mut retain: F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
-        self.resolve_plain(token, start, &mut retain, Events)
+        self.resolve_plain(token, start, retain, Events)
     }
 
     /// Emit the largest run of complete slice tokens the caller accepts.
@@ -497,12 +558,12 @@ impl<'source> ParserState<'source> {
             .map_or(input.len(), |w| at + w.remaining() / 2);
         let mut start = at;
         let mut result = Ok(());
-        while let Some(token) = self.scan_plain(&input[start..], limit, work.is_some()) {
+        while let Some(ref token) = self.scan_plain(&input[start..], limit, work.is_some()) {
             let end = start + token.extent().1;
             if end > ceiling {
                 break;
             }
-            result = append(self, &token, start, crate::SourceOrigin::input(start..end));
+            result = append(self, token, start, crate::SourceOrigin::input(start..end));
             start = end;
             if result.is_err() {
                 break;
@@ -523,31 +584,36 @@ impl<'source> ParserState<'source> {
         attributes: &mut Vec<Attribute<'source>>,
         hint: usize,
     ) -> Result<Resolved<'source>, Error> {
-        self.resolve_plain(
-            token,
-            start,
-            &mut |raw, _, _| Ok(Cow::Borrowed(raw)),
-            Tree { attributes, hint },
-        )
+        self.resolve_plain(token, start, BorrowInput, Tree { attributes, hint })
     }
 
     /// The single semantic transition for a complete token, regardless
     /// of who owns the attribute list or how names are retained.
     #[inline(always)]
-    fn resolve_plain<'event, F, D: Destination<'event>>(
+    fn resolve_plain<'event, D: Destination<'event>>(
         &mut self,
         token: &PlainToken<'event>,
         start: usize,
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
         store: D,
     ) -> Result<D::Item, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         self.settle();
         self.check_event_limit(start)?;
         let result = match *token {
+            // A leading CRLF can normalize to one borrowed suffix. Keep the
+            // full charge and extent. DTD runs stop at CR, and NOCDATA
+            // joins may reuse the capacity of an owned first chunk.
+            PlainToken::Text(raw, true)
+                if raw.starts_with("\r\n")
+                    && !self.flags.cdata_as_text()
+                    && !ValueKind::Text.changes(&raw[2..]) =>
+            {
+                self.budget.charge_owned(raw.len(), start)?;
+                D::text(Cow::Borrowed(&raw[1..]))
+            }
             PlainToken::Text(text, changed) => {
                 D::text(self.character_data(text, start, changed, false)?)
             }
@@ -555,10 +621,15 @@ impl<'source> ParserState<'source> {
                 D::text(Cow::Borrowed(value))
             }
             PlainToken::Leaf(value, _) => D::leaf(value),
-            PlainToken::Bare(raw, empty) => {
+            PlainToken::Bare(raw, prefix, empty) => {
+                let prefix = prefix.map(NonZeroUsize::from);
                 self.check_token_start(TokenKind::Start, start)?;
-                let name = self.resolve_name(Cow::Borrowed(raw), None, start + 1)?;
-                self.enter(raw, None, empty, self.bindings.len(), start, retain)?;
+                let name = self.resolve_name(Cow::Borrowed(raw), prefix, start + 1)?;
+                if prefix.is_some() && name.namespace().is_none() {
+                    self.budget
+                        .recover(Error::new(ErrorKind::Namespace, start + 1))?;
+                }
+                self.enter(raw, prefix, empty, self.bindings.len(), start, retain)?;
                 D::bare(name, empty)
             }
             PlainToken::End(name) => D::end(self, name, start + 2)?,
@@ -569,37 +640,47 @@ impl<'source> ParserState<'source> {
     }
 
     #[inline(always)]
-    fn read_tag<'event, F>(
+    fn read_tag<'event>(
         &mut self,
         tag: &Tag<'event>,
         start: usize,
         attributes: &mut Vec<Attribute<'event>>,
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Name<'event>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         self.check_token_start(TokenKind::Start, start)?;
         let first = attributes.len();
-        if attributes.capacity() - first < usize::from(tag.count) {
+        let hint = usize::from(match tag.fields {
+            Fields::Complete(n) | Fields::Continue { reserve: n } => n,
+        });
+        if attributes.capacity() - first < hint {
             if first == 0 {
-                attributes.try_reserve_exact(usize::from(tag.count))
+                attributes.try_reserve_exact(hint)
             } else {
-                attributes.try_reserve(usize::from(tag.count))
+                attributes.try_reserve(hint)
             }
-            .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
+            .at(start)?;
         }
         let qualified = &tag.raw[1..usize::from(tag.name_end)];
         let scope = self.bindings.len();
         let prefix = tag.prefix.map(NonZeroUsize::from);
-        let name = if tag.qualified == 0 && tag.normalize == 0 {
-            let name = self.resolve_name(Cow::Borrowed(qualified), prefix, start + 1)?;
-            let mut seen = 0u64;
-            for &(at, key_end, end) in &tag.attributes[..usize::from(tag.count)] {
-                let key = &tag.raw[usize::from(at)..usize::from(key_end)];
-                let value = &tag.raw[usize::from(key_end) + 2..usize::from(end)];
-                let bit = name_length_bit(key);
+        if tag.qualified != 0 {
+            return self.read_fields::<true>(tag, start, attributes, retain);
+        }
+        let count = match tag.fields {
+            Fields::Complete(n) if tag.normalize == 0 => usize::from(n),
+            _ => return self.read_fields::<false>(tag, start, attributes, retain),
+        };
+
+        let name = self.resolve_name(Cow::Borrowed(qualified), prefix, start + 1)?;
+        let mut seen = 0u64;
+        for &(at, key_end, end) in &tag.attributes[..count] {
+            let key = &tag.raw[usize::from(at)..usize::from(key_end)];
+            let value = &tag.raw[usize::from(key_end) + 2..usize::from(end)];
+            if count > 1 {
+                let bit = name_bit(key);
                 if seen & bit != 0
                     && attributes[first..]
                         .iter()
@@ -608,15 +689,12 @@ impl<'source> ParserState<'source> {
                     return Err(Error::new(ErrorKind::DuplicateAttribute, start));
                 }
                 seen |= bit;
-                attributes.push(Attribute {
-                    name: Name::from_validated_parts(Cow::Borrowed(key), None, None),
-                    value: Cow::Borrowed(value),
-                });
             }
-            name
-        } else {
-            self.read_fields(tag, start, attributes, retain)?
-        };
+            attributes.push(Attribute {
+                name: Name::from_validated_parts(Cow::Borrowed(key), None, None),
+                value: Cow::Borrowed(value),
+            });
+        }
         if prefix.is_some() && name.namespace().is_none() {
             self.budget
                 .recover(Error::new(ErrorKind::Namespace, start + 1))?;
@@ -625,27 +703,34 @@ impl<'source> ParserState<'source> {
         Ok(name)
     }
 
-    fn read_fields<'event, F>(
+    // QUALIFIED describes the attributes, independent of the element prefix.
+    // An unqualified normalized value needs no namespace or declaration work.
+    fn read_fields<'event, const QUALIFIED: bool>(
         &mut self,
         tag: &Tag<'event>,
         start: usize,
         attributes: &mut Vec<Attribute<'event>>,
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Name<'event>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         let scope = self.bindings.len();
         let first = attributes.len();
         let qualified = &tag.raw[1..usize::from(tag.name_end)];
         let prefix = tag.prefix.map(NonZeroUsize::from);
-        for (i, &(at, key_end, value_end)) in
-            tag.attributes[..usize::from(tag.count)].iter().enumerate()
-        {
+        let count = match tag.fields {
+            Fields::Complete(n) => usize::from(n),
+            Fields::Continue { .. } => INLINE_FIELDS,
+        };
+        for (i, &(at, key_end, value_end)) in tag.attributes[..count].iter().enumerate() {
             let key = &tag.raw[usize::from(at)..usize::from(key_end)];
-            let (prefix, declaration) = if tag.qualified & (1 << i) != 0 {
-                let split = memchr(b':', key.as_bytes()).and_then(NonZeroUsize::new);
+            let (prefix, declaration) = if QUALIFIED && tag.qualified & (1 << i) != 0 {
+                let split = key
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| b == b':')
+                    .and_then(NonZeroUsize::new);
                 let declaration = if key == "xmlns" {
                     Some("")
                 } else {
@@ -660,7 +745,7 @@ impl<'source> ParserState<'source> {
                 self.normalize(
                     value,
                     start + usize::from(key_end) + 2,
-                    (true, true),
+                    ValueKind::Attribute,
                     false,
                     self.lends_namespaces && declaration.is_none(),
                 )?
@@ -668,7 +753,7 @@ impl<'source> ParserState<'source> {
                 Cow::Borrowed(value)
             };
             let offset = start + usize::from(at);
-            if prefix.is_some() {
+            if QUALIFIED && key.starts_with("xml:") {
                 self.check_xml_value(key, &value, offset)?;
             }
             if let Some(prefix) = declaration
@@ -681,13 +766,27 @@ impl<'source> ParserState<'source> {
                 value,
             });
         }
-        let name = self.resolve_name(Cow::Borrowed(qualified), prefix, start + 1)?;
-        let attributes = &mut attributes[first..];
-        if attributes.len() > 1 {
-            self.resolve_attributes(attributes, start)?;
-        } else if let Some(attribute) = attributes.first_mut() {
-            self.resolve_attribute(&mut attribute.name, start)?;
-        }
+        let element = StartTag {
+            qualified,
+            prefix,
+            start,
+            empty: tag.empty,
+            first,
+            bindings_start: scope,
+        };
+        let (name, _) = if matches!(tag.fields, Fields::Continue { .. }) {
+            // Start before the separator. The general scanner owns the
+            // whitespace check and all suffix diagnostics.
+            let scan = TagScanner {
+                raw: &tag.raw[..tag.raw.len() - 1 - usize::from(tag.empty)],
+                cursor: usize::from(tag.attributes[INLINE_FIELDS - 1].2) + 1,
+                offset: start,
+                old10: self.budget.old10,
+            };
+            self.finish_tag::<false, false>(element, attributes, retain, None, scan)?
+        } else {
+            self.resolve_tag(element, attributes, None, retain)?
+        };
         Ok(name)
     }
 }
@@ -732,9 +831,7 @@ impl ParserState<'static> {
             }
             // The encoder already rejected ambiguous delimiters. A CR
             // still needs the exact normalization charge and error offset.
-            Event::Comment(value) | Event::Cdata(value)
-                if !needs_normalization(value, false, false) =>
-            {
+            Event::Comment(value) | Event::Cdata(value) if !ValueKind::Literal.changes(value) => {
                 self.check_event_limit(start)?;
                 if matches!(event, Event::Cdata(_)) {
                     self.check_token_start(TokenKind::Cdata, start)?;
@@ -743,7 +840,7 @@ impl ParserState<'static> {
             Event::ProcessingInstruction { target, data }
                 if self.plain_target(target)
                     && is_ncname(target)
-                    && !needs_normalization(data, false, false) =>
+                    && !ValueKind::Literal.changes(data) =>
             {
                 self.check_event_limit(start)?;
             }
@@ -763,7 +860,7 @@ impl ParserState<'static> {
                     matches!(event, Event::Empty(_)),
                     0,
                     start,
-                    &mut |raw, offset, budget| budget.copy(raw, offset),
+                    CopyInput,
                 )?;
             }
             Event::End(name)

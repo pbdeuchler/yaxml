@@ -368,7 +368,7 @@ impl Sax<'_> {
     }
 
     fn drive(&mut self, reader: &mut Reader<'_>, handler: &mut impl Handler) -> Step {
-        while let Some(mut event) = reader.read_event()? {
+        while let Some(event) = reader.read_event()? {
             let at = reader.position();
             self.errors(reader, handler);
             let progress = &mut self.progress;
@@ -436,7 +436,7 @@ impl Sax<'_> {
                     handler.reference(name)
                 }
             })?;
-            reader.recycle(&mut event);
+            reader.recycle(event);
         }
         Ok(())
     }

@@ -416,6 +416,8 @@ fn compact_owned_record_layout_is_smaller_than_optional_usize_links() {
     );
     assert_eq!(size_of::<Link>(), size_of::<usize>());
     assert!(size_of::<OwnedRecord>() < size_of::<NaiveRecord>());
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<OwnedRecord>() <= 184);
     assert_eq!(size_of::<OwnedNode<'_>>(), 2 * size_of::<usize>());
     println!(
         "owned_offsets content={} source={} parent={} first={} last={} previous={} next={} size={}",

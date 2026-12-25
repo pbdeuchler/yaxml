@@ -317,17 +317,21 @@ pub(crate) fn element_by_id<T: Navigate>(
 
 // The XPath data model has no DOCTYPE node; navigation steps over it.
 fn visible(node: Option<crate::Node<'_, '_>>) -> Option<NodeId> {
-    std::iter::successors(node, |node| node.next_sibling())
-        .find(|node| !matches!(node.kind(), NodeKind::Doctype(_)))
-        .map(|node| node.id())
+    let mut node = node?;
+    while matches!(node.kind(), NodeKind::Doctype(_)) {
+        node = node.next_sibling()?;
+    }
+    Some(node.id())
 }
 
 fn visible_owned<A: crate::allocator::Allocator>(
     node: Option<crate::OwnedNode<'_, A>>,
 ) -> Option<OwnedNodeId> {
-    std::iter::successors(node, |node| node.next_sibling())
-        .find(|node| node.kind() != OwnedNodeKind::DocumentType)
-        .map(|node| node.id())
+    let mut node = node?;
+    while node.kind() == OwnedNodeKind::DocumentType {
+        node = node.next_sibling()?;
+    }
+    Some(node.id())
 }
 
 /// The next preorder node after `id`'s subtree, never leaving `stop`'s subtree.
@@ -404,10 +408,8 @@ pub(crate) fn visible_preorder<T: Navigate>(
     stop: Option<T::Id>,
 ) -> impl Iterator<Item = T::Id> + '_ {
     std::iter::successors(first, move |&id| {
-        let opaque = matches!(tree.item(id), Item::EntityRef(_));
-        (!opaque)
-            .then(|| tree.first_child(id))
-            .flatten()
+        tree.first_child(id)
+            .filter(|_| !matches!(tree.item(id), Item::EntityRef(_)))
             .or_else(|| skip_subtree(tree, id, stop))
     })
 }

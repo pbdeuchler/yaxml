@@ -1,6 +1,8 @@
+use crate::fallible::emptied;
 mod plain;
 pub(crate) use plain::{Leaf, PlainToken, Resolved};
 
+use crate::fallible::At;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -9,7 +11,7 @@ use std::ops::Range;
 use memchr::memchr;
 
 use crate::dtd_tag::{Defaulted, TagDeclarations};
-use crate::escape::{needs_normalization, normalize_text};
+use crate::escape::{ValueKind, normalize_text};
 use crate::name::{
     COLON, CONTINUE, DELIMITER, NAME_BYTES, START, is_ncname, qname, validate_edition,
 };
@@ -38,11 +40,10 @@ fn element_event<'a>(name: Name<'a>, attributes: Vec<Attribute<'a>>, empty: bool
 
 /// Room for one more open-element entry. Doubling from a few entries would
 /// reallocate on each level of a fresh parser's first descent.
+#[inline(always)]
 fn reserve_frame<T>(stack: &mut Vec<T>, offset: usize) -> Result<(), Error> {
     if stack.len() == stack.capacity() {
-        stack
-            .try_reserve(stack.len().max(FRAMES))
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        stack.try_reserve(stack.len().max(FRAMES)).at(offset)?;
     }
     Ok(())
 }
@@ -50,7 +51,7 @@ fn reserve_frame<T>(stack: &mut Vec<T>, offset: usize) -> Result<(), Error> {
 /// One search rules out both a forbidden terminator and any need for
 /// normalization. On a hit, only the remaining suffix needs checking.
 #[inline]
-fn text_changes(bytes: &[u8]) -> Result<bool, usize> {
+pub(crate) fn text_changes(bytes: &[u8]) -> Result<bool, usize> {
     let Some(i) = memchr::memchr3(b']', b'&', b'\r', bytes) else {
         return Ok(false);
     };
@@ -65,21 +66,58 @@ fn text_changes(bytes: &[u8]) -> Result<bool, usize> {
 const SMALL_ATTRIBUTES: usize = 8;
 /// Cap of a counted reservation: a malformed tag's stray quotes cannot
 /// size a list beyond it; longer lists regrow as before.
-const EXPECTED_ATTRIBUTES: usize = 64;
+pub(crate) const EXPECTED_ATTRIBUTES: usize = HASHED_ATTRIBUTES;
 /// Above `SMALL_ATTRIBUTES`, tags up to this many attributes find
 /// duplicates in a stack hash table (probes bounded by the count) instead
-/// of sorting two allocated lists.
+/// of allocating and sorting a list of expanded names.
 const HASHED_ATTRIBUTES: usize = 128;
 
-/// Equal local names always share a bit. A hit only warrants a full
-/// comparison, since lengths differing by multiples of 64 also collide.
+/// Mix the last byte with the length. An odd stride spreads adjacent
+/// lengths across the bitset. Only a miss proves distinctness.
 #[inline]
-fn name_length_bit(local: &str) -> u64 {
-    1u64 << (local.len() & 63)
+fn name_bit(local: &str) -> u64 {
+    1u64 << ((local.len().wrapping_mul(17) ^ usize::from(*local.as_bytes().last().unwrap_or(&0)))
+        & 63)
 }
 
 /// libxml2's `XML_MAX_ERRORS`: recovered errors beyond it are not recorded.
 const MAX_RECOVERED: usize = 100;
+
+/// Retain a token field beyond its event. One concrete type per policy
+/// keeps the resolver shared across callers, including DTD handoffs.
+pub(crate) trait Retain<'event, 'source>: Copy {
+    fn borrow(self, raw: &'event str) -> Option<&'source str>;
+
+    fn keep(
+        self,
+        raw: &'event str,
+        offset: usize,
+        budget: &mut Budget,
+    ) -> Result<Cow<'source, str>, Error> {
+        match self.borrow(raw) {
+            Some(value) => Ok(Cow::Borrowed(value)),
+            None => budget.copy(raw, offset),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowInput;
+
+impl<'a> Retain<'a, 'a> for BorrowInput {
+    fn borrow(self, raw: &'a str) -> Option<&'a str> {
+        Some(raw)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CopyInput;
+
+impl<'source> Retain<'_, 'source> for CopyInput {
+    fn borrow(self, _: &str) -> Option<&'source str> {
+        None
+    }
+}
 
 /// Per-parse state every layer shares: accounting for normalized strings and
 /// retained structural strings, and the errors recovered from: namespace
@@ -144,9 +182,7 @@ impl Budget {
         // Past the cap, like libxml2, the first error clearing a document
         // property is still kept, so `properties` stays exact.
         if self.recovered.len() < MAX_RECOVERED || self.first_to_clear(error.kind) {
-            self.recovered
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, error.offset))?;
+            self.recovered.try_reserve(1).at(error.offset)?;
             self.recovered.push(error);
         }
         Ok(())
@@ -253,6 +289,38 @@ impl Budget {
         Ok(())
     }
 
+    /// Grow joined text or the owned string pool geometrically. Charge the
+    /// entire replacement even when the allocator can grow in place.
+    #[inline]
+    pub(crate) fn reserve_text(
+        &mut self,
+        value: &mut String,
+        needed: usize,
+        offset: usize,
+    ) -> Result<(), Error> {
+        if needed <= value.capacity() {
+            return Ok(());
+        }
+        self.grow_text(value, needed, offset)
+    }
+
+    #[inline(never)]
+    fn grow_text(&mut self, value: &mut String, needed: usize, offset: usize) -> Result<(), Error> {
+        let target = value
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .min(self.remaining_owned());
+        if target < needed {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded(Limit::OwnedBytes),
+                offset,
+            ));
+        }
+        self.charge_owned(target, offset)?;
+        value.try_reserve_exact(target - value.len()).at(offset)
+    }
+
     /// Copies a string without tying its result to the temporary token lifetime.
     pub(crate) fn copy<'result>(
         &mut self,
@@ -268,9 +336,7 @@ impl Budget {
 #[inline]
 pub(crate) fn copied(text: &str, offset: usize) -> Result<String, Error> {
     let mut copied = String::new();
-    copied
-        .try_reserve(text.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+    copied.try_reserve(text.len()).at(offset)?;
     copied.push_str(text);
     Ok(copied)
 }
@@ -279,15 +345,16 @@ pub(crate) fn copied(text: &str, offset: usize) -> Result<String, Error> {
 enum NamespaceId {
     Xml,
     Xmlns,
+    /// Slot of the first live declaration of this URI. All aliases
+    /// leave the binding stack before that slot can be reused.
     Declared(usize),
 }
 
-/// Scratch of namespace declarations, kept across scopes.
+/// Scratch shared across tokens, allocated on demand.
 #[derive(Default)]
-struct Declarations {
-    /// Emptied strings of unwound bindings: a streaming state copies each
-    /// binding's prefix and URI into one of these (charged as any copy), so
-    /// `xmlns` declarations allocate only until the scopes are warm.
+struct Scratch {
+    /// Emptied strings from unwound streaming bindings or normalized
+    /// values already copied into the owned DOM. Reuse never skips a charge.
     spare: Vec<String>,
     /// The last declared URI checked by [`crate::uri::has_scheme`] and its
     /// result: documents redeclare the same few URIs.
@@ -295,9 +362,10 @@ struct Declarations {
     scheme: Option<bool>,
 }
 
-struct NamespaceEntry {
-    id: NamespaceId,
-    bindings: usize,
+/// Only wide scopes need the two indexes. Build and discard both together.
+struct NamespaceIndex<'source> {
+    prefixes: HashMap<Cow<'source, str>, usize>,
+    ids: HashMap<Cow<'source, str>, NamespaceId>,
 }
 
 struct Binding<'source> {
@@ -307,11 +375,21 @@ struct Binding<'source> {
     previous: Option<usize>,
 }
 
-/// An open element's QName: retained by the frontend, or copied into the
-/// shared `frame_names` stack when streaming (one buffer, no per-element string).
+/// Only the top frame reads its name. Its copy ends at the current
+/// end of the name pool, even when borrowed and copied frames nest.
+#[derive(Clone, Copy)]
 enum FrameName<'source> {
-    Retained(Cow<'source, str>),
-    Pooled(Range<usize>),
+    Borrowed(&'source str),
+    Pooled(usize),
+}
+
+impl FrameName<'_> {
+    fn get<'a>(&'a self, pool: &'a str) -> &'a str {
+        match *self {
+            Self::Borrowed(name) => name,
+            Self::Pooled(start) => &pool[start..],
+        }
+    }
 }
 
 struct Frame<'source> {
@@ -347,10 +425,11 @@ pub(crate) struct ParserState<'source> {
     attribute_storage: Vec<Attribute<'static>>,
     /// Quoted values the tokenizer counted in the next start tag.
     expected_attributes: u8,
-    /// Boxed on the first namespace declaration: the state's size costs
-    /// every reader's construction.
-    declared: Option<Box<Declarations>>,
+    /// Boxed because the state's size costs every reader's construction.
+    scratch: Option<Box<Scratch>>,
     copies_names: bool,
+    /// Sticky until reset. Only an owned URI can cost bytes at tree close.
+    saw_owned_uri: bool,
     /// Streaming callers lend each event's retained namespace URIs (see
     /// [`ParserState::lend`]) instead of copying them per name.
     lends_namespaces: bool,
@@ -368,12 +447,7 @@ pub(crate) struct ParserState<'source> {
     /// One-based slot of the current default binding, including an
     /// undeclaration. Most element lookups need only this slot.
     default_binding: Option<NonZeroUsize>,
-    /// Prefix -> active binding, maintained only above `INDEXED_SCOPE`
-    /// bindings; smaller scopes search `bindings` from the innermost entry.
-    namespace_index: HashMap<Cow<'source, str>, usize>,
-    indexed: bool,
-    namespace_ids: HashMap<Cow<'source, str>, NamespaceEntry>,
-    next_namespace: usize,
+    namespace_index: Option<NamespaceIndex<'source>>,
     budget: Budget,
     events: usize,
     flags: crate::options::Flags,
@@ -453,8 +527,9 @@ impl<'source> ParserState<'source> {
             frame_names: String::new(),
             attribute_storage: Vec::new(),
             expected_attributes: 0,
-            declared: None,
+            scratch: None,
             copies_names: false,
+            saw_owned_uri: false,
             lends_namespaces: false,
             checks_output: false,
             pending_unwind: None,
@@ -462,10 +537,7 @@ impl<'source> ParserState<'source> {
             lent_values: false,
             bindings: Vec::new(),
             default_binding: None,
-            namespace_index: HashMap::new(),
-            indexed: false,
-            namespace_ids: HashMap::new(),
-            next_namespace: 0,
+            namespace_index: None,
             budget: Budget::new(limits),
             events: 0,
             flags: crate::options::Flags::default(),
@@ -536,28 +608,19 @@ impl<'source> ParserState<'source> {
     /// A fresh state for `limits` that keeps this one's emptied allocations;
     /// every scalar, counter and budget starts over (`PushParser::reset`).
     pub(crate) fn recycled(self, limits: Limits) -> Self {
-        fn emptied<T>(mut vec: Vec<T>) -> Vec<T> {
-            vec.clear();
-            vec
-        }
         let lent = self.lent.map(|mut lent| {
             lent[0].values.clear();
             lent[0].ranges.clear();
             lent
         });
-        let (mut index, mut ids, mut names) =
-            (self.namespace_index, self.namespace_ids, self.frame_names);
-        index.clear();
-        ids.clear();
+        let mut names = self.frame_names;
         names.clear();
         Self {
             stack: emptied(self.stack),
             frame_names: names,
             attribute_storage: emptied(self.attribute_storage),
-            declared: self.declared,
+            scratch: self.scratch,
             bindings: emptied(self.bindings),
-            namespace_index: index,
-            namespace_ids: ids,
             lent,
             ..Self::new(limits, 0)
         }
@@ -667,8 +730,7 @@ impl<'source> ParserState<'source> {
     pub(crate) fn in_context(mut self, bindings: &[(&str, &str)]) -> Result<Self, Error> {
         (self.fragment, self.phase, self.initial) = (true, Phase::Content, usize::MAX);
         for &(prefix, uri) in bindings {
-            let mut copy = |raw: &str, offset, budget: &mut Budget| budget.copy(raw, offset);
-            self.bind(prefix, None, &Cow::Borrowed(uri), 0, &mut copy)?;
+            self.bind(prefix, None, &Cow::Borrowed(uri), 0, CopyInput)?;
         }
         Ok(self)
     }
@@ -737,7 +799,6 @@ impl<'source> ParserState<'source> {
         let Self {
             bindings,
             namespace_index,
-            indexed,
             budget,
             lent_names,
             default_binding,
@@ -759,7 +820,7 @@ impl<'source> ParserState<'source> {
             for name in names.filter(|name| name.namespace() == Some(LENT)) {
                 let index = match name.prefix() {
                     None => default_binding.map(|slot| slot.get() - 1),
-                    Some(prefix) => bound_in(bindings, namespace_index, *indexed, prefix),
+                    Some(prefix) => bound_in(bindings, namespace_index.as_ref(), prefix),
                 }
                 .expect("lent namespace is in scope");
                 name.set_namespace(Some(Cow::Borrowed(bindings[index].uri.as_ref())));
@@ -829,76 +890,51 @@ impl<'source> ParserState<'source> {
     }
 
     /// The active binding index for `prefix`.
+    #[inline]
     fn bound(&self, prefix: &str) -> Option<usize> {
         if prefix.is_empty() {
             self.default_binding.map(|slot| slot.get() - 1)
         } else {
-            bound_in(&self.bindings, &self.namespace_index, self.indexed, prefix)
+            bound_in(&self.bindings, self.namespace_index.as_ref(), prefix)
         }
     }
 
-    /// The interned identity of an active URI and its binding count (counts
-    /// are kept only while indexed; linear scopes search the binding stack).
-    fn interned(&self, uri: &str) -> Option<(NamespaceId, usize)> {
-        if self.indexed {
-            return self
-                .namespace_ids
-                .get(uri)
-                .map(|entry| (entry.id, entry.bindings));
+    fn interned(&self, uri: &str) -> Option<NamespaceId> {
+        if let Some(index) = &self.namespace_index {
+            return index.ids.get(uri).copied();
         }
         self.bindings
             .iter()
             .rev()
-            .find_map(|binding| match binding.namespace {
-                Some(id @ NamespaceId::Declared(_)) if binding.uri == uri => Some((id, 0)),
-                _ => None,
-            })
+            .find(|binding| binding.uri == uri)
+            .and_then(|binding| binding.namespace)
     }
 
     /// Builds the prefix index once a scope outgrows linear search. Keys
     /// were charged when their bindings were retained.
     fn index_bindings(&mut self, offset: usize) -> Result<(), Error> {
-        if self.indexed || self.bindings.len() <= INDEXED_SCOPE {
+        if self.bindings.len() <= INDEXED_SCOPE || self.namespace_index.is_some() {
             return Ok(());
         }
-        let allocation = || Error::new(ErrorKind::Allocation, offset);
-        let key = |value: &Cow<'source, str>| -> Result<Cow<'source, str>, Error> {
-            Ok(match value {
-                Cow::Borrowed(value) => Cow::Borrowed(*value),
-                Cow::Owned(value) => {
-                    let mut key = String::new();
-                    key.try_reserve(value.len()).map_err(|_| allocation())?;
-                    key.push_str(value);
-                    Cow::Owned(key)
-                }
-            })
-        };
-        let mut index = HashMap::new();
-        let mut ids: HashMap<Cow<'source, str>, NamespaceEntry> = HashMap::new();
-        index
-            .try_reserve(self.bindings.len())
-            .map_err(|_| allocation())?;
-        ids.try_reserve(self.bindings.len())
-            .map_err(|_| allocation())?;
+        let key = |value: &Cow<'source, str>| crate::fallible::cow(value).at(offset);
+        let mut prefixes = HashMap::new();
+        let mut ids = HashMap::new();
+        prefixes.try_reserve(self.bindings.len()).at(offset)?;
+        ids.try_reserve(self.bindings.len()).at(offset)?;
         for (position, binding) in self.bindings.iter().enumerate() {
-            index.insert(key(&binding.prefix)?, position);
-            if let Some(id @ NamespaceId::Declared(_)) = binding.namespace {
-                if let Some(entry) = ids.get_mut(binding.uri.as_ref()) {
-                    entry.bindings += 1;
-                } else {
-                    ids.insert(key(&binding.uri)?, NamespaceEntry { id, bindings: 1 });
-                }
+            prefixes.insert(key(&binding.prefix)?, position);
+            let id = NamespaceId::Declared(position);
+            if binding.namespace == Some(id) {
+                ids.insert(key(&binding.uri)?, id);
             }
         }
-        self.namespace_index = index;
-        self.namespace_ids = ids;
-        self.indexed = true;
+        self.namespace_index = Some(NamespaceIndex { prefixes, ids });
         Ok(())
     }
 
     /// Reuses returned attribute capacity.
     fn take_attributes<'event>(&mut self) -> Vec<Attribute<'event>> {
-        emptied(std::mem::take(&mut self.attribute_storage))
+        std::mem::take(&mut self.attribute_storage)
     }
 
     /// The next start tag has `values` quoted values (counted by the
@@ -910,25 +946,22 @@ impl<'source> ParserState<'source> {
     }
 
     /// Keeps the capacity of a list whose event has been delivered.
-    pub(crate) fn recycle_attributes(&mut self, attributes: Vec<Attribute<'static>>) {
+    pub(crate) fn recycle_attributes(&mut self, attributes: Vec<Attribute<'_>>) {
         if attributes.capacity() > self.attribute_storage.capacity() {
-            self.attribute_storage = attributes;
+            self.attribute_storage = emptied(attributes);
         }
     }
 
     #[inline(always)]
     fn open_name(&self) -> Option<&str> {
-        self.stack.last().map(|frame| match &frame.qualified {
-            FrameName::Retained(name) => name.as_ref(),
-            FrameName::Pooled(range) => &self.frame_names[range.clone()],
-        })
+        Some(self.stack.last()?.qualified.get(&self.frame_names))
     }
 
     #[inline]
     fn pop_frame(&mut self) {
         let frame = self.stack.pop().expect("matched frame");
-        if let FrameName::Pooled(range) = &frame.qualified {
-            self.frame_names.truncate(range.start);
+        if let FrameName::Pooled(start) = frame.qualified {
+            self.frame_names.truncate(start);
         }
         self.leave(frame.bindings_start);
     }
@@ -1034,33 +1067,31 @@ impl<'source> ParserState<'source> {
     /// `retain` borrows slice input or copies streaming structural strings.
     /// Token bytes are already UTF-8 and XML-character validated by the frontend.
     #[inline(always)]
-    pub(crate) fn process_token<'event, F>(
+    pub(crate) fn process_token<'event>(
         &mut self,
         kind: TokenKind,
         raw: &'event str,
         range: Range<usize>,
-        retain: F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
-        self.read_token::<false, F>(kind, raw, range, retain)
+        self.read_token::<false>(kind, raw, range, retain)
     }
 
     /// [`ParserState::process_token`] for the slice reader, whose recovery
     /// rereads tokens when `REREADS` ([`ParserState::rereads`]); strict
     /// reading and the other frontends compile without its checks.
-    pub(crate) fn read_token<'event, const REREADS: bool, F>(
+    pub(crate) fn read_token<'event, const REREADS: bool>(
         &mut self,
         kind: TokenKind,
         raw: &'event str,
         range: Range<usize>,
-        mut retain: F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         self.settle();
         let start = range.start;
@@ -1082,9 +1113,7 @@ impl<'source> ParserState<'source> {
         // Every arm yields the result type returned here, so a tag's event
         // passes through without being re-laid-out.
         let event = match kind {
-            TokenKind::Start => {
-                self.start_element::<REREADS, false, F>(raw, start, &mut retain, None)
-            }
+            TokenKind::Start => self.start_element::<REREADS, false>(raw, start, retain, None),
             TokenKind::End => self.end_element(raw, start),
             TokenKind::Text => 'text: {
                 let raw = match REREADS && !self.flags.substitutes() {
@@ -1098,7 +1127,7 @@ impl<'source> ParserState<'source> {
                     Ok(changed) => changed,
                     Err(relative) => {
                         self.recover_markup(Error::new(ErrorKind::Syntax, start + relative))?;
-                        needs_normalization(raw, false, true)
+                        ValueKind::Text.changes(raw)
                     }
                 };
                 let text =
@@ -1121,20 +1150,14 @@ impl<'source> ParserState<'source> {
                 if crate::tokenizer::find(body.as_bytes(), b"--").is_some() || body.ends_with('-') {
                     self.recover_markup(Error::new(ErrorKind::Syntax, start))?;
                 }
-                Ok(Some(Event::Comment(self.normalized::<REREADS>(
-                    body,
-                    start + 4,
-                    false,
-                    false,
-                    true,
-                )?)))
+                Ok(Some(Event::Comment(self.literal(body, start + 4)?)))
             }
             TokenKind::Cdata => {
                 if !self.in_content() {
                     return Err(Error::new(ErrorKind::TextOutsideRoot, start));
                 }
                 let body = delimited_body(raw, "<![CDATA[", "]]>", start)?;
-                let value = self.normalized::<REREADS>(body, start + 9, false, false, true)?;
+                let value = self.literal(body, start + 9)?;
                 Ok(Some(self.cdata(value)))
             }
             TokenKind::Instruction => self.instruction::<REREADS>(raw, start),
@@ -1169,7 +1192,8 @@ impl<'source> ParserState<'source> {
             return Ok(None);
         }
         let text = raw.get(prefix..).unwrap_or_default();
-        let text = self.normalized::<REREADS>(text, start + prefix, false, true, true)?;
+        let text =
+            self.character_data(text, start + prefix, ValueKind::Text.changes(text), false)?;
         Ok(Some(Event::Text(text)))
     }
 
@@ -1182,55 +1206,45 @@ impl<'source> ParserState<'source> {
         repairs: bool,
     ) -> Result<Cow<'a, str>, Error> {
         if changed || repairs {
-            self.normalize(text, offset, (false, true), repairs, self.lends_namespaces)
+            let lent = self.lends_namespaces;
+            self.normalize(text, offset, ValueKind::Text, repairs, lent)
         } else {
             Ok(Cow::Borrowed(text))
         }
     }
 
-    /// A value after XML normalization; `REPAIRS`: the frontend may repair
-    /// characters ([`ParserState::rereading`]). A changed value is `lent`
-    /// from the parser's storage when events are (see `LENT_VALUE`).
-    /// Inlined: most values need no normalization and cost only the scan.
-    #[inline(always)]
-    fn normalized<'event, const REPAIRS: bool>(
-        &mut self,
-        raw: &'event str,
-        offset: usize,
-        attribute: bool,
-        references: bool,
-        lent: bool,
-    ) -> Result<Cow<'event, str>, Error> {
-        let repairs = REPAIRS && self.repairs_characters;
-        if repairs || needs_normalization(raw, attribute, references) {
-            let lent = lent && self.lends_namespaces;
-            return self.normalize(raw, offset, (attribute, references), repairs, lent);
+    /// Comment, CDATA and PI bodies have already passed character checks.
+    /// Only physical line ends can change their spelling.
+    fn literal<'a>(&mut self, raw: &'a str, offset: usize) -> Result<Cow<'a, str>, Error> {
+        let kind = ValueKind::Literal;
+        if kind.changes(raw) {
+            self.normalize(raw, offset, kind, false, self.lends_namespaces)
+        } else {
+            Ok(Cow::Borrowed(raw))
         }
-        Ok(Cow::Borrowed(raw))
     }
 
-    /// [`ParserState::normalized`] of a value that changes or, when
-    /// `repairs`, may have characters to repair.
+    /// The scanner found a change or recovery may have characters to repair.
     #[inline(never)]
     fn normalize<'event>(
         &mut self,
         raw: &'event str,
         offset: usize,
-        (attribute, references): (bool, bool),
+        kind: ValueKind,
         repairs: bool,
         lent: bool,
     ) -> Result<Cow<'event, str>, Error> {
         if repairs {
-            if let Some(repaired) = self.repaired(raw, offset, attribute, references)? {
+            if let Some(repaired) = self.repaired(raw, offset, kind)? {
                 return Ok(Cow::Owned(repaired));
             }
-            if !needs_normalization(raw, attribute, references) {
+            if !kind.changes(raw) {
                 return Ok(Cow::Borrowed(raw));
             }
         }
         self.budget.charge_owned(raw.len(), offset)?;
-        let recover = |error| self.budget.recover(error);
-        if lent {
+        let mut owned = String::new();
+        let (out, ranges) = if lent {
             // Normalization never lengthens a value, so the storage stays
             // within the token's size.
             let lent = match &mut self.lent {
@@ -1240,47 +1254,78 @@ impl<'source> ParserState<'source> {
             if lent.ranges.is_empty() {
                 lent.values.clear();
             }
-            let start = lent.values.len();
-            normalize_text(
-                raw,
-                offset,
-                (attribute, references, !self.replacement),
-                &mut lent.values,
-                recover,
-            )?;
-            lent.ranges
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-            lent.ranges.push(start..lent.values.len());
+            (&mut lent.values, Some(&mut lent.ranges))
+        } else {
+            if !self.copies_names {
+                owned = self.take_spare();
+            }
+            (&mut owned, None)
+        };
+        let start = out.len();
+        normalize_text(raw, offset, (kind, !self.replacement), out, |error| {
+            self.budget.recover(error)
+        })?;
+        if let Some(ranges) = ranges {
+            ranges.try_reserve(1).at(offset)?;
+            ranges.push(start..out.len());
             self.lent_values = true;
-            return Ok(Cow::Borrowed(LENT_VALUE));
+            Ok(Cow::Borrowed(LENT_VALUE))
+        } else {
+            Ok(Cow::Owned(owned))
         }
-        let mut value = String::new();
-        let options = (attribute, references, !self.replacement);
-        normalize_text(raw, offset, options, &mut value, recover)?;
-        Ok(Cow::Owned(value))
     }
 
-    /// `normalized` over text with characters outside `Char`, which
-    /// recovery repairs first (see `repairs_characters`); `None` without any.
+    /// Report invalid characters before expanding any references. The
+    /// second cursor maps later diagnostics back to the original input.
     #[cold]
     fn repaired(
         &mut self,
         raw: &str,
         offset: usize,
-        attribute: bool,
-        references: bool,
+        kind: ValueKind,
     ) -> Result<Option<String>, Error> {
-        if crate::escape::invalid_char(raw).is_none() {
+        let mut invalid = crate::escape::invalid_spans(raw).peekable();
+        if invalid.peek().is_none() {
             return Ok(None);
         }
         self.budget.charge_owned(raw.len(), offset)?;
         let mut recover = |error| self.budget.recover(error);
-        let repaired = crate::escape::repair_characters(raw, offset, attribute, &mut recover)?;
-        let mut unrepair = crate::escape::Unrepair::new(raw, offset, attribute);
-        let mut original = |error: Error| Error::new(error.kind, unrepair.original(error.offset));
+        let replacement = if kind == ValueKind::Attribute {
+            "\u{fffd}"
+        } else {
+            ""
+        };
+        let mut repaired = String::new();
+        repaired.try_reserve(raw.len()).at(offset)?;
+        let mut from = 0;
+        for span in invalid.clone() {
+            recover(Error::new(ErrorKind::InvalidCharacter, offset + span.start))?;
+            let run = &raw[from..span.start];
+            // A one-byte control can expand to the three-byte replacement.
+            repaired
+                .try_reserve(run.len() + replacement.len())
+                .at(offset)?;
+            repaired.push_str(run);
+            repaired.push_str(replacement);
+            from = span.end;
+        }
+        repaired.try_reserve(raw.len() - from).at(offset)?;
+        repaired.push_str(&raw[from..]);
+
+        let (mut source, mut target) = (0, offset);
+        let mut original = |error: Error| {
+            while let Some(span) =
+                invalid.next_if(|s| error.offset >= target + (s.start - source) + replacement.len())
+            {
+                target += span.start - source + replacement.len();
+                source = span.end;
+            }
+            let end = invalid.peek().map_or(raw.len(), |s| s.start);
+            let at = source + error.offset.saturating_sub(target).min(end - source);
+            Error::new(error.kind, offset + at)
+        };
         let mut value = String::new();
-        let options = (attribute, references, true);
+        let options = (kind, true);
         normalize_text(&repaired, offset, options, &mut value, |error| {
             recover(original(error))
         })
@@ -1394,7 +1439,7 @@ impl<'source> ParserState<'source> {
         self.note_catalog(target, data, start)?;
         Ok(Some(Event::ProcessingInstruction {
             target: Cow::Borrowed(target),
-            data: self.normalized::<REREADS>(data, offset, false, false, true)?,
+            data: self.literal(data, offset)?,
         }))
     }
 
@@ -1416,18 +1461,16 @@ impl<'source> ParserState<'source> {
 
     /// A start tag; `DTD` tags also read `declarations` (attribute
     /// normalization, kept references and defaults).
-    fn start_element<'event, const REREADS: bool, const DTD: bool, F>(
+    fn start_element<'event, const REREADS: bool, const DTD: bool>(
         &mut self,
         raw: &'event str,
         start: usize,
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
         declarations: Option<&mut TagDeclarations<'_>>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
-        let mut declarations = if DTD { declarations } else { None };
         if raw.len() < 2 || !raw.starts_with('<') {
             return Err(Error::new(ErrorKind::Syntax, start));
         }
@@ -1438,7 +1481,7 @@ impl<'source> ParserState<'source> {
             self.budget
                 .recover(Error::new(ErrorKind::UnexpectedEof, start))?;
         }
-        let mut empty = !closed || raw.as_bytes()[raw.len() - 2] == b'/';
+        let empty = !closed || raw.as_bytes()[raw.len() - 2] == b'/';
         let content_end = raw.len() - usize::from(closed) - usize::from(closed && empty);
         let mut scan = TagScanner {
             raw: &raw[1..content_end],
@@ -1464,17 +1507,41 @@ impl<'source> ParserState<'source> {
         };
         let (element_prefix, _) = self.qname_parts(qualified, split, start + 1)?;
         let element_prefix = element_prefix.and_then(|prefix| NonZeroUsize::new(prefix.len()));
-        if let Some(declarations) = declarations.as_deref_mut() {
-            declarations.element(qualified);
-            self.budget.kept.clear();
-        }
-        let bindings_start = self.bindings.len();
         let mut attributes = self.take_attributes();
         let expected = usize::from(std::mem::take(&mut self.expected_attributes));
         if attributes.capacity() < expected {
-            attributes
-                .try_reserve_exact(expected)
-                .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
+            attributes.try_reserve_exact(expected).at(start)?;
+        }
+        let tag = StartTag {
+            qualified,
+            prefix: element_prefix,
+            start,
+            empty,
+            first: 0,
+            bindings_start: self.bindings.len(),
+        };
+        let (name, empty) =
+            self.finish_tag::<REREADS, DTD>(tag, &mut attributes, retain, declarations, scan)?;
+        Ok(Some(element_event(name, attributes, empty)))
+    }
+
+    fn finish_tag<'event, const REREADS: bool, const DTD: bool>(
+        &mut self,
+        mut tag: StartTag<'event>,
+        attributes: &mut Vec<Attribute<'event>>,
+        retain: impl Retain<'event, 'source>,
+        declarations: Option<&mut TagDeclarations<'_>>,
+        mut scan: TagScanner<'event>,
+    ) -> Result<(Name<'event>, bool), Error>
+    where
+        'source: 'event,
+    {
+        let mut declarations = if DTD { declarations } else { None };
+        let start = tag.start;
+        let qualified = tag.qualified;
+        if let Some(declarations) = declarations.as_deref_mut() {
+            declarations.element(qualified);
+            self.budget.kept.clear();
         }
         let mut xml_id = None;
         loop {
@@ -1485,7 +1552,7 @@ impl<'source> ParserState<'source> {
                 // reads on from there.
                 Err(error) => {
                     self.reread(error, start, error.offset)?;
-                    empty = true;
+                    tag.empty = true;
                     break;
                 }
             };
@@ -1493,7 +1560,7 @@ impl<'source> ParserState<'source> {
             let value = attribute.literal;
             let offset = attribute.name_offset;
             let value_offset = attribute.value_offset;
-            if attributes.len() == self.budget.limits.max_attributes {
+            if attributes.len() - tag.first == self.budget.limits.max_attributes {
                 return Err(Error::new(
                     ErrorKind::LimitExceeded(Limit::Attributes),
                     offset,
@@ -1519,13 +1586,19 @@ impl<'source> ParserState<'source> {
             } else if attribute.plain && !(REREADS && self.repairs_characters) {
                 Cow::Borrowed(value)
             } else {
-                match self.normalized::<REREADS>(value, value_offset, true, true, lent) {
+                match self.normalize(
+                    value,
+                    value_offset,
+                    ValueKind::Attribute,
+                    REREADS && self.repairs_characters,
+                    lent && self.lends_namespaces,
+                ) {
                     Ok(value) => value,
                     // Recovery from a character reference libxml2 reads as
                     // zero, which ends the element (see `normalize_into`).
                     Err(error) if error.kind == ErrorKind::InvalidReference && self.recovers() => {
                         self.rewind = Some(error.offset);
-                        empty = true;
+                        tag.empty = true;
                         break;
                     }
                     Err(error) => return Err(error),
@@ -1545,13 +1618,11 @@ impl<'source> ParserState<'source> {
                 }
             }
             if let Some(bound_prefix) = declaration
-                && !self.declare(bound_prefix, &value, bindings_start, offset, retain)?
+                && !self.declare(bound_prefix, &value, tag.bindings_start, offset, retain)?
             {
                 continue;
             }
-            attributes
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+            attributes.try_reserve(1).at(offset)?;
             if let Some(kept) = kept {
                 self.keep(attributes.len(), kept, offset)?;
             }
@@ -1574,18 +1645,45 @@ impl<'source> ParserState<'source> {
                 {
                     xml_id.get_or_insert(start);
                 }
-                self.default_attribute(&mut attributes, default, start, retain)?;
+                self.default_attribute(attributes, default, start, retain)?;
             }
         }
-        let name = self.resolve_name(Cow::Borrowed(qualified), element_prefix, start + 1)?;
-        match &mut attributes[..] {
+        self.resolve_tag(tag, attributes, xml_id, retain)
+    }
+
+    // Only after the last declaration can we resolve earlier fields.
+    #[inline(always)]
+    fn resolve_tag<'event>(
+        &mut self,
+        tag: StartTag<'event>,
+        attributes: &mut [Attribute<'event>],
+        xml_id: Option<usize>,
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<(Name<'event>, bool), Error>
+    where
+        'source: 'event,
+    {
+        let start = tag.start;
+        let name = self.resolve_name(Cow::Borrowed(tag.qualified), tag.prefix, start + 1)?;
+        let mut seen = 0u64;
+        match &mut attributes[tag.first..] {
+            // Distinct, unprefixed ordinary names need no namespace lookup.
+            // A possible collision falls through to exact expanded names.
+            fields
+                if (SMALL_ATTRIBUTES + 1..=u64::BITS as usize).contains(&fields.len())
+                    && fields.iter().all(|a| {
+                        let bit = name_bit(a.name.qualified());
+                        let fresh = seen & bit == 0;
+                        seen |= bit;
+                        fresh && a.name.prefix().is_none() && a.name.qualified() != "xmlns"
+                    }) => {}
             [] => {}
             [attribute] => _ = self.resolve_attribute(&mut attribute.name, start)?,
             attributes => self.resolve_attributes(attributes, start)?,
         }
         // An unbound element prefix is reported after its attributes', as
         // in libxml2.
-        if element_prefix.is_some() && name.namespace().is_none() {
+        if tag.prefix.is_some() && name.namespace().is_none() {
             let error = Error::new(ErrorKind::Namespace, start + 1);
             self.budget.recover(error)?;
         }
@@ -1594,46 +1692,45 @@ impl<'source> ParserState<'source> {
             self.budget.recover(Error::new(warning, offset))?;
         }
         self.enter(
-            qualified,
-            element_prefix,
-            empty,
-            bindings_start,
+            tag.qualified,
+            tag.prefix,
+            tag.empty,
+            tag.bindings_start,
             start,
             retain,
         )?;
-        Ok(Some(element_event(name, attributes, empty)))
+        Ok((name, tag.empty))
     }
 
     #[inline(always)]
-    fn enter<'event, F>(
+    fn enter<'event>(
         &mut self,
         qualified: &'event str,
         prefix_length: Option<NonZeroUsize>,
         empty: bool,
         bindings_start: usize,
         start: usize,
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<(), Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         if empty {
             self.leave(bindings_start);
         } else {
             reserve_frame(&mut self.stack, start)?;
-            let qualified = if self.copies_names {
+            let qualified = if let Some(name) = retain.borrow(qualified) {
+                FrameName::Borrowed(name)
+            } else {
                 self.budget.charge_owned(qualified.len(), start + 1)?;
                 if self.frame_names.capacity() - self.frame_names.len() < qualified.len() {
                     self.frame_names
                         .try_reserve(qualified.len().max(self.frame_names.len()).max(8 * FRAMES))
-                        .map_err(|_| Error::new(ErrorKind::Allocation, start + 1))?;
+                        .at(start + 1)?;
                 }
                 let begin = self.frame_names.len();
                 self.frame_names.push_str(qualified);
-                FrameName::Pooled(begin..self.frame_names.len())
-            } else {
-                FrameName::Retained(retain(qualified, start + 1, &mut self.budget)?)
+                FrameName::Pooled(begin)
             };
             self.stack.push(Frame {
                 prefix_length,
@@ -1647,7 +1744,7 @@ impl<'source> ParserState<'source> {
 
     /// A start tag that reads the declarations of `catalog`, with
     /// literals from `source`.
-    pub(crate) fn process_dtd_start<'event, F>(
+    pub(crate) fn process_dtd_start<'event>(
         &mut self,
         raw: &'event str,
         start: usize,
@@ -1655,18 +1752,16 @@ impl<'source> ParserState<'source> {
             &mut crate::dtd_catalog::DtdCatalog,
             crate::dtd::LiteralSource,
         ),
-        retain: &mut F,
+        retain: impl Retain<'event, 'source>,
     ) -> Result<Option<Event<'event>>, Error>
     where
         'source: 'event,
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
     {
         self.settle();
         self.check_event_limit(start)?;
         self.check_token_start(TokenKind::Start, start)?;
         let mut declarations = TagDeclarations::new(catalog, source);
-        let event =
-            self.start_element::<false, true, F>(raw, start, retain, Some(&mut declarations));
+        let event = self.start_element::<false, true>(raw, start, retain, Some(&mut declarations));
         if event.is_ok() {
             self.events += 1;
         }
@@ -1679,17 +1774,14 @@ impl<'source> ParserState<'source> {
         clippy::ptr_arg,
         reason = "retention distinguishes normalized and borrowed values"
     )]
-    fn declare<'event, F>(
+    fn declare<'event>(
         &mut self,
         bound_prefix: &'event str,
         value: &Cow<'event, str>,
         bindings_start: usize,
         offset: usize,
-        retain: &mut F,
-    ) -> Result<bool, Error>
-    where
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
-    {
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<bool, Error> {
         let redundant = self.redundant(bound_prefix, value, bindings_start);
         if invalid_namespace_binding(bound_prefix, value) {
             self.budget
@@ -1733,25 +1825,20 @@ impl<'source> ParserState<'source> {
         reason = "a borrowed value is retained, an owned one copied"
     )]
     #[inline(always)]
-    fn bind<'event, F>(
+    fn bind<'event>(
         &mut self,
         prefix: &str,
         source: Option<&'event str>,
         value: &Cow<'event, str>,
         offset: usize,
-        retain: &mut F,
-    ) -> Result<(), Error>
-    where
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
-    {
-        let retained = |retain: &mut F, budget: &mut Budget| match source {
-            Some(source) => retain(source, offset, budget),
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<(), Error> {
+        let retained = |budget: &mut Budget| match source {
+            Some(source) => retain.keep(source, offset, budget),
             None => budget.copy(prefix, offset),
         };
         let namespace = self.intern_namespace(value, offset, retain)?;
-        self.bindings
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        self.bindings.try_reserve(1).at(offset)?;
         // A streaming state's `retain` is `Budget::copy`: the same charge,
         // into a recycled string.
         let (retained_prefix, uri) = if self.copies_names {
@@ -1761,24 +1848,27 @@ impl<'source> ParserState<'source> {
             )
         } else {
             (
-                retained(retain, &mut self.budget)?,
-                self.retain_value(value, offset, retain)?,
+                retained(&mut self.budget)?,
+                Self::retain_value(&mut self.budget, value, offset, retain)?,
             )
         };
-        let previous = self.bound(prefix);
-        if !self.indexed {
+        let previous = if let Some(index) = &mut self.namespace_index {
+            if let Some(slot) = index.prefixes.get_mut(prefix) {
+                Some(std::mem::replace(slot, self.bindings.len()))
+            } else {
+                index.prefixes.try_reserve(1).at(offset)?;
+                let key = retained(&mut self.budget)?;
+                index.prefixes.insert(key, self.bindings.len());
+                None
+            }
+        } else {
+            let previous = self.bound(prefix);
             if previous.is_none() && self.copies_names {
                 self.budget.charge_owned(prefix.len(), offset)?;
             }
-        } else if let Some(slot) = self.namespace_index.get_mut(prefix) {
-            *slot = self.bindings.len();
-        } else {
-            self.namespace_index
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-            let key = retained(retain, &mut self.budget)?;
-            self.namespace_index.insert(key, self.bindings.len());
-        }
+            previous
+        };
+        self.saw_owned_uri |= matches!(uri, Cow::Owned(_));
         self.bindings.push(Binding {
             prefix: retained_prefix,
             uri,
@@ -1794,14 +1884,14 @@ impl<'source> ParserState<'source> {
     /// [`crate::uri::has_scheme`], remembered for the last URI up to 64 bytes.
     #[inline]
     fn has_scheme(&mut self, uri: &str) -> Option<bool> {
-        if let Some(declared) = &self.declared
+        if let Some(declared) = &self.scratch
             && declared.uri == uri
             && !uri.is_empty()
         {
             return declared.scheme;
         }
         let found = crate::uri::has_scheme(uri);
-        let declared = self.declared.get_or_insert_default();
+        let declared = self.scratch.get_or_insert_default();
         if uri.len() <= 64 && declared.uri.try_reserve(uri.len()).is_ok() {
             declared.uri.clear();
             declared.uri.push_str(uri);
@@ -1814,39 +1904,28 @@ impl<'source> ParserState<'source> {
     #[inline]
     fn spare_copy(&mut self, text: &str, offset: usize) -> Result<Cow<'source, str>, Error> {
         self.budget.charge_owned(text.len(), offset)?;
-        let spare = self
-            .declared
-            .as_mut()
-            .and_then(|declared| declared.spare.pop());
-        let mut copy = spare.unwrap_or_default();
-        copy.try_reserve(text.len())
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        let mut copy = self.take_spare();
+        copy.try_reserve(text.len()).at(offset)?;
         copy.push_str(text);
         Ok(Cow::Owned(copy))
     }
 
     /// Records the kept-reference form of the attribute at `position`.
     fn keep(&mut self, position: usize, form: String, offset: usize) -> Result<(), Error> {
-        self.budget
-            .kept
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        self.budget.kept.try_reserve(1).at(offset)?;
         self.budget.kept.push((position, form));
         Ok(())
     }
 
     /// Adds a defaulted attribute to the tag at `start`; its failures,
     /// unlike a specified attribute's, are fatal.
-    fn default_attribute<'event, F>(
+    fn default_attribute<'event>(
         &mut self,
         attributes: &mut Vec<Attribute<'event>>,
         (name, value, kept): Defaulted,
         start: usize,
-        retain: &mut F,
-    ) -> Result<(), Error>
-    where
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
-    {
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<(), Error> {
         let fail = |kind| Error::new(kind, start);
         let (prefix, local) = crate::name::default_qname(&name);
         let prefix_length = prefix.and_then(|prefix| NonZeroUsize::new(prefix.len()));
@@ -1888,18 +1967,15 @@ impl<'source> ParserState<'source> {
         clippy::ptr_arg,
         reason = "borrowed input and owned normalized values require different retention"
     )]
-    fn retain_value<'event, F>(
-        &mut self,
+    fn retain_value<'event>(
+        budget: &mut Budget,
         value: &Cow<'event, str>,
         offset: usize,
-        retain: &mut F,
-    ) -> Result<Cow<'source, str>, Error>
-    where
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
-    {
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<Cow<'source, str>, Error> {
         match value {
-            Cow::Borrowed(raw) => retain(raw, offset, &mut self.budget),
-            Cow::Owned(value) => self.budget.copy(value, offset),
+            Cow::Borrowed(raw) => retain.keep(raw, offset, budget),
+            Cow::Owned(value) => budget.copy(value, offset),
         }
     }
 
@@ -1907,60 +1983,36 @@ impl<'source> ParserState<'source> {
         clippy::ptr_arg,
         reason = "the interner preserves borrowed input and charges owned copies"
     )]
-    fn intern_namespace<'event, F>(
+    fn intern_namespace<'event>(
         &mut self,
         uri: &Cow<'event, str>,
         offset: usize,
-        retain: &mut F,
-    ) -> Result<Option<NamespaceId>, Error>
-    where
-        F: FnMut(&'event str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
-    {
+        retain: impl Retain<'event, 'source>,
+    ) -> Result<Option<NamespaceId>, Error> {
         if uri.is_empty() {
             return Ok(None);
         }
         if uri == XML {
             return Ok(Some(NamespaceId::Xml));
         }
-        if !self.indexed {
-            if let Some((id, _)) = self.interned(uri) {
-                return Ok(Some(id));
-            }
-            // Charge the URI exactly as retaining it as an index key would.
-            if matches!(uri, Cow::Owned(_)) || self.copies_names {
-                self.budget.charge_owned(uri.len(), offset)?;
-            }
-            let id = NamespaceId::Declared(self.next_namespace);
-            self.next_namespace = self
-                .next_namespace
-                .checked_add(1)
-                .ok_or(Error::new(ErrorKind::Allocation, offset))?;
+        if let Some(id) = self.interned(uri) {
             return Ok(Some(id));
         }
-        if let Some(entry) = self.namespace_ids.get_mut(uri.as_ref()) {
-            entry.bindings = entry
-                .bindings
-                .checked_add(1)
-                .ok_or(Error::new(ErrorKind::Allocation, offset))?;
-            return Ok(Some(entry.id));
+        let id = NamespaceId::Declared(self.bindings.len());
+        if let Some(index) = &mut self.namespace_index {
+            index.ids.try_reserve(1).at(offset)?;
+            let key = Self::retain_value(&mut self.budget, uri, offset, retain)?;
+            index.ids.insert(key, id);
+        } else if matches!(uri, Cow::Owned(_)) || self.copies_names {
+            // Charge the URI exactly as retaining it as an index key would.
+            self.budget.charge_owned(uri.len(), offset)?;
         }
-        self.namespace_ids
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-        let key = self.retain_value(uri, offset, retain)?;
-        let id = NamespaceId::Declared(self.next_namespace);
-        self.next_namespace = self
-            .next_namespace
-            .checked_add(1)
-            .ok_or(Error::new(ErrorKind::Allocation, offset))?;
-        self.namespace_ids
-            .insert(key, NamespaceEntry { id, bindings: 1 });
         Ok(Some(id))
     }
 
     /// Resolves an element QName whose prefix split was already validated;
     /// an unbound prefix leaves it in no namespace, unreported.
-    #[inline]
+    #[inline(always)]
     fn resolve_name<'event>(
         &mut self,
         qualified: Cow<'event, str>,
@@ -1970,22 +2022,51 @@ impl<'source> ParserState<'source> {
     where
         'source: 'event,
     {
-        let mut name = Name::from_validated_parts(qualified, prefix_length, None);
-        if prefix_length.is_none() {
-            if let Some(slot) = self.default_binding {
-                match self.bindings[slot.get() - 1].uri {
-                    Cow::Borrowed(uri) => {
-                        name.set_namespace((!uri.is_empty()).then_some(Cow::Borrowed(uri)))
-                    }
-                    Cow::Owned(_) => {
-                        self.resolve_namespace(&mut name, false, offset)?;
-                    }
-                }
+        let namespace = match prefix_length {
+            None if self.default_binding.is_none() => None,
+            _ => {
+                let prefix = prefix_length.map_or("", |n| &qualified[..n.get()]);
+                self.resolve_uri(prefix, offset)?.map(|(uri, _)| uri)
             }
-        } else {
-            self.resolve_namespace(&mut name, false, offset)?;
+        };
+        Ok(Name::from_validated_parts(
+            qualified,
+            prefix_length,
+            namespace,
+        ))
+    }
+
+    /// Resolve an explicit prefix or the default (""). Aliases share an
+    /// identity, but the active binding determines the cost of its URI.
+    fn resolve_uri(
+        &mut self,
+        prefix: &str,
+        offset: usize,
+    ) -> Result<Option<(Cow<'source, str>, NamespaceId)>, Error> {
+        match prefix {
+            "xml" => return Ok(Some((Cow::Borrowed(XML), NamespaceId::Xml))),
+            "xmlns" => return Ok(None),
+            _ => {}
         }
-        Ok(name)
+        let Some(slot) = self.bound(prefix) else {
+            return Ok(None);
+        };
+        let binding = &self.bindings[slot];
+        let Some(id) = binding.namespace else {
+            return Ok(None);
+        };
+        let uri = match &binding.uri {
+            Cow::Borrowed(uri) => Cow::Borrowed(*uri),
+            Cow::Owned(uri) if self.lends_namespaces => {
+                if self.checks_output {
+                    self.budget.charge_owned(uri.len(), offset)?;
+                }
+                self.lent_names = true;
+                Cow::Borrowed(LENT)
+            }
+            Cow::Owned(uri) => self.budget.copy(uri, offset)?,
+        };
+        Ok(Some((uri, id)))
     }
 
     /// Resolves two or more attribute names, reporting duplicates.
@@ -2014,7 +2095,7 @@ impl<'source> ParserState<'source> {
                 identities[index] = self.resolve_attribute(&mut attributes[index].name, start)?;
                 let (prior, rest) = attributes.split_at(index);
                 let name = &rest[0].name;
-                let bit = name_length_bit(expanded(name).0);
+                let bit = name_bit(expanded(name).0);
                 let possible = seen & bit != 0;
                 seen |= bit;
                 if possible
@@ -2028,92 +2109,57 @@ impl<'source> ParserState<'source> {
                     self.budget.recover(duplicate(lexical))?;
                 }
             }
-        } else if attributes.len() <= HASHED_ATTRIBUTES {
-            // Resolved in order up to the first failure, as below.
-            let mut identities = [None; HASHED_ATTRIBUTES];
-            let mut resolved = attributes.len();
-            let mut failure = None;
-            for (index, attribute) in attributes.iter_mut().enumerate() {
-                match self.resolve_attribute(&mut attribute.name, start) {
-                    Ok(identity) => identities[index] = identity,
-                    Err(error) => {
-                        (resolved, failure) = (index, Some(error));
-                        break;
-                    }
-                }
-            }
-            // Open addressing at load <= 1/2; a slot holds index + 1.
-            let mut slots = [0u8; 2 * HASHED_ATTRIBUTES];
-            let same = |a: usize, b: usize| {
-                identities[a] == identities[b]
-                    && expanded(&attributes[a].name).0 == expanded(&attributes[b].name).0
-            };
-            let found = (0..resolved).any(|index| {
-                let hash = name_hash(expanded(&attributes[index].name).0, identities[index]);
-                let mut slot = (hash >> (u64::BITS - slots.len().ilog2())) as usize;
-                loop {
-                    match slots[slot] {
-                        0 => {
-                            slots[slot] = index as u8 + 1;
-                            return false;
-                        }
-                        other if same(usize::from(other - 1), index) => return true,
-                        _ => slot = (slot + 1) % slots.len(),
-                    }
-                }
-            });
-            if found {
-                self.budget
-                    .recover(duplicate(repeated(attributes, start)?))?;
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
-        } else {
-            // Resolve in order up to the first failure. The interleaved check
-            // above would report any duplicate among the resolved attributes
-            // before reaching that failure, so sorting finds the same result.
-            let mut identities = Vec::new();
-            identities
-                .try_reserve(attributes.len())
-                .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
-            let mut failure = None;
-            for attribute in attributes.iter_mut() {
-                match self.resolve_attribute(&mut attribute.name, start) {
-                    Ok(identity) => identities.push(identity),
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            let mut names = Vec::new();
-            names
-                .try_reserve(identities.len())
-                .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
-            names.extend(
-                attributes
-                    .iter()
-                    .zip(identities)
-                    .map(|(attribute, identity)| {
-                        let (local, _) = expanded(&attribute.name);
-                        (sort_key(local), local, identity)
-                    }),
-            );
-            names.sort_unstable();
-            if names.windows(2).any(|pair| pair[0] == pair[1]) {
-                self.budget
-                    .recover(duplicate(repeated(attributes, start)?))?;
-            }
-            if let Some(error) = failure {
-                return Err(error);
-            }
+            return Ok(());
         }
-        Ok(())
+
+        // Resolve in source order through the first failure. Check the
+        // successful prefix for duplicates before propagating that failure.
+        // Keep recoverable namespace diagnostics in resolution order.
+        let (found, resolution) = if attributes.len() <= HASHED_ATTRIBUTES {
+            // Open addressing at load <= 1/2. Slots hold index + 1.
+            let mut slots = [0u8; 2 * HASHED_ATTRIBUTES];
+            let mut identities = [None; HASHED_ATTRIBUTES];
+            let mut found = false;
+            let resolution = (0..attributes.len()).try_for_each(|index| {
+                let (prior, rest) = attributes.split_at_mut(index);
+                let name = &mut rest[0].name;
+                let id = self.resolve_attribute(name, start)?;
+                identities[index] = id;
+                let local = expanded(name).0;
+                let hash = name_hash(local, id);
+                let mut slot = (hash >> (u64::BITS - slots.len().ilog2())) as usize;
+                while let Some(other) = slots[slot].checked_sub(1) {
+                    let other = usize::from(other);
+                    if identities[other] == id && expanded(&prior[other].name).0 == local {
+                        found = true;
+                        return Ok(());
+                    }
+                    slot = (slot + 1) % slots.len();
+                }
+                slots[slot] = index as u8 + 1;
+                Ok(())
+            });
+            (found, resolution)
+        } else {
+            let mut names = Vec::new();
+            names.try_reserve(attributes.len()).at(start)?;
+            let resolution = attributes.iter_mut().try_for_each(|attribute| {
+                let id = self.resolve_attribute(&mut attribute.name, start)?;
+                let local = expanded(&attribute.name).0;
+                names.push((sort_key(local), local, id));
+                Ok(())
+            });
+            names.sort_unstable();
+            (names.windows(2).any(|pair| pair[0] == pair[1]), resolution)
+        };
+        if found {
+            self.budget
+                .recover(duplicate(repeated(attributes, start)?))?;
+        }
+        resolution
     }
 
-    /// Resolves an attribute name as `resolve_namespace` does. An unprefixed
-    /// attribute other than `xmlns` has no namespace, as it was built.
+    /// Only explicit prefixes and namespace declarations need resolution.
     #[inline(always)]
     fn resolve_attribute<'event>(
         &mut self,
@@ -2123,69 +2169,20 @@ impl<'source> ParserState<'source> {
     where
         'source: 'event,
     {
-        if name.prefix().is_none() && name.qualified() != "xmlns" {
-            debug_assert!(name.namespace().is_none());
-            return Ok(None);
-        }
-        self.resolve_namespace(name, true, offset)
-    }
-
-    /// Resolves `name`; an attribute's unbound prefix is a namespace error
-    /// at `offset`, its start tag.
-    fn resolve_namespace<'event>(
-        &mut self,
-        name: &mut Name<'event>,
-        attribute: bool,
-        offset: usize,
-    ) -> Result<Option<NamespaceId>, Error>
-    where
-        'source: 'event,
-    {
-        let prefix = name.prefix();
-        let qualified = name.qualified();
-        let (namespace, identity) = match prefix {
-            Some("xmlns") if attribute => (Some(Cow::Borrowed(XMLNS)), Some(NamespaceId::Xmlns)),
-            Some("xmlns") => (None, None),
-            Some("xml") => (Some(Cow::Borrowed(XML)), Some(NamespaceId::Xml)),
-            None if attribute && qualified == "xmlns" => {
-                (Some(Cow::Borrowed(XMLNS)), Some(NamespaceId::Xmlns))
-            }
-            None if attribute || self.bindings.is_empty() => (None, None),
-            _ => match self.bound(prefix.unwrap_or("")) {
-                Some(index) if !self.bindings[index].uri.is_empty() => {
-                    if let Cow::Owned(uri) = &self.bindings[index].uri
-                        && (!self.lends_namespaces || self.checks_output)
-                    {
-                        self.budget.charge_owned(uri.len(), offset)?;
-                    }
-                    (
-                        Some(match &self.bindings[index].uri {
-                            Cow::Borrowed(uri) => Cow::Borrowed(*uri),
-                            Cow::Owned(_) if self.lends_namespaces => {
-                                self.lent_names = true;
-                                Cow::Borrowed(LENT)
-                            }
-                            Cow::Owned(uri) => {
-                                let mut copy = String::new();
-                                copy.try_reserve(uri.len())
-                                    .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-                                copy.push_str(uri);
-                                Cow::Owned(copy)
-                            }
-                        }),
-                        self.bindings[index].namespace,
-                    )
+        let (uri, id) = match name.prefix() {
+            None if name.qualified() != "xmlns" => return Ok(None),
+            None | Some("xmlns") => (Cow::Borrowed(XMLNS), NamespaceId::Xmlns),
+            Some(prefix) => match self.resolve_uri(prefix, offset)? {
+                Some(resolved) => resolved,
+                None => {
+                    self.budget
+                        .recover(Error::new(ErrorKind::Namespace, offset))?;
+                    return Ok(None);
                 }
-                _ if prefix.is_some() && attribute => {
-                    let error = Error::new(ErrorKind::Namespace, offset);
-                    self.budget.recover(error)?;
-                    (None, None)
-                }
-                _ => (None, None),
             },
         };
-        name.set_namespace(namespace);
-        Ok(identity)
+        name.set_namespace(Some(uri));
+        Ok(Some(id))
     }
 
     /// A QName's prefix and local part; a malformed QName (a namespace
@@ -2231,14 +2228,13 @@ impl<'source> ParserState<'source> {
         } else {
             // A Name and spaces alone would equal `trimmed`: they name
             // another element.
-            let error = scan.name().map_or_else(std::convert::identity, |_| {
-                scan.skip_space();
-                let kind = match scan.cursor == body.len() {
-                    true => ErrorKind::MismatchedEndTag,
-                    false => ErrorKind::Syntax,
-                };
-                Error::new(kind, start)
-            });
+            let error = match scan.scan_name() {
+                Err(error) => error,
+                Ok(_) if !scan.raw[scan.cursor..].bytes().all(space) => {
+                    Error::new(ErrorKind::Syntax, start)
+                }
+                Ok(_) => Error::new(ErrorKind::MismatchedEndTag, start),
+            };
             self.end_open(error)?
         };
         Ok(Some(Event::End(self.close(qualified, start + 2)?)))
@@ -2271,10 +2267,7 @@ impl<'source> ParserState<'source> {
     /// A copy of the innermost open element's name.
     fn open_copy(&mut self, offset: usize) -> Result<Cow<'static, str>, Error> {
         let frame = self.stack.last().expect("an open element");
-        let name = match &frame.qualified {
-            FrameName::Retained(name) => name.as_ref(),
-            FrameName::Pooled(range) => &self.frame_names[range.clone()],
-        };
+        let name = frame.qualified.get(&self.frame_names);
         self.budget.copy(name, offset)
     }
 
@@ -2305,15 +2298,32 @@ impl<'source> ParserState<'source> {
         }
     }
 
-    /// Keeps an unwound binding's string for [`ParserState::spare_copy`]:
-    /// a bounded number of short ones, so spares hold little memory.
+    /// Return buffers in reverse order so the next tag can reuse them
+    /// in field order. Keep the loop off the path for literal values.
+    #[inline(never)]
+    pub(crate) fn release_fields(&mut self, attributes: &mut Vec<Attribute<'_>>) {
+        while let Some(attr) = attributes.pop() {
+            self.spare(attr.value);
+        }
+    }
+
     #[inline]
-    fn spare(&mut self, text: Cow<'source, str>) {
+    fn take_spare(&mut self) -> String {
+        self.scratch
+            .as_mut()
+            .and_then(|scratch| scratch.spare.pop())
+            .unwrap_or_default()
+    }
+
+    /// Retain only a bounded number of short strings. Neither a binding
+    /// nor an event copied into the owned pool uses their capacity again.
+    #[inline]
+    pub(crate) fn spare(&mut self, text: Cow<'_, str>) {
         const SPARES: usize = 2 * INDEXED_SCOPE;
         const SPARE_CAPACITY: usize = 256;
-        let spare = &mut self.declared.get_or_insert_default().spare;
         if let Cow::Owned(mut text) = text
             && text.capacity() <= SPARE_CAPACITY
+            && let spare = &mut self.scratch.get_or_insert_default().spare
             && spare.len() < SPARES
             && spare.try_reserve(1).is_ok()
         {
@@ -2328,24 +2338,17 @@ impl<'source> ParserState<'source> {
             if binding.prefix.is_empty() {
                 self.default_binding = binding.previous.and_then(|i| NonZeroUsize::new(i + 1));
             }
-            if self.indexed {
+            if let Some(index) = &mut self.namespace_index {
                 if let Some(previous) = binding.previous {
-                    *self
-                        .namespace_index
+                    *index
+                        .prefixes
                         .get_mut(binding.prefix.as_ref())
                         .expect("active namespace prefix") = previous;
                 } else {
-                    self.namespace_index.remove(binding.prefix.as_ref());
+                    index.prefixes.remove(binding.prefix.as_ref());
                 }
-            }
-            if self.indexed && matches!(binding.namespace, Some(NamespaceId::Declared(_))) {
-                let entry = self
-                    .namespace_ids
-                    .get_mut(binding.uri.as_ref())
-                    .expect("active namespace URI");
-                entry.bindings -= 1;
-                if entry.bindings == 0 {
-                    self.namespace_ids.remove(binding.uri.as_ref());
+                if binding.namespace == Some(NamespaceId::Declared(self.bindings.len())) {
+                    index.ids.remove(binding.uri.as_ref());
                 }
             }
             if self.copies_names {
@@ -2353,10 +2356,8 @@ impl<'source> ParserState<'source> {
                 self.spare(binding.uri);
             }
         }
-        if self.indexed && self.bindings.len() <= INDEXED_SCOPE / 2 {
-            self.namespace_index = HashMap::new();
-            self.namespace_ids = HashMap::new();
-            self.indexed = false;
+        if self.bindings.len() <= INDEXED_SCOPE / 2 {
+            self.namespace_index = None;
         }
     }
 }
@@ -2374,12 +2375,11 @@ fn is_lent_value(value: &str) -> bool {
 /// The active binding index for `prefix`: indexed, or the innermost match.
 fn bound_in<'source>(
     bindings: &[Binding<'source>],
-    index: &HashMap<Cow<'source, str>, usize>,
-    indexed: bool,
+    index: Option<&NamespaceIndex<'source>>,
     prefix: &str,
 ) -> Option<usize> {
-    if indexed {
-        index.get(prefix).copied()
+    if let Some(index) = index {
+        index.prefixes.get(prefix).copied()
     } else {
         bindings.iter().rposition(|binding| {
             // Same-length prefixes (`ns1`/`ns2`, `inkscape`/`sodipodi`) mostly
@@ -2427,9 +2427,7 @@ fn split_qname(
 #[cold]
 fn repeated(attributes: &[Attribute<'_>], offset: usize) -> Result<bool, Error> {
     let mut names = Vec::new();
-    names
-        .try_reserve(attributes.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+    names.try_reserve(attributes.len()).at(offset)?;
     names.extend(
         attributes
             .iter()
@@ -2514,8 +2512,7 @@ fn invalid_namespace_binding(prefix: &str, uri: &str) -> bool {
 /// `value` on the heap, failing as `Allocation` at `offset` instead of aborting.
 fn boxed<T>(value: T, offset: usize) -> Result<Box<[T; 1]>, Error> {
     let mut slot = Vec::new();
-    slot.try_reserve_exact(1)
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+    slot.try_reserve_exact(1).at(offset)?;
     slot.push(value);
     Ok(slot
         .into_boxed_slice()
@@ -2541,7 +2538,7 @@ pub(crate) fn owned_event(
         let mut attributes = Vec::new();
         attributes
             .try_reserve_exact(element.attributes.len())
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+            .at(offset)?;
         for attribute in element.attributes.into_owned() {
             attributes.push(Attribute {
                 name: attribute
@@ -2574,17 +2571,6 @@ pub(crate) fn owned_event(
             return Err(Error::new(ErrorKind::InvalidState, offset));
         }
     })
-}
-
-/// An attribute list's allocation, emptied and so free of its lifetime. The
-/// conversion collects in place: only the allocation changes lifetime.
-#[inline(always)]
-pub(crate) fn emptied<'to>(mut attributes: Vec<Attribute<'_>>) -> Vec<Attribute<'to>> {
-    attributes.clear();
-    attributes
-        .into_iter()
-        .map(|_| unreachable!("cleared"))
-        .collect()
 }
 
 /// Always inlined: with constant delimiters, the checks need no `memcmp`.
@@ -2636,18 +2622,59 @@ fn sort_key(name: &str) -> u64 {
     u64::from_be_bytes(head) ^ (bytes.len() as u64).rotate_right(8)
 }
 
-/// Find a closing quote and prove whether the value needs any further
-/// inspection. A hit other than the quote may require normalization, a
-/// syntax error for a literal '<', or character repair in recovery mode.
+/// The first two variants carry the closing quote. A literal '<'
+/// needs the general scanner to decide between EOF and recovery.
+#[derive(Debug, PartialEq)]
+enum ValueEnd {
+    Literal(usize),
+    Normalize(usize),
+    Less(usize),
+}
+
 #[inline(always)]
-fn value_end(bytes: &[u8], start: usize, quote: u8) -> Option<(usize, bool)> {
+fn value_end(bytes: &[u8], start: usize, quote: u8) -> Option<ValueEnd> {
     let stop = |b| (b == quote) | (b == b'<') | (b == b'&') | (b < b' ');
-    let at = crate::escape::find_byte(bytes, start, stop, stop)?;
+    // Most values end in the first block. Skip longer runs with a
+    // reduction, keeping the position mask for the block with the hit.
+    let mut at = start;
+    let at = loop {
+        let Some(block) = bytes[at..].first_chunk::<16>() else {
+            break at + bytes[at..].iter().position(|&b| stop(b))?;
+        };
+        let marks = u128::from_le_bytes(block.map(|b| u8::from(stop(b))));
+        if marks != 0 {
+            break at + marks.trailing_zeros() as usize / 8;
+        }
+        at += block.len();
+        if at - start == 48 {
+            while let Some(run) = bytes[at..].first_chunk::<32>() {
+                if run.iter().fold(false, |any, &b| any | stop(b)) {
+                    break;
+                }
+                at += run.len();
+            }
+        }
+    };
     if bytes[at] == quote {
-        Some((at, true))
-    } else {
-        Some((at + memchr(quote, &bytes[at..])?, false))
+        return Some(ValueEnd::Literal(at));
     }
+    let end = at + memchr::memchr2(quote, b'<', &bytes[at..])?;
+    Some(if bytes[end] == quote {
+        ValueEnd::Normalize(end)
+    } else {
+        ValueEnd::Less(end)
+    })
+}
+
+/// Unresolved element and the two boundaries that belong to it. A tree
+/// can already hold earlier elements' fields in the same destination.
+struct StartTag<'a> {
+    first: usize,
+    bindings_start: usize,
+    qualified: &'a str,
+    prefix: Option<NonZeroUsize>,
+    empty: bool,
+    start: usize,
 }
 
 struct TagScanner<'a> {
@@ -2680,10 +2707,6 @@ impl<'a> TagScanner<'a> {
             self.cursor += 1;
         }
         start != self.cursor
-    }
-
-    fn name(&mut self) -> Result<&'a str, Error> {
-        self.scan_name().map(|(name, _)| name)
     }
 
     /// Scans and validates a Name in one pass. For an ASCII name it also
@@ -2725,6 +2748,7 @@ impl<'a> TagScanner<'a> {
 
     // Returns the name's source offset; values are still unnormalized input.
     // A `<` in a value is `recover`ed from by keeping it, as libxml2 does.
+    #[inline(always)]
     fn attribute(
         &mut self,
         recover: &mut impl FnMut(Error) -> Result<(), Error>,
@@ -2737,49 +2761,46 @@ impl<'a> TagScanner<'a> {
             return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
         }
         let start = self.cursor;
-        let (name, split, value_start, end, plain) =
-            if let Some((key_end, end, plain)) = plain::attribute(self.raw.as_bytes(), start) {
-                (
-                    &self.raw[start..key_end],
-                    Some(None),
-                    key_end + 2,
-                    end,
-                    plain,
-                )
-            } else {
-                let (name, split) = self.scan_name()?;
-                self.skip_space();
-                if self.raw.as_bytes().get(self.cursor) != Some(&b'=') {
-                    return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
-                }
-                self.cursor += 1;
-                self.skip_space();
-                let quote = *self
-                    .raw
-                    .as_bytes()
-                    .get(self.cursor)
-                    .filter(|b| matches!(b, b'\'' | b'"'))
-                    .ok_or(Error::new(ErrorKind::Syntax, self.offset + self.cursor))?;
-                self.cursor += 1;
-                let value_start = self.cursor;
-                let (end, plain) = value_end(self.raw.as_bytes(), value_start, quote).ok_or(
-                    Error::new(ErrorKind::UnexpectedEof, self.offset + value_start),
-                )?;
-                (name, split, value_start, end, plain)
+        let bytes = self.raw.as_bytes();
+        let (name, split, value_start, quote) = if let Some(eq) = plain::name_end(bytes, start)
+            && let [b'=', quote @ (b'\'' | b'"'), ..] = &bytes[eq..]
+        {
+            (&self.raw[start..eq], Some(None), eq + 2, *quote)
+        } else {
+            let (name, split) = self.scan_name()?;
+            self.skip_space();
+            if bytes.get(self.cursor) != Some(&b'=') {
+                return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
+            }
+            self.cursor += 1;
+            self.skip_space();
+            let Some(&quote @ (b'\'' | b'"')) = bytes.get(self.cursor) else {
+                return Err(Error::new(ErrorKind::Syntax, self.offset + self.cursor));
             };
-        self.cursor = end;
-        let value = &self.raw[value_start..end];
-        if !plain && let Some(i) = memchr(b'<', value.as_bytes()) {
-            recover(Error::new(ErrorKind::Syntax, self.offset + value_start + i))?;
-        }
-        self.cursor += 1;
+            (name, split, self.cursor + 1, quote)
+        };
+        let value_offset = self.offset + value_start;
+        let eof = Error::new(ErrorKind::UnexpectedEof, value_offset);
+        let (end, plain) = match value_end(bytes, value_start, quote).ok_or(eof)? {
+            ValueEnd::Literal(end) => (end, true),
+            ValueEnd::Normalize(end) => (end, false),
+            ValueEnd::Less(at) => {
+                let end = at + memchr(quote, &bytes[at..]).ok_or(eof)?;
+                recover(Error::new(ErrorKind::Syntax, self.offset + at))?;
+                (
+                    end,
+                    !ValueKind::Attribute.changes(&self.raw[value_start..end]),
+                )
+            }
+        };
+        self.cursor = end + 1;
         Ok(Some(ScannedAttribute {
             qualified: name,
             plain,
             split,
-            literal: value,
+            literal: &self.raw[value_start..end],
             name_offset: self.offset + start,
-            value_offset: self.offset + value_start,
+            value_offset,
         }))
     }
 }

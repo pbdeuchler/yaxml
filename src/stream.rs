@@ -1,6 +1,6 @@
 use crate::encoding::{DecodeProgress, Decoded, Decoder, SourceEncoding, TokenSpan};
 use crate::escape::invalid_char;
-use crate::parser::{Budget, ParserState};
+use crate::parser::{Budget, CopyInput, ParserState, released_attributes};
 use crate::tokenizer::{TokenKind, Tokenizer, complete_token};
 use crate::{DecodeLimits, Error, ErrorKind, Event, Limits, SourceOrigin};
 
@@ -397,6 +397,12 @@ impl Stream {
         };
         let raw = validate(kind, bytes, span, tokenizer.screened())
             .map_err(|error| declaration_first(kind, bytes, span, state, error))?;
+        if tokenizer.quoted_values() != 0
+            && kind == TokenKind::Start
+            && span.encoding == SourceEncoding::Utf8
+        {
+            state.expect_attributes(usize::from(tokenizer.quoted_values()));
+        }
         parse_valid(kind, raw, span, state)
             .map(|event| (event, SourceOrigin::input(span.source.clone())))
     }
@@ -462,7 +468,7 @@ impl Stream {
                 self.validate_finish()?;
                 return Ok((input.len(), Some(true)));
             }
-            if !REREADS {
+            if !REREADS && input.len() - consumed >= MIN_CHUNK_WINDOW {
                 self.drive_chunk(input, &mut consumed, standalone, last_origin, emit)?;
             }
             if consumed == input.len() && !(REREADS && self.replaying()) {
@@ -492,10 +498,6 @@ impl Stream {
         last_origin: &mut Option<SourceOrigin>,
         emit: &mut impl FnMut(&Event<'_>, SourceOrigin, &mut Budget) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        // Short remainders rarely hold a whole token; the tokenizer takes them.
-        if input.len() - *consumed < MIN_CHUNK_WINDOW {
-            return Ok(());
-        }
         let Some((base, false)) = self.tokenizer.idle_utf8() else {
             return Ok(());
         };
@@ -519,8 +521,8 @@ impl Stream {
             let plain = self.state.scan_plain(tail, limit, false);
             let (kind, length) = match &plain {
                 Some(token) => token.extent(),
-                None => match complete_token(tail.as_bytes()) {
-                    Some(extent) if extent.1 <= limit => extent,
+                None => match complete_token::<false>(tail.as_bytes(), false) {
+                    Some((kind, len, _)) if len <= limit => (kind, len),
                     _ => break,
                 },
             };
@@ -528,7 +530,7 @@ impl Stream {
             progress.end = end;
             progress.kind = kind;
             let range = base + at..base + end;
-            let copy = |raw, offset, budget: &mut Budget| budget.copy(raw, offset);
+            let copy = CopyInput;
             let result = match &plain {
                 Some(token) => self.state.read_plain(token, range.start, copy),
                 None => self
@@ -655,7 +657,7 @@ fn deliver(
     };
     let budget = publish(state, &mut event, origin, standalone, last_origin);
     emit(&event, origin, budget)?;
-    if let Some(list) = crate::parser::released_attributes(event) {
+    if let Some(list) = released_attributes(event) {
         state.recycle_attributes(list);
     }
     Ok(())
@@ -723,9 +725,7 @@ fn parse_valid<'token>(
         return parse_decoded(kind, raw, span, state);
     }
     // UTF-8 token offsets are already source offsets.
-    state.process_complete(kind, raw, span.decoded.clone(), |raw, offset, budget| {
-        budget.copy(raw, offset)
-    })
+    state.process_complete(kind, raw, span.decoded.clone(), CopyInput)
 }
 
 /// [`parse_valid`] for a decoded token: kept errors count source bytes, as
@@ -738,9 +738,7 @@ fn parse_decoded<'token>(
     state: &mut ParserState<'static>,
 ) -> Result<Option<Event<'token>>, Error> {
     let recorded = state.errors().len();
-    let event = state.process_token(kind, raw, span.decoded.clone(), |raw, offset, budget| {
-        budget.copy(raw, offset)
-    });
+    let event = state.process_token(kind, raw, span.decoded.clone(), CopyInput);
     (state.owned_budget()).remap(recorded, |error| span.map_error(raw, error));
     event.map_err(|error| span.map_error(raw, error))
 }
@@ -758,10 +756,7 @@ fn parse_recovering<'token>(
     // Screened: only invalid markup can end inside a character.
     let raw = utf8_prefix(bytes);
     let recorded = state.errors().len();
-    let event =
-        state.read_token::<true, _>(kind, raw, span.decoded.clone(), |raw, offset, budget| {
-            budget.copy(raw, offset)
-        });
+    let event = state.read_token::<true>(kind, raw, span.decoded.clone(), CopyInput);
     // Recovered errors count source bytes, as returned ones do.
     (state.owned_budget()).remap(recorded, |error| span.map_error(raw, error));
     let event = event.map_err(|error| span.map_error(raw, error))?;
