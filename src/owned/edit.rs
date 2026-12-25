@@ -12,7 +12,7 @@
 //! A name that cannot be repaired that way (its element itself declares the
 //! prefix differently) fails the edit with `Namespace`.
 
-use super::construction::{Work, allocation_error, clone_string, limit_global, validate_part};
+use super::construction::{Site, Work, clone_string, limit_global};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -34,71 +34,29 @@ fn error(kind: EditErrorKind) -> EditError {
     EditError::new(kind, None)
 }
 
-/// Single-item locations: `None` the element name, `Some(namespace)` item 0.
-fn location(
-    item: Option<bool>,
-    component: EditComponent,
-    byte_offset: Option<usize>,
-) -> EditLocation {
-    let (index, item_component) = (0, Some(component));
-    match item {
-        None => EditLocation::ElementName {
-            component,
-            byte_offset,
-        },
-        Some(true) => EditLocation::NamespaceItem {
-            index,
-            component: item_component,
-            byte_offset,
-        },
-        Some(false) => EditLocation::AttributeItem {
-            index,
-            component: item_component,
-            byte_offset,
-        },
-    }
+fn namespace_error(item: Site, component: EditComponent) -> EditError {
+    EditError::located(EditErrorKind::Namespace, item.at(component, None))
 }
 
-fn namespace_error(item: Option<bool>, component: EditComponent) -> EditError {
-    EditError::located(EditErrorKind::Namespace, location(item, component, None))
-}
-
-/// Length then character/name checks of a supplied name part.
 fn check_part(
     part: &str,
     component: EditComponent,
-    item: Option<bool>,
-    is_name: bool,
+    site: Site,
     limits: &EditLimits,
 ) -> Result<(), EditError> {
     if part.len() > limits.max_name_bytes {
-        let at = location(item, component, Some(limits.max_name_bytes));
         return Err(EditError::located(
             EditErrorKind::LimitExceeded(EditLimit::NameBytes),
-            at,
+            site.at(component, Some(limits.max_name_bytes)),
         ));
     }
-    validate_part(
-        part,
-        component,
-        item.map(|namespace| (0, namespace)),
-        is_name,
-    )
+    site.validate(component, part)
 }
 
-fn check_name(
-    name: &NameSpec<'_>,
-    item: Option<bool>,
-    limits: &EditLimits,
-) -> Result<(), EditError> {
-    check_part(name.local, EditComponent::LocalName, item, true, limits)?;
-    if let Some(uri) = name.namespace {
-        check_part(uri, EditComponent::NamespaceUri, item, false, limits)?;
-    }
-    if let PrefixPolicy::Exact(Some(prefix)) = name.prefix {
-        check_part(prefix, EditComponent::Prefix, item, true, limits)?;
-    }
-    Ok(())
+fn check_name(name: &NameSpec<'_>, site: Site, limits: &EditLimits) -> Result<(), EditError> {
+    name.visit(site, |site, part, value| {
+        check_part(value, part, site, limits)
+    })
 }
 
 /// Whether `node` has an attribute spelled `prefix:local`: a name read with
@@ -155,20 +113,16 @@ impl<A: Allocator> OwnedDocument<A> {
     /// Whether `index` lies in entity-reference content, which `save`
     /// writes as the reference: such content is read-only.
     fn in_entity(&self, index: usize) -> bool {
-        std::iter::successors(self.nodes[index].parent.get(), |id| {
-            self.nodes[id.index()].parent.get()
-        })
-        .any(|id| matches!(self.nodes[id.index()].content, Content::EntityRef(_)))
+        std::iter::successors(self.nodes[index].parent, |id| self.nodes[id.index()].parent)
+            .any(|id| matches!(self.nodes[id.index()].content, Content::EntityRef(_)))
     }
 
     /// The number of elements on the path from `index` up to its root,
     /// `index` included.
     fn depth(&self, index: usize) -> usize {
-        std::iter::successors(Some(NodeId::new(index)), |id| {
-            self.nodes[id.index()].parent.get()
-        })
-        .filter(|id| matches!(self.nodes[id.index()].content, Content::Element { .. }))
-        .count()
+        std::iter::successors(Some(NodeId::new(index)), |id| self.nodes[id.index()].parent)
+            .filter(|id| matches!(self.nodes[id.index()].content, Content::Element { .. }))
+            .count()
     }
 
     /// Appends `attribute` to `element`'s attributes. A range at the arena
@@ -280,7 +234,7 @@ impl<A: Allocator> OwnedDocument<A> {
             }
             let up = match (at == root, context) {
                 (true, Some(context)) => Some(context),
-                _ => self.nodes[at].parent.get().map(|id| id.index()),
+                _ => self.nodes[at].parent.map(NodeId::index),
             };
             let Some(up) = up else {
                 return Ok(None);
@@ -340,7 +294,7 @@ impl<A: Allocator> OwnedDocument<A> {
                         if verify || own || planned {
                             return Err(error(EditErrorKind::Namespace));
                         }
-                        plan.try_reserve(1).map_err(|_| allocation_error())?;
+                        plan.try_reserve(1)?;
                         plan.push(Declare {
                             element: current,
                             prefix,
@@ -351,7 +305,7 @@ impl<A: Allocator> OwnedDocument<A> {
             }
             let first = match record.content {
                 Content::EntityRef(_) => None,
-                _ => record.first_child.get(),
+                _ => record.first_child,
             };
             if let Some(child) = first {
                 current = child.index();
@@ -362,15 +316,11 @@ impl<A: Allocator> OwnedDocument<A> {
                     return Ok(plan);
                 }
                 let record = &self.nodes[current];
-                if let Some(next) = record.next_sibling.get() {
+                if let Some(next) = record.next_sibling {
                     current = next.index();
                     break;
                 }
-                current = record
-                    .parent
-                    .get()
-                    .expect("subtree node has a parent")
-                    .index();
+                current = record.parent.expect("subtree node has a parent").index();
             }
         }
     }
@@ -381,7 +331,7 @@ impl<A: Allocator> OwnedDocument<A> {
         let (mut current, mut depth) = (root, element(root));
         let mut height = depth;
         loop {
-            if let Some(child) = self.nodes[current].first_child.get() {
+            if let Some(child) = self.nodes[current].first_child {
                 current = child.index();
                 depth += element(current);
                 height = height.max(depth);
@@ -392,17 +342,13 @@ impl<A: Allocator> OwnedDocument<A> {
                     return height;
                 }
                 depth -= element(current);
-                if let Some(next) = self.nodes[current].next_sibling.get() {
+                if let Some(next) = self.nodes[current].next_sibling {
                     current = next.index();
                     depth += element(current);
                     height = height.max(depth);
                     break;
                 }
-                current = self.nodes[current]
-                    .parent
-                    .get()
-                    .expect("subtree node")
-                    .index();
+                current = self.nodes[current].parent.expect("subtree node").index();
             }
         }
     }
@@ -502,7 +448,7 @@ impl<A: Allocator> Editor<'_, A> {
             return Err(error(EditErrorKind::ProtectedNode));
         }
         self.check_movable(new)?;
-        let parent = self.document.nodes[old].parent.get();
+        let parent = self.document.nodes[old].parent;
         let parent = parent.ok_or(error(EditErrorKind::Hierarchy))?.index();
         if old == new || root && !self.document.is_kind(new, OwnedNodeKind::Element) {
             return Err(error(EditErrorKind::Hierarchy));
@@ -510,8 +456,7 @@ impl<A: Allocator> Editor<'_, A> {
         self.check_target(new, parent, root)?;
         self.reconcile(new, Some(parent))?;
         self.document.detach(new);
-        self.document
-            .attach(new, parent, Link::new(NodeId::new(old)));
+        self.document.attach(new, parent, Some(NodeId::new(old)));
         self.document.detach(old);
         if root {
             self.document.root_element = NodeId::new(new);
@@ -556,7 +501,7 @@ impl<A: Allocator> Editor<'_, A> {
             _ => return Err(error(EditErrorKind::WrongNodeKind)),
         }
         let mut ancestors = std::iter::successors(Some(NodeId::new(parent)), |id| {
-            document.nodes[id.index()].parent.get()
+            document.nodes[id.index()].parent
         });
         if ancestors.any(|id| id.index() == node) {
             return Err(error(EditErrorKind::Hierarchy));
@@ -579,10 +524,7 @@ impl<A: Allocator> Editor<'_, A> {
         let parent = match anchor {
             Anchor::Last(parent) => Some(parent),
             Anchor::Before(reference) | Anchor::After(reference) if reference != node => {
-                self.document.nodes[reference]
-                    .parent
-                    .get()
-                    .map(|id| id.index())
+                self.document.nodes[reference].parent.map(NodeId::index)
             }
             _ => None,
         };
@@ -592,10 +534,7 @@ impl<A: Allocator> Editor<'_, A> {
             && self.document.root_element == NodeId::new(0)
             && self.document.is_kind(node, OwnedNodeKind::Element);
         self.check_target(node, parent, root)?;
-        let last = self.document.nodes[parent]
-            .last_child
-            .get()
-            .map(|id| id.index());
+        let last = self.document.nodes[parent].last_child.map(NodeId::index);
         if let Anchor::Last(_) = anchor {
             if last == Some(node) {
                 return Ok(self.id(node));
@@ -608,8 +547,8 @@ impl<A: Allocator> Editor<'_, A> {
         self.reconcile(node, Some(parent))?;
         self.document.detach(node);
         let next = match anchor {
-            Anchor::Last(_) => Link::NONE,
-            Anchor::Before(reference) => Link::new(NodeId::new(reference)),
+            Anchor::Last(_) => None,
+            Anchor::Before(reference) => Some(NodeId::new(reference)),
             Anchor::After(reference) => self.document.nodes[reference].next_sibling,
         };
         self.document.attach(node, parent, next);
@@ -730,9 +669,9 @@ impl<A: Allocator> Editor<'_, A> {
         &self,
         element: usize,
         name: &NameSpec<'_>,
-        item: Option<bool>,
+        item: Site,
     ) -> Result<Option<String>, EditError> {
-        let is_element = item.is_none();
+        let is_element = matches!(item, Site::Element);
         let node = self.document.view(element).expect("live element");
         let prefix = match (name.namespace, name.prefix) {
             (None, PrefixPolicy::Exact(None) | PrefixPolicy::Automatic) => {
@@ -790,9 +729,12 @@ impl<A: Allocator> Editor<'_, A> {
         value: &str,
     ) -> Result<(), EditError> {
         let index = self.editable_element(element)?;
-        check_name(&name, Some(false), &self.limits)?;
+        check_name(&name, Site::Attribute(0), &self.limits)?;
         if self.document.is_html() && name.namespace.is_some() {
-            return Err(namespace_error(Some(false), EditComponent::NamespaceUri));
+            return Err(namespace_error(
+                Site::Attribute(0),
+                EditComponent::NamespaceUri,
+            ));
         }
         if name.namespace == Some(XMLNS) {
             return Err(error(EditErrorKind::NamespaceDeclaration));
@@ -805,12 +747,12 @@ impl<A: Allocator> Editor<'_, A> {
             return self.set_attribute_value(element, name.namespace, name.local, value);
         }
         validate_value(value, ValueKind::Text, self.limits.max_value_bytes)?;
-        let prefix = self.choose_prefix(index, &name, Some(false))?;
+        let prefix = self.choose_prefix(index, &name, Site::Attribute(0))?;
         let node = self.document.view(index).expect("live element");
         if spelled(node, prefix.as_deref(), name.local) {
             return Err(EditError::located(
                 EditErrorKind::DuplicateAttribute,
-                location(Some(false), EditComponent::Prefix, None),
+                Site::Attribute(0).at(EditComponent::Prefix, None),
             ));
         }
         let document = &mut *self.document;
@@ -834,10 +776,7 @@ impl<A: Allocator> Editor<'_, A> {
         let id = document.is_id(&element_name, &qualified_name);
         reserve_attributes(document, document.attribute_range(index).len() + 1)?;
         if id {
-            document
-                .ids
-                .try_reserve(1)
-                .map_err(|_| allocation_error())?;
+            document.ids.try_reserve(1)?;
         }
         document
             .pool
@@ -933,11 +872,11 @@ impl<A: Allocator> Editor<'_, A> {
         uri: &str,
     ) -> Result<(), EditError> {
         let index = self.editable_element(element)?;
-        let item = Some(true);
+        let item = Site::Namespace(0);
         if let Some(prefix) = prefix {
-            check_part(prefix, EditComponent::Prefix, item, true, &self.limits)?;
+            check_part(prefix, EditComponent::Prefix, item, &self.limits)?;
         }
-        check_part(uri, EditComponent::NamespaceUri, item, false, &self.limits)?;
+        check_part(uri, EditComponent::NamespaceUri, item, &self.limits)?;
         let reserved = prefix == Some("xmlns")
             || uri == XMLNS
             || prefix == Some("xml")
@@ -956,7 +895,7 @@ impl<A: Allocator> Editor<'_, A> {
         if declared {
             return Err(EditError::located(
                 EditErrorKind::DuplicateAttribute,
-                location(item, EditComponent::Prefix, None),
+                item.at(EditComponent::Prefix, None),
             ));
         }
         let created = document.edit_created_attributes + 1;
@@ -1006,11 +945,11 @@ impl<A: Allocator> Editor<'_, A> {
     /// element without changing what descendants resolve to.
     pub fn set_name(&mut self, element: OwnedNodeId, name: NameSpec<'_>) -> Result<(), EditError> {
         let index = self.editable_element(element)?;
-        check_name(&name, None, &self.limits)?;
+        check_name(&name, Site::Element, &self.limits)?;
         if self.document.is_html() && name.namespace.is_some() {
-            return Err(namespace_error(None, EditComponent::NamespaceUri));
+            return Err(namespace_error(Site::Element, EditComponent::NamespaceUri));
         }
-        let prefix = self.choose_prefix(index, &name, None)?;
+        let prefix = self.choose_prefix(index, &name, Site::Element)?;
         let qualified = match &prefix {
             Some(prefix) => format!("{prefix}:{}", name.local),
             None => name.local.to_owned(),
@@ -1086,9 +1025,7 @@ impl<A: Allocator> Editor<'_, A> {
         let count = elements.clone().count();
         #[cfg(test)]
         inject_edit_reservation_failure(EditReservation::Scratch)?;
-        owners
-            .try_reserve_exact(count)
-            .map_err(|_| allocation_error())?;
+        owners.try_reserve_exact(count)?;
         owners.extend(elements);
         // Attribute storage is relaid without changing any view, so a later
         // pool failure leaves a consistent document. Empty ranges move to 0
@@ -1132,8 +1069,7 @@ impl<A: Allocator> Editor<'_, A> {
         let mut pool = String::new();
         #[cfg(test)]
         inject_edit_reservation_failure(EditReservation::Pool)?;
-        pool.try_reserve_exact(live)
-            .map_err(|_| allocation_error())?;
+        pool.try_reserve_exact(live)?;
         let old = std::mem::take(&mut document.pool.0);
         document.visit_strings(|range| {
             let start = pool.len();
@@ -1173,7 +1109,7 @@ pub(super) fn reserve_attributes<A: Allocator>(
     document
         .attributes
         .try_reserve(additional)
-        .map_err(|_| allocation_error())
+        .map_err(EditError::from)
 }
 
 impl<A: Allocator> OwnedDocument<A> {
@@ -1233,12 +1169,15 @@ impl Content {
         match self {
             Content::DocumentType(doctype) => {
                 visit(&mut doctype.name);
-                let optional = [
-                    &mut doctype.public_id,
-                    &mut doctype.system_id,
-                    &mut doctype.internal_subset,
-                ];
-                optional.into_iter().flatten().for_each(visit);
+                let ids = [&mut doctype.public_id, &mut doctype.system_id];
+                for span in ids.into_iter().flatten() {
+                    let mut range = span.range();
+                    visit(&mut range);
+                    *span = PoolSpan::new(range);
+                }
+                if let Some(subset) = &mut doctype.internal_subset {
+                    visit(subset);
+                }
             }
             Content::Element { name, .. } => name.visit_strings(visit),
             Content::Text(range)

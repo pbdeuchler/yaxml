@@ -27,6 +27,7 @@ use std::io::Write;
 use crate::allocator::Allocator;
 use crate::encoding::Output;
 use crate::fallible::Memory;
+use crate::xpath::tree::{self, QName};
 use crate::{
     Attribute, Declaration, Doctype, Document, Error, ErrorKind, Event, Limit, Name, Node,
     NodeKind, OwnedDocument, OwnedNode, OwnedNodeKind, WriteError,
@@ -60,7 +61,6 @@ pub const INDENT: u32 = 1 << 10;
 /// Without the `html` feature `AS_HTML` is unsupported (and no document is HTML).
 const SUPPORTED: u32 = ((1 << 11) - 1) & !(AS_HTML * !cfg!(feature = "html") as u32);
 
-const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
 const XHTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 /// libxml2's `MAX_INDENT`: the longest indent string and widest indentation.
 const MAX_INDENT: usize = 60;
@@ -168,9 +168,7 @@ pub(crate) trait Walk<'document>: Copy {
         scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<&'s [Attribute<'document>], Error>
-    where
-        'document: 's;
+    ) -> Result<&'s [Attribute<'document>], Error>;
     fn is_document(self) -> bool;
 }
 
@@ -229,10 +227,7 @@ impl<'document> Walk<'document> for Tree<'document, '_> {
         scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<&'s [Attribute<'document>], Error>
-    where
-        'document: 's,
-    {
+    ) -> Result<&'s [Attribute<'document>], Error> {
         match self {
             Self::Borrowed(node) => {
                 let items = node.attributes();
@@ -277,10 +272,7 @@ impl<'document, A: Allocator> Walk<'document> for OwnedNode<'document, A> {
         scratch: &'s mut Vec<Attribute<'document>>,
         limit: usize,
         offset: usize,
-    ) -> Result<&'s [Attribute<'document>], Error>
-    where
-        'document: 's,
-    {
+    ) -> Result<&'s [Attribute<'document>], Error> {
         let items = OwnedNode::attributes(self);
         scratch.clear();
         check_attributes(items.len(), limit, offset)?;
@@ -297,6 +289,31 @@ impl<'document, A: Allocator> Walk<'document> for OwnedNode<'document, A> {
 }
 
 impl<'document, 'input> Tree<'document, 'input> {
+    /// Read names and values in source order without building event attributes.
+    fn fields(self) -> impl Iterator<Item = (QName<'document>, &'document str)> {
+        (0..).map_while(move |i| match self {
+            Self::Borrowed(node) => node
+                .attributes()
+                .get(i)
+                .map(|a| (QName::of(&a.name), a.value.as_ref())),
+            Self::Owned(node) => node.attribute_qname(i),
+        })
+    }
+
+    fn qualified(self) -> Option<&'document str> {
+        match self {
+            Self::Borrowed(node) => node.name().map(Name::qualified),
+            Self::Owned(node) => node.qualified_name(),
+        }
+    }
+
+    fn qname(self) -> Option<QName<'document>> {
+        match self {
+            Self::Borrowed(node) => node.name().map(QName::of),
+            Self::Owned(node) => node.qname(),
+        }
+    }
+
     /// The attribute at `position` with its entity references kept, if any.
     fn kept_form(self, position: usize) -> Option<&'document str> {
         match self {
@@ -629,7 +646,7 @@ pub(crate) const ATTRIBUTE: Table = {
 };
 
 /// `xmlEscapeTab`: tabs, newlines and quotes are written as they are.
-const CONTENT: Table = {
+pub(crate) const CONTENT: Table = {
     let mut table = QUOT;
     table[b'"' as usize] = None;
     table
@@ -986,12 +1003,7 @@ impl<'a> Saver<'a, '_> {
     /// `xmlNodeDumpOutputInternal`, or `xhtmlNodeDumpOutput` for `xhtml`,
     /// declaring `added` ([`missing_namespaces`]) on the elements their
     /// ordinals name.
-    fn node(
-        &mut self,
-        root: Tree<'_, '_>,
-        xhtml: bool,
-        mut added: &[(usize, Option<String>, String)],
-    ) {
+    fn node(&mut self, root: Tree<'_, '_>, xhtml: bool, mut added: &[Added<'_>]) {
         let format = self.format;
         let mut unformatted = None;
         let (mut depth, mut ordinal) = (0, 0);
@@ -1053,8 +1065,7 @@ impl<'a> Saver<'a, '_> {
                     self.indent(0);
                 }
                 self.out.raw("</");
-                self.out
-                    .raw(current.name().as_ref().map_or("", Name::qualified));
+                self.out.raw(current.qualified().unwrap_or_default());
                 if self.format == 2 && !xhtml {
                     self.whitespace(0);
                 }
@@ -1075,7 +1086,7 @@ impl<'a> Saver<'a, '_> {
         name: &Name<'_>,
         is_root: bool,
         xhtml: bool,
-        added: &[(usize, Option<String>, String)],
+        added: &[Added<'_>],
         attributes: &mut Vec<Attribute<'d>>,
     ) -> bool {
         if !is_root && self.format == 1 {
@@ -1284,7 +1295,7 @@ impl<'a> Saver<'a, '_> {
 }
 
 fn is_declaration(attribute: &Attribute<'_>) -> bool {
-    attribute.name.namespace() == Some(XMLNS)
+    attribute.name.namespace() == Some(tree::XMLNS_NAMESPACE)
 }
 
 /// Text, entity reference (or, outside XHTML, CDATA) children turn formatting off.
@@ -1313,17 +1324,12 @@ fn named(node: Tree<'_, '_>, local: &str) -> bool {
 /// A `head` child of a top-level `html` without a Content-Type `meta`.
 fn needs_meta(node: Tree<'_, '_>) -> bool {
     let content_type = |child: Tree<'_, '_>| {
-        let mut attributes = Vec::new();
         named(child, "meta")
-            && child
-                .attributes(&mut attributes, usize::MAX, 0)
-                .is_ok_and(|items| {
-                    items.iter().any(|attribute| {
-                        attribute.name.namespace().is_none()
-                            && attribute.name.qualified() == "http-equiv"
-                            && attribute.value.eq_ignore_ascii_case("Content-Type")
-                    })
-                })
+            && child.fields().any(|(name, value)| {
+                name.namespace.is_none()
+                    && name.qualified == "http-equiv"
+                    && value.eq_ignore_ascii_case("Content-Type")
+            })
     };
     named(node, "head")
         && node.parent().is_some_and(|parent| {
@@ -1332,6 +1338,8 @@ fn needs_meta(node: Tree<'_, '_>) -> bool {
         && !node.children().any(content_type)
 }
 
+type Added<'a> = (usize, Option<&'a str>, &'a str);
+
 /// Namespaces an element subtree uses but does not declare, as (element
 /// preorder ordinal, prefix, URI), what a copy declares (`reconcile_copy`):
 /// prefixes on the root (ordinal 0) in first-use order; the default
@@ -1339,13 +1347,10 @@ fn needs_meta(node: Tree<'_, '_>) -> bool {
 /// the first one used below the root hoisted to it when that takes no more
 /// declarations (a detached subtree's undeclared default would otherwise
 /// capture its unprefixed descendants in no namespace).
-fn missing_namespaces(root: Tree<'_, '_>) -> Vec<(usize, Option<String>, String)> {
-    if root.name().is_none() {
-        return Vec::new();
-    }
+fn missing_namespaces<'a>(root: Tree<'a, '_>) -> Vec<Added<'a>> {
     let each = scan_namespaces(root, None).unwrap_or_default();
-    let first = each.iter().find(|(_, prefix, _)| prefix.is_none());
-    first
+    each.iter()
+        .find(|(_, prefix, _)| prefix.is_none())
         .filter(|(at, ..)| *at > 0)
         .and_then(|(at, _, uri)| scan_namespaces(root, Some((*at, uri))))
         .filter(|hoisted| hoisted.len() <= each.len())
@@ -1354,73 +1359,56 @@ fn missing_namespaces(root: Tree<'_, '_>) -> Vec<(usize, Option<String>, String)
 
 /// [`missing_namespaces`] with `seed`'s (ordinal, URI) default declared on
 /// the root at its first use; None if the root needs its own default.
-fn scan_namespaces(
-    root: Tree<'_, '_>,
-    seed: Option<(usize, &str)>,
-) -> Option<Vec<(usize, Option<String>, String)>> {
-    let mut added: Vec<(usize, Option<String>, String)> = Vec::new();
-    let mut declared: Vec<_> = seed
-        .map(|(_, uri)| (None, uri.to_owned()))
-        .into_iter()
-        .collect();
-    let (mut marks, mut attributes) = (Vec::new(), Vec::new());
+fn scan_namespaces<'a>(
+    root: Tree<'a, '_>,
+    seed: Option<(usize, &'a str)>,
+) -> Option<Vec<Added<'a>>> {
+    let mut added: Vec<Added<'_>> = Vec::new();
+    let mut declared: Vec<_> = seed.map(|(_, uri)| (None, uri)).into_iter().collect();
+    let mut marks = Vec::new();
     // Below the root, in preorder: `added` stays as short as its prefixes.
     let mut defaults = Vec::new();
     let mut node = root;
     let mut ordinal = 0;
     loop {
-        if let Some(name) = node.name() {
-            marks.push(declared.len());
-            let Ok(attributes) = node.attributes(&mut attributes, usize::MAX, 0) else {
-                return Some(added);
-            };
+        if let Some(name) = node.qname() {
             let before = declared.len();
-            declared.extend(
-                attributes
-                    .iter()
-                    .filter(|attribute| is_declaration(attribute))
-                    .map(|attribute| {
-                        let prefix = attribute.name.prefix();
-                        let prefix = prefix.map(|_| attribute.name.local().to_owned());
-                        (prefix, attribute.value.to_string())
-                    }),
-            );
-            let own = declared[before..]
-                .iter()
-                .any(|(prefix, _)| prefix.is_none());
-            let wanted = name.namespace().unwrap_or("");
+            marks.push(before);
+            declared.extend(node.fields().filter_map(|(field, value)| {
+                let prefix = field.declared_prefix()?;
+                Some(((!prefix.is_empty()).then_some(prefix), value))
+            }));
+            let own = declared[before..].iter().any(|(p, _)| p.is_none());
+            let wanted = name.namespace.unwrap_or("");
             let scope = declared.iter().rev().find(|(prefix, _)| prefix.is_none());
-            let differs = name.prefix().is_none()
-                && !own
-                && scope.map_or("", |(_, uri)| uri.as_str()) != wanted;
+            // An unbound lexical prefix can be absent from the expanded name.
+            let differs = !own
+                && scope.map_or("", |(_, uri)| *uri) != wanted
+                && node.name().is_some_and(|n| n.prefix().is_none());
             match seed {
                 Some(_) if ordinal == 0 && (own || differs) => return None,
-                Some((at, uri)) if at == ordinal => added.push((0, None, uri.to_owned())),
+                Some((at, uri)) if at == ordinal => added.push((0, None, uri)),
                 _ => {}
             }
             if differs {
-                declared.push((None, wanted.to_owned()));
+                declared.push((None, wanted));
                 match ordinal {
                     0 => &mut added,
                     _ => &mut defaults,
                 }
-                .push((ordinal, None, wanted.to_owned()));
+                .push((ordinal, None, wanted));
             }
-            let names = std::iter::once(&name).chain(
-                attributes
-                    .iter()
-                    .filter(|attribute| !is_declaration(attribute))
-                    .map(|attribute| &attribute.name),
-            );
-            for name in names {
-                if let (Some(prefix), Some(uri)) = (name.prefix(), name.namespace()) {
-                    let prefix = Some(prefix.to_owned());
-                    if prefix.as_deref() != Some("xml")
-                        && !declared.iter().any(|(bound, _)| *bound == prefix)
-                        && !added.iter().any(|(_, bound, _)| *bound == prefix)
-                    {
-                        added.push((0, prefix, uri.to_owned()));
-                    }
+            let attrs = node
+                .fields()
+                .map(|(n, _)| n)
+                .filter(|n| !n.is_namespace_declaration());
+            for name in std::iter::once(name).chain(attrs) {
+                if let (Some(prefix), Some(uri)) = (tree::prefix(&name), name.namespace)
+                    && prefix != "xml"
+                    && !declared.iter().any(|(bound, _)| *bound == Some(prefix))
+                    && !added.iter().any(|(_, bound, _)| *bound == Some(prefix))
+                {
+                    added.push((0, Some(prefix), uri));
                 }
             }
             ordinal += 1;

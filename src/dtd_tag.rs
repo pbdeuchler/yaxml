@@ -1,6 +1,7 @@
 //! What a start tag reads from the declarations: attribute normalization,
 //! kept references and defaults (see `ParserState::start_element`).
 
+use crate::fallible::At;
 use std::borrow::Cow;
 
 use crate::dtd_catalog::{AttributeKind, DtdCatalog, LiteralSource, StoredDefault};
@@ -64,9 +65,7 @@ impl<'c> TagDeclarations<'c> {
         match declared {
             Some((index @ ..64, ..)) => self.specified |= 1 << index,
             Some((index, ..)) => {
-                self.more
-                    .try_reserve(1)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, name_offset))?;
+                self.more.try_reserve(1).at(name_offset)?;
                 self.more.push(index);
             }
             None => {}
@@ -183,9 +182,7 @@ impl<'c> TagDeclarations<'c> {
             if !complete && !decl.declares_namespace() {
                 continue;
             }
-            defaults
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
+            defaults.try_reserve(1).at(start)?;
             let mut copy = |text| budget.copy(text, start);
             let kept = kept.as_deref().map(&mut copy).transpose()?;
             defaults.push((copy(&decl.name)?, copy(value)?, kept.map(Cow::into_owned)));
@@ -249,8 +246,7 @@ pub(crate) fn kept_form(
     }
     charge(literal.len())?;
     let mut form = String::new();
-    form.try_reserve_exact(literal.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
+    form.try_reserve_exact(literal.len()).at(0)?;
     let (mut in_space, mut at) = (true, 0);
     while let Some(c) = literal[at..].chars().next() {
         let piece = if c == '&' {

@@ -16,7 +16,7 @@
 //! an attribute's kept references by its substituted value), and an HTML
 //! destination takes no namespaces, an XML one no HTML-only names.
 
-use super::construction::{Work, allocation_error, limit_global};
+use super::construction::{Work, limit_global};
 use super::edit::{Declare, reserve_attributes};
 use super::*;
 
@@ -48,7 +48,7 @@ fn push<T>(items: &mut Vec<T>, item: T) -> Result<(), EditError> {
     if items.len() == items.capacity() {
         inject_edit_reservation_failure(EditReservation::Scratch)?;
     }
-    items.try_reserve(1).map_err(|_| allocation_error())?;
+    items.try_reserve(1)?;
     items.push(item);
     Ok(())
 }
@@ -162,14 +162,12 @@ impl Staged {
         let mut record = OwnedRecord::detached(NodeId::new(slot), content);
         if let Some(parent) = parent {
             let parent = &mut self.nodes[parent - base];
-            record.parent = Link::new(parent.id);
-            record.previous_sibling = parent.last_child;
-            parent.last_child = Link::new(NodeId::new(slot));
-            if record.previous_sibling == Link::NONE {
-                parent.first_child = parent.last_child;
-            }
-            if let Some(previous) = record.previous_sibling.get() {
-                self.nodes[previous.index() - base].next_sibling = Link::new(NodeId::new(slot));
+            record.parent = Some(parent.id);
+            record.previous_sibling = parent.last_child.replace(record.id);
+            if let Some(previous) = record.previous_sibling {
+                self.nodes[previous.index() - base].next_sibling = Some(record.id);
+            } else {
+                parent.first_child = Some(record.id);
             }
         }
         push(&mut self.nodes, record)?;
@@ -284,7 +282,7 @@ fn stage<A: Allocator, B: Allocator>(
                 let (slot, end) = (parent.expect("a copied parent"), base + staged.nodes.len());
                 let record = &mut staged.nodes[slot - base];
                 record.subtree_size = end - slot;
-                parent = record.parent.get().map(|id| id.index());
+                parent = record.parent.map(NodeId::index);
             }
         }
     }
@@ -367,28 +365,16 @@ impl<A: Allocator> Editor<'_, A> {
             document.edit_owned_bytes,
             self.limits.max_owned_bytes,
         )?;
-        let allocation = |_| allocation_error();
         #[cfg(test)]
         if document.nodes.capacity() - document.nodes.len() < staged.nodes.len() {
             inject_edit_reservation_failure(EditReservation::Node)?;
         }
-        document
-            .nodes
-            .try_reserve(staged.nodes.len())
-            .map_err(allocation)?;
+        document.nodes.try_reserve(staged.nodes.len())?;
         reserve_attributes(document, staged.attributes.len())?;
-        document
-            .kept
-            .try_reserve(staged.kept.len())
-            .map_err(allocation)?;
-        document
-            .ids
-            .try_reserve(staged.ids.len())
-            .map_err(allocation)?;
+        document.kept.try_reserve(staged.kept.len())?;
+        document.ids.try_reserve(staged.ids.len())?;
         if let Some(html) = &mut document.html {
-            html.valueless
-                .try_reserve(staged.valueless.len())
-                .map_err(allocation)?;
+            html.valueless.try_reserve(staged.valueless.len())?;
         }
         document
             .pool
@@ -626,8 +612,7 @@ fn cloned<T: Clone, A: Allocator + Clone>(
     items: &allocator::Vec<T, A>,
 ) -> Result<allocator::Vec<T, A>, EditError> {
     let mut copy = allocator::Vec::new_in(items.allocator().clone());
-    copy.try_reserve_exact(items.len())
-        .map_err(|_| allocation_error())?;
+    copy.try_reserve_exact(items.len())?;
     copy.extend(items.iter().cloned());
     Ok(copy)
 }
@@ -657,12 +642,10 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
             slot: id.slot,
         };
         let mut pool = String::new();
-        pool.try_reserve_exact(self.pool.0.len())
-            .map_err(|_| allocation_error())?;
+        pool.try_reserve_exact(self.pool.0.len())?;
         pool.push_str(&self.pool.0);
         let mut ids = Vec::new();
-        ids.try_reserve_exact(self.ids.len())
-            .map_err(|_| allocation_error())?;
+        ids.try_reserve_exact(self.ids.len())?;
         ids.extend(self.ids.iter().map(|&(id, index)| (remap(id), index)));
         let validity = self
             .validity

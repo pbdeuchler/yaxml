@@ -212,15 +212,16 @@ pub(crate) fn validate_name(name: &str, offset: usize, colon: bool) -> Result<()
 }
 
 pub(crate) fn name_prefix_len(text: &str, colon: bool) -> usize {
-    let Some(c) = text.chars().next().filter(|&c| name_start(c, colon)) else {
-        return 0;
-    };
-    let first = c.len_utf8();
-    first + name_chars_length(&text[first..], colon)
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if name_start(c, colon) => c.len_utf8() + name_chars_length(chars.as_str(), colon),
+        _ => 0,
+    }
 }
 
 /// The longest run of name characters, with an optional colon. The first
 /// non-ASCII byte always begins a new scalar and switches to Unicode rules.
+#[inline]
 pub(crate) fn name_chars_length(text: &str, colon: bool) -> usize {
     let mask = if colon { CONTINUE } else { CONTINUE | COLON };
     let Some(i) = text
@@ -289,11 +290,12 @@ pub(crate) fn name_char(c: char, colon: bool) -> bool {
 }
 
 pub(crate) fn name_start(c: char, colon: bool) -> bool {
-    (colon && c == ':')
+    matches!(c, '\u{3001}'..='\u{d7ff}')
+        || (colon && c == ':')
         || matches!(c, 'A'..='Z' | 'a'..='z' | '_'
         | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
         | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}'
-        | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+        | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
         | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
 }
 

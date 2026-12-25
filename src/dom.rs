@@ -1,5 +1,7 @@
+use crate::fallible::At;
 use std::borrow::Cow;
 use std::collections::TryReserveError;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use crate::options::Flags;
@@ -79,8 +81,7 @@ pub enum NodeKind<'input> {
 #[derive(Debug)]
 struct Record<'input> {
     kind: NodeKind<'input>,
-    /// Its input span, or [`ELSEWHERE`]: an entry of `Document.origins`.
-    span: (u32, u32),
+    span: Span,
     parent: Link,
     last_child: Link,
     next_sibling: Link,
@@ -90,12 +91,12 @@ struct Record<'input> {
 }
 
 /// A [`NodeId`] in 32 bits, which [`stored`] checks every index fits.
-type Link = Option<std::num::NonZeroU32>;
+type Link = Option<NonZeroU32>;
 
 /// A link to the node at `index`.
 #[inline]
 fn link(index: u32) -> Link {
-    std::num::NonZeroU32::new(index + 1)
+    NonZeroU32::new(index + 1)
 }
 
 #[inline]
@@ -104,8 +105,13 @@ fn linked(link: Link) -> Option<NodeId> {
         .map(NodeId)
 }
 
-/// No input span: they never end before they start.
-const ELSEWHERE: (u32, u32) = (u32::MAX, 0);
+/// A nonzero end leaves room for an index into the full origins in the
+/// same eight bytes. An empty range at zero uses the full form too.
+#[derive(Clone, Copy, Debug)]
+enum Span {
+    Input { start: u32, end: NonZeroU32 },
+    Other(u32),
+}
 
 /// An immutable XML tree that borrows unchanged strings from its input.
 ///
@@ -126,8 +132,8 @@ const ELSEWHERE: (u32, u32) = (u32::MAX, 0);
 #[derive(Debug)]
 pub struct Document<'input> {
     nodes: Vec<Record<'input>>,
-    /// Origins that are no input span of 32 bits, by node, in document order.
-    origins: Vec<(u32, SourceOrigin)>,
+    /// Origins that are no input span of 32 bits, in document order.
+    origins: Vec<SourceOrigin>,
     /// Every element's attributes in document order, each element's a
     /// contiguous run (`Record.attributes`): no list per element.
     attributes: Vec<Attribute<'input>>,
@@ -151,7 +157,13 @@ pub struct Document<'input> {
 impl<'input> Document<'input> {
     /// Parses UTF-8 XML with default options.
     pub fn parse(input: &'input str) -> Result<Self, Error> {
-        Self::borrowing(Slice::Text(input), None, ParseOptions::default())
+        Self::parse_str_with(input, ParseOptions::default())
+    }
+
+    /// [`Document::parse_with`] for a string. Skips redundant UTF-8 validation
+    /// while retaining XML character checks and byte offsets.
+    pub fn parse_str_with(input: &'input str, options: ParseOptions) -> Result<Self, Error> {
+        Self::borrowing(Slice::Text(input), None, options)
     }
 
     /// Parses XML bytes, rejecting invalid UTF-8 and unsupported encodings.
@@ -193,40 +205,21 @@ impl<'input> Document<'input> {
         let url = options.base.clone();
         let input = source.bytes();
         let limits = options.limits;
-        let reader = Reader::borrowing(source, decoded, flags, options)?;
+        // Keep the reader in its result slot throughout construction.
+        let mut reader = Reader::borrowing(source, decoded, flags, options);
+        let reader = reader.as_mut().map_err(|error| *error)?;
         // Predict both stores in one pass. These are fallible allocation
         // hints only, bounded by the same document limits as before.
         let (nodes, attributes) = crate::escape::tree_capacity(input);
-        let hint = (
-            nodes.min(limits.max_events),
-            attributes
-                .min(input.len() / MIN_ATTRIBUTE)
-                .min(limits.max_total_attributes),
-        );
-        let document = Self::from_reader(reader, input.len(), hint, flags)?;
-        Ok(Self {
-            url,
-            flags: flags.0,
-            ..document
-        })
-    }
-
-    /// The document URL (`ParseOptions::base`, libxml2's `doc->URL`), against
-    /// which [`Node::base_uri`] resolves.
-    pub fn url(&self) -> Option<&str> {
-        self.url.as_deref()
-    }
-
-    fn from_reader(
-        mut reader: Reader<'input>,
-        length: usize,
-        (hint, attribute_hint): (usize, usize),
-        flags: Flags,
-    ) -> Result<Self, Error> {
+        let length = input.len();
+        let hint = nodes.min(limits.max_events);
+        let attribute_hint = attributes
+            .min(length / MIN_ATTRIBUTE)
+            .min(limits.max_total_attributes);
         let mut nodes = Vec::new();
         (nodes.try_reserve(hint + 1))
             .or_else(|_| nodes.try_reserve(1))
-            .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
+            .at(0)?;
         let mut document = Self {
             nodes,
             origins: Vec::new(),
@@ -329,10 +322,7 @@ impl<'input> Document<'input> {
                     let kept = reader.owned_budget().kept();
                     if !kept.is_empty() {
                         let offset = origin.error_offset();
-                        document
-                            .kept
-                            .try_reserve(kept.len())
-                            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+                        document.kept.try_reserve(kept.len()).at(offset)?;
                         let kept = kept.drain(..).map(|(index, form)| (id, index, form));
                         document.kept.extend(kept);
                     }
@@ -376,8 +366,7 @@ impl<'input> Document<'input> {
             return Err(document.errors.first().copied().unwrap_or(missing));
         }
         document.end_subtree(NodeId::new(0));
-        let dtd = reader.take_dtd().map(Box::new);
-        let mut document = Self { dtd, ..document };
+        document.dtd = reader.take_dtd().map(Box::new);
         if flags.drops_blanks() {
             let refused = |_| Error::new(ErrorKind::Allocation, reader.position());
             let blanks = crate::xpath::tree::blanks(&document, false).map_err(refused)?;
@@ -395,7 +384,15 @@ impl<'input> Document<'input> {
         if flags.validates() {
             document.validity = document.validate();
         }
+        document.flags = flags.0;
+        document.url = url;
         Ok(document)
+    }
+
+    /// The document URL (`ParseOptions::base`, libxml2's `doc->URL`), against
+    /// which [`Node::base_uri`] resolves.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
     }
 
     /// Removes leaves (sorted, never the root or an element with children),
@@ -418,9 +415,15 @@ impl<'input> Document<'input> {
         }
         let map = |id: NodeId| NodeId::new(kept[id.index()]);
         let mut slot = 0;
+        let mut origins = 0;
         self.nodes.retain_mut(|record| {
             let keep = kept[slot + 1] != kept[slot];
             slot += 1;
+            if keep && let Span::Other(index) = &mut record.span {
+                self.origins[origins] = self.origins[*index as usize];
+                *index = origins as u32;
+                origins += 1;
+            }
             record.parent = linked(record.parent).and_then(|id| link(kept[id.index()] as u32));
             record.subtree_end = kept[record.subtree_end as usize] as u32;
             (record.last_child, record.next_sibling) = (None, None);
@@ -430,11 +433,7 @@ impl<'input> Document<'input> {
             let parent = linked(self.nodes[index].parent).expect("non-root parent");
             self.link_last(parent, link(index as u32));
         }
-        self.origins.retain_mut(|(node, _)| {
-            let slot = *node as usize;
-            *node = kept[slot] as u32;
-            kept[slot + 1] != kept[slot]
-        });
+        self.origins.truncate(origins);
         self.root_element = map(self.root_element);
         for (element, _, _) in &mut self.kept {
             *element = map(*element);
@@ -557,14 +556,11 @@ impl<'input> Document<'input> {
         let refused = |_| Error::new(ErrorKind::Allocation, origin.error_offset());
         let index = stored(self.nodes.len(), origin)?;
         self.nodes.try_reserve(1).map_err(refused)?;
-        let span = match self.span(origin) {
-            ELSEWHERE => {
-                self.origins.try_reserve(1).map_err(refused)?;
-                self.origins.push((index, origin));
-                ELSEWHERE
-            }
-            span => span,
-        };
+        let span = self.span(origin);
+        if matches!(span, Span::Other(_)) {
+            self.origins.try_reserve(1).map_err(refused)?;
+            self.origins.push(origin);
+        }
         self.nodes.push(Record {
             kind,
             span,
@@ -593,30 +589,29 @@ impl<'input> Document<'input> {
     /// How a record stores `origin`. An input past 32 bits has every origin,
     /// the root's first, in `origins`.
     #[inline]
-    fn span(&self, origin: SourceOrigin) -> (u32, u32) {
-        let wide = self
-            .nodes
-            .first()
-            .is_some_and(|root| root.span == ELSEWHERE);
-        match origin.input_range() {
-            Some(range) if !wide && range.end <= u32::MAX as usize => {
-                (range.start as u32, range.end as u32)
-            }
-            _ => ELSEWHERE,
+    fn span(&self, origin: SourceOrigin) -> Span {
+        if let Some(range) = origin.input_range()
+            && let Ok(end) = u32::try_from(range.end)
+            && let Some(end) = NonZeroU32::new(end)
+            && !self
+                .nodes
+                .first()
+                .is_some_and(|root| matches!(root.span, Span::Other(_)))
+        {
+            return Span::Input {
+                start: range.start as u32,
+                end,
+            };
         }
+        // At most one origin per node, whose index fits by `stored`.
+        Span::Other(self.origins.len() as u32)
     }
 
     fn origin(&self, node: NodeId) -> SourceOrigin {
         match self.nodes[node.index()].span {
-            ELSEWHERE => self.origins[self.elsewhere(node)].1,
-            (start, end) => SourceOrigin::input(start as usize..end as usize),
+            Span::Other(index) => self.origins[index as usize],
+            Span::Input { start, end } => SourceOrigin::input(start as usize..end.get() as usize),
         }
-    }
-
-    /// The entry of `origins` for a node whose span is [`ELSEWHERE`].
-    fn elsewhere(&self, node: NodeId) -> usize {
-        let found = (self.origins).binary_search_by_key(&node.index(), |(node, _)| *node as usize);
-        found.expect("an origin per node without a span")
     }
 
     /// The links already in the tree are the builder's open-element stack.
@@ -633,26 +628,27 @@ impl<'input> Document<'input> {
     #[inline]
     fn close(&mut self, node: NodeId, origin: SourceOrigin) {
         self.end_subtree(node);
-        match (self.nodes[node.index()].span, self.span(origin)) {
-            (ELSEWHERE, _) => {
-                let entry = self.elsewhere(node);
-                self.origins[entry].1 = self.origins[entry].1.close_element(origin);
+        let closing = self.span(origin);
+        match (&mut self.nodes[node.index()].span, closing) {
+            (Span::Other(index), _) => {
+                let previous = &mut self.origins[*index as usize];
+                *previous = previous.close_element(origin);
             }
-            // As `close_element`: the element keeps an unlike origin.
-            (_, ELSEWHERE) => {}
-            ((start, end), (_, closing)) => {
-                self.nodes[node.index()].span = (start, end.max(closing));
+            (Span::Input { end, .. }, Span::Input { end: closing, .. }) => {
+                *end = (*end).max(closing)
             }
+            // As in close_element, retain an opening with an unlike origin.
+            (Span::Input { .. }, Span::Other(_)) => {}
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn append_text(
         &mut self,
         parent: NodeId,
         value: Cow<'input, str>,
         origin: SourceOrigin,
-        budget: &mut crate::parser::Budget,
+        budget: &mut Budget,
     ) -> Result<Option<NodeId>, Error> {
         let last = linked(self.nodes[parent.index()].last_child)
             .filter(|last| matches!(self.nodes[last.index()].kind, NodeKind::Text(_)));
@@ -664,24 +660,24 @@ impl<'input> Document<'input> {
         };
         let offset = origin.error_offset();
         let joined = self.origin(last).join_text(origin);
+        let previous = self.nodes[last.index()].span;
         let span = self.span(joined);
-        // Text is a leaf, so it is the last node, and its entry the last.
-        let entry = matches!(self.nodes[last.index()].span, ELSEWHERE);
-        if span == ELSEWHERE && !entry {
-            self.origins
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        let promote = matches!((previous, span), (Span::Input { .. }, Span::Other(_)));
+        if promote {
+            self.origins.try_reserve(1).at(offset)?;
         }
         if let NodeKind::Text(previous) = &mut self.nodes[last.index()].kind {
             append_text_value(previous, &value, offset, budget)?;
         }
-        if span == ELSEWHERE {
-            if entry {
-                self.origins.pop();
+        match previous {
+            Span::Other(index) => self.origins[index as usize] = joined,
+            Span::Input { .. } => {
+                if promote {
+                    self.origins.push(joined);
+                }
+                self.nodes[last.index()].span = span;
             }
-            self.origins.push((last.index() as u32, joined));
         }
-        self.nodes[last.index()].span = span;
         Ok(Some(last))
     }
 
@@ -751,49 +747,23 @@ fn append_text_value<'input>(
     previous: &mut Cow<'input, str>,
     incoming: &str,
     offset: usize,
-    budget: &mut crate::parser::Budget,
+    budget: &mut Budget,
 ) -> Result<(), Error> {
     let needed = previous.len() + incoming.len();
     match previous {
         Cow::Borrowed(prefix) => {
             let mut joined = String::new();
-            reserve_text(&mut joined, needed, offset, budget)?;
+            budget.reserve_text(&mut joined, needed, offset)?;
             joined.push_str(prefix);
             joined.push_str(incoming);
             *previous = Cow::Owned(joined);
         }
         Cow::Owned(value) => {
-            reserve_text(value, needed, offset, budget)?;
+            budget.reserve_text(value, needed, offset)?;
             value.push_str(incoming);
         }
     }
     Ok(())
-}
-
-fn reserve_text(
-    value: &mut String,
-    needed: usize,
-    offset: usize,
-    budget: &mut crate::parser::Budget,
-) -> Result<(), Error> {
-    if needed <= value.capacity() {
-        return Ok(());
-    }
-    let target = value
-        .capacity()
-        .saturating_mul(2)
-        .max(needed)
-        .min(budget.remaining_owned());
-    if target < needed {
-        return Err(Error::new(
-            ErrorKind::LimitExceeded(crate::Limit::OwnedBytes),
-            offset,
-        ));
-    }
-    budget.charge_owned(target, offset)?;
-    value
-        .try_reserve_exact(target - value.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))
 }
 
 /// A read-only node view whose lifetime is bounded by its document.

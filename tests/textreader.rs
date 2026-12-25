@@ -34,6 +34,28 @@ fn lines<R: BufRead>(mut reader: TextReader<R>) -> Result<Vec<String>, ReadError
     Ok(lines)
 }
 
+#[test]
+fn attributes_stay_with_their_element_across_replacement_content() {
+    let xml = br#"<!DOCTYPE r [<!ENTITY e "<i a='inside'/>">]>
+        <r a='first'>&e;<i b='second'/><i/></r>"#;
+    for flags in [0, NOENT, NOBLANKS, yaxml::options::RECOVER] {
+        let input = io::BufReader::with_capacity(7, xml.as_slice());
+        let mut reader = TextReader::with_options(input, ParseOptions::new(flags)).unwrap();
+        let mut seen = Vec::new();
+        while reader.read().unwrap() {
+            if reader.node_type() == NodeType::Element {
+                seen.push(reader.get_attribute_no(0).map(str::to_owned));
+            }
+        }
+        let mut expected = vec![Some("first".to_owned())];
+        if flags == NOENT {
+            expected.push(Some("inside".to_owned()));
+        }
+        expected.extend([Some("second".to_owned()), None]);
+        assert_eq!(seen, expected, "{flags}");
+    }
+}
+
 /// Expected sequences are pinned libxml2 2.15.4 `xmllint --stream --debug --noent` output.
 const SEQUENCES: &[(&str, &[&str])] = &[
     ("<r/>", &["0 1 r 1 0"]),
@@ -541,6 +563,37 @@ fn outer_xml_keeps_references_that_need_their_dtd() {
         // Expansion writes the content instead, so it needs no DTD.
         assert!(reader.expand().unwrap().is_some(), "{body}");
     }
+}
+
+#[test]
+fn reused_slots_preserve_subtrees_and_drop_old_cursor_state() {
+    let group = "<g>  <a x='1'/> <b>y&amp;z</b> <c/> </g>";
+    let xml = format!("<r>{}<tail/></r>", group.repeat(12));
+    let mut reader = TextReader::with_options(xml.as_bytes(), ParseOptions::new(NOBLANKS)).unwrap();
+    assert!(reader.read().unwrap());
+    for _ in 0..12 {
+        assert!(reader.read().unwrap());
+        assert_eq!(reader.name(), Some("g"));
+        assert_eq!(
+            reader.read_inner_xml().unwrap().as_deref(),
+            Some("<a x=\"1\"/><b>y&amp;z</b><c/>")
+        );
+        assert!(reader.read().unwrap() && reader.move_to_first_attribute());
+        assert!(reader.read_attribute_value());
+        assert_eq!(reader.value(), Some("1"));
+        assert!(!reader.move_to_next_attribute());
+        assert!(reader.read().unwrap());
+        assert_eq!((reader.name(), reader.attribute_count()), (Some("b"), 0));
+        assert_eq!(reader.read_string().unwrap().as_deref(), Some("y&z"));
+        assert!(reader.next().unwrap());
+        assert_eq!(reader.name(), Some("c"));
+        assert!(reader.read().unwrap());
+        assert_eq!(reader.node_type(), NodeType::EndElement);
+    }
+    assert!(reader.read().unwrap());
+    assert_eq!(reader.name(), Some("tail"));
+    reader.reset(b"<s/>".as_slice());
+    assert_eq!(lines(reader).unwrap(), ["0 1 s 1 0"]);
 }
 
 #[test]

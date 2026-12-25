@@ -223,6 +223,17 @@ fn doctype_entities_defaults_and_normalization_agree_across_surfaces() {
     let cases: &[(&str, &[&str])] = &[
         ("<!DOCTYPE r><r/>", &["doctype:r:None:None:None", "<r/>"]),
         (
+            "<!DOCTYPE r [<!ENTITY s ' '><!ENTITY v '&s;<e/>&s;'>]><r>&v;</r>",
+            &[
+                "doctype:r:None:None:Some(\"<!ENTITY s ' '><!ENTITY v '&s;<e/>&s;'>\")",
+                "<r>",
+                "\" \"",
+                "<e/>",
+                "\" \"",
+                "</r>",
+            ],
+        ),
+        (
             "<!DOCTYPE r PUBLIC '-//p//EN' \"s'q.dtd\" [ ]><r/>",
             &[
                 "doctype:r:Some(\"-//p//EN\"):Some(\"s'q.dtd\"):Some(\" \")",

@@ -459,7 +459,9 @@ fn spec_capacity_overflow_is_a_safe_allocation_error_with_no_value_mutation() {
         0,
     );
     assert_eq!(
-        reserve_text(&mut value, usize::MAX, 103, state.owned_budget()),
+        state
+            .owned_budget()
+            .reserve_text(&mut value, usize::MAX, 103),
         Err(Error::new(ErrorKind::Allocation, 103))
     );
     assert_eq!(value, before);
@@ -476,7 +478,9 @@ fn spec_capacity_overflow_is_a_safe_allocation_error_with_no_value_mutation() {
         0,
     );
     assert_eq!(
-        reserve_text(&mut value, usize::MAX, 103, state.owned_budget()),
+        state
+            .owned_budget()
+            .reserve_text(&mut value, usize::MAX, 103),
         Err(Error::new(
             ErrorKind::LimitExceeded(crate::Limit::OwnedBytes),
             103

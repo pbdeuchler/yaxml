@@ -1,3 +1,4 @@
+use crate::fallible::At;
 use std::{borrow::Cow, ops::Range};
 
 use memchr::memchr;
@@ -8,7 +9,7 @@ use crate::dtd_controller::{BorrowedDtdController, DtdController, DtdEvent};
 use crate::encoding::SourceEncoding;
 use crate::escape::invalid_char;
 use crate::options::Flags;
-use crate::parser::{Budget, ParserState, space};
+use crate::parser::{BorrowInput, Budget, ParserState, space};
 use crate::resolve::Loader;
 use crate::tokenizer::{TokenKind, TokenLimit, markup_kind};
 use crate::{DecodeLimits, Error, ErrorKind, Limit, Name, ParseOptions, SourceOrigin, Transcoded};
@@ -37,7 +38,8 @@ pub struct Limits {
     /// Cumulative string capacity requested for copies (normalized values,
     /// names, owned-DOM storage), released buffers included, and the DTD's
     /// declaration records; a declaration's tokens must fit in what is left.
-    /// Borrowed text is free.
+    /// Unchanged borrowed text is free. Normalization charges the raw
+    /// length even when the result can borrow a suffix of the input.
     pub max_owned_bytes: usize,
     /// Source bytes in the document type declaration, from `<!DOCTYPE` to `>`.
     pub max_dtd_bytes: usize,
@@ -328,7 +330,8 @@ pub(crate) fn recovered_doctype(raw: &str, unit: Option<usize>, at: usize) -> (D
     (doctype, resume)
 }
 
-/// One parse event; borrows the input except where normalization changes it.
+/// One parse event. Normalized text can borrow a suffix of the input.
+/// [`Reader::event_range`] gives the full source span.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Event<'a> {
     /// The XML declaration.
@@ -461,6 +464,16 @@ impl<'a> Reader<'a> {
         Self::with_limits(input, Limits::default())
     }
 
+    /// Borrows a string without rechecking UTF-8. XML characters and the
+    /// encoding declaration are still checked as in [`Reader::new`].
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "the reader borrows its input"
+    )]
+    pub fn from_str(input: &'a str) -> Result<Self, Error> {
+        Self::from_str_with_options(input, ParseOptions::default())
+    }
+
     /// A reader with custom limits and no flags.
     ///
     /// # Errors
@@ -480,8 +493,12 @@ impl<'a> Reader<'a> {
     /// `XINCLUDE` and a forced [`ParseOptions::encoding`] (read
     /// [`Transcoded`] input instead) are [`ErrorKind::UnsupportedOption`].
     pub fn with_options(input: &'a [u8], options: ParseOptions) -> Result<Self, Error> {
-        let flags = options.check(false, crate::options::NOBLANKS)?;
-        Self::borrowing(Slice::Bytes(input), None, flags, options)
+        Self::from_slice(Slice::Bytes(input), None, options)
+    }
+
+    /// [`Reader::with_options`] for a string. Offsets and limits count bytes.
+    pub fn from_str_with_options(input: &'a str, options: ParseOptions) -> Result<Self, Error> {
+        Self::from_slice(Slice::Text(input), None, options)
     }
 
     /// A reader over [`Transcoded`] input, with libxml2 parser options as
@@ -493,13 +510,20 @@ impl<'a> Reader<'a> {
     /// kept under `RECOVER` ends the text and is recovered from there, and
     /// without `RECOVER` is returned.
     pub fn transcoded(input: &'a Transcoded<'_>, options: ParseOptions) -> Result<Self, Error> {
-        let flags = options.check(false, crate::options::NOBLANKS)?;
-        Self::borrowing(
+        Self::from_slice(
             Slice::Bytes(input.as_bytes()),
             input.decoded.as_ref(),
-            flags,
             options,
         )
+    }
+
+    fn from_slice(
+        source: Slice<'a>,
+        decoded: Option<&(SourceEncoding, Option<Error>)>,
+        options: ParseOptions,
+    ) -> Result<Self, Error> {
+        let flags = options.check(false, crate::options::NOBLANKS)?;
+        Self::borrowing(source, decoded, flags, options)
     }
 
     /// A reader over `input`: UTF-8 as given (`decoded` absent; decode
@@ -554,14 +578,69 @@ impl<'a> Reader<'a> {
         flags: Flags,
         options: ParseOptions,
     ) -> Result<Self, Error> {
-        let (mut ordinary, cut, character) =
-            SliceReader::with_decode_limits(input, decoded, limits, decode, flags)?;
+        if input.bytes().len() > limits.max_input_bytes {
+            return Err(Error::new(ErrorKind::LimitExceeded(Limit::InputBytes), 0));
+        }
+        let (encoding, cut) = decoded.copied().unwrap_or((SourceEncoding::Utf8, None));
+        // Decoded text is UTF-8; its decoding error (`cut`) ends it.
+        let (input, utf8) = match input.utf8() {
+            Ok(input) => (input, cut),
+            Err(e) => (
+                std::str::from_utf8(&input.bytes()[..e.valid_up_to()]).expect("valid prefix"),
+                Some(Error::new(ErrorKind::InvalidUtf8, e.valid_up_to())),
+            ),
+        };
+        let character = invalid_char(input).map(|i| Error::new(ErrorKind::InvalidCharacter, i));
+        // A decoded U+FEFF is content: the decoder removed the BOM.
+        let bom = decoded.is_none() && input.starts_with('\u{feff}');
+        let initial = if bom { 3 } else { 0 };
+        // Strict parsing reports invalid UTF-8 first, then characters outside
+        // `Char`, but after the errors of a complete XML declaration (an
+        // unsupported encoding, a character outside `Char` in it), as libxml2
+        // and the streams do. Recovery parses the prefix before invalid UTF-8,
+        // which ends the document, and repairs characters outside `Char` as
+        // libxml2 does.
+        let strict = (!flags.recovers()).then_some(utf8).flatten();
+        let early = strict.or(character.filter(|_| !flags.recovers()));
+        let declared = match input.as_bytes()[initial..].strip_prefix(b"<?xml") {
+            Some([b' ' | b'\t' | b'\r' | b'\n', rest @ ..]) => {
+                early.is_some() && memchr::memmem::find(rest, b"?>").is_some()
+            }
+            _ => false,
+        };
+        if let Some(error) = character.filter(|_| early == character && !declared) {
+            return Err(error);
+        }
+        if input.len() - initial > decode.max_decoded_bytes {
+            return Err(Error::new(ErrorKind::LimitExceeded(Limit::DecodedBytes), 0));
+        }
+        let mut ordinary = SliceReader {
+            input,
+            cursor: initial,
+            start: initial,
+            doctype: None,
+            state: ParserState::new(limits, initial)
+                .with_flags(flags)
+                .rereading(true, character.is_some()),
+            limit: TokenLimit::new(limits.max_token_bytes, decode.max_decoded_token_bytes),
+        };
+        let decoded_limit = decode.max_decoded_token_bytes < limits.max_token_bytes;
+        if decoded_limit || decoded.is_some() {
+            let limit = decode.max_decoded_token_bytes;
+            ordinary.state.set_encoding(encoding, initial, limit);
+        }
+        if let Some(error) = early {
+            return Err(match declared {
+                true => ordinary.read_step().err().unwrap_or(error),
+                false => error,
+            });
+        }
         if options.encoding.is_some() {
             ordinary.state.force_encoding();
         }
         // The DTD stack does not repair characters: it reads the prefix
         // before the first one outside `Char`.
-        let dtd_cut = character.or(cut);
+        let dtd_cut = character.or(utf8);
         let base = options.base.as_deref().unwrap_or_default();
         let loader = options
             .resolver
@@ -581,7 +660,7 @@ impl<'a> Reader<'a> {
             doctype_start: 0,
             origin: None,
             end: None,
-            cut,
+            cut: utf8,
             dtd_cut,
         })
     }
@@ -645,12 +724,9 @@ impl<'a> Reader<'a> {
     /// as streams do after delivery: builders that copy the attributes then
     /// allocate no list per element.
     #[inline]
-    pub(crate) fn recycle(&mut self, event: &mut Event<'_>) {
-        let (Event::Start(element) | Event::Empty(element)) = event else {
-            return;
-        };
-        if let Attributes::Owned(list) = &mut element.attributes {
-            self.recycle_list(std::mem::take(list));
+    pub(crate) fn recycle(&mut self, event: Event<'_>) {
+        if let Some(list) = crate::parser::released_attributes(event) {
+            self.recycle_list(list);
         }
     }
 
@@ -660,7 +736,6 @@ impl<'a> Reader<'a> {
         if list.capacity() == 0 {
             return;
         }
-        let list = crate::parser::emptied(list);
         if let Some(ordinary) = &mut self.ordinary {
             ordinary.state.recycle_attributes(list);
         } else if let Some(Phase::Content(controller)) = self.session.first_mut() {
@@ -724,18 +799,15 @@ impl<'a> Reader<'a> {
         if let Some(reader) = &mut self.ordinary
             && self.end.is_none()
             && !reader.state.rereads()
-            && self.cut.is_none()
         {
             let start = reader.cursor;
-            if let Some(token) =
+            if let Some(ref token) =
                 reader
                     .state
                     .scan_plain(&reader.input[start..], reader.limit.bytes, false)
             {
                 let (kind, length) = token.extent();
-                let result = reader
-                    .state
-                    .read_plain(&token, start, |raw, _, _| Ok(Cow::Borrowed(raw)));
+                let result = reader.state.read_plain(token, start, BorrowInput);
                 if let Err(error) = result {
                     if consumed_on_error(kind, error.kind) {
                         reader.cursor += length;
@@ -764,7 +836,6 @@ impl<'a> Reader<'a> {
     ) -> Result<(), Error> {
         if let Some(reader) = &mut self.ordinary
             && !reader.state.recovers()
-            && self.cut.is_none()
             && self.end.is_none()
         {
             reader.cursor = reader.state.drain_tree(
@@ -783,7 +854,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn read_general(&mut self) -> Result<Option<Event<'a>>, Error> {
         if let Some(end) = self.end {
             return self.ended(end);
@@ -807,7 +878,7 @@ impl<'a> Reader<'a> {
                     if let Event::Declaration(declaration) = &event {
                         self.standalone = declaration.standalone == Some(true);
                     }
-                    self.origin = ordinary.origin;
+                    self.origin = Some(SourceOrigin::input(ordinary.start..ordinary.cursor));
                     return Ok(Some(event));
                 }
                 Ok(None) => match ordinary.doctype.take() {
@@ -956,9 +1027,7 @@ impl<'a> Reader<'a> {
 
     #[inline(never)]
     fn start_dtd(&mut self, start: usize) -> Result<(), Error> {
-        self.session
-            .try_reserve_exact(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, start))?;
+        self.session.try_reserve_exact(1).at(start)?;
         self.physical = self.position();
         self.doctype_start = start;
         let mut ordinary = self.ordinary.take().expect("checked ordinary owner");
@@ -997,7 +1066,7 @@ impl<'a> Reader<'a> {
 struct SliceReader<'a> {
     input: &'a str,
     cursor: usize,
-    origin: Option<SourceOrigin>,
+    start: usize,
     state: ParserState<'a>,
     /// Start of a DOCTYPE that ended the plain token loop.
     doctype: Option<usize>,
@@ -1005,75 +1074,6 @@ struct SliceReader<'a> {
 }
 
 impl<'a> SliceReader<'a> {
-    /// The reader and, under `RECOVER`, the invalid UTF-8 that ends its
-    /// input and the first character outside `Char`, which it repairs.
-    fn with_decode_limits(
-        input: Slice<'a>,
-        decoded: Option<&(SourceEncoding, Option<Error>)>,
-        limits: Limits,
-        decode: DecodeLimits,
-        flags: Flags,
-    ) -> Result<(Self, Option<Error>, Option<Error>), Error> {
-        if input.bytes().len() > limits.max_input_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded(Limit::InputBytes), 0));
-        }
-        let (encoding, cut) = decoded.copied().unwrap_or((SourceEncoding::Utf8, None));
-        // Decoded text is UTF-8; its decoding error (`cut`) ends it.
-        let (input, utf8) = match input.utf8() {
-            Ok(input) => (input, cut),
-            Err(e) => (
-                std::str::from_utf8(&input.bytes()[..e.valid_up_to()]).expect("valid prefix"),
-                Some(Error::new(ErrorKind::InvalidUtf8, e.valid_up_to())),
-            ),
-        };
-        let character = invalid_char(input).map(|i| Error::new(ErrorKind::InvalidCharacter, i));
-        // A decoded U+FEFF is content: the decoder removed the BOM.
-        let bom = decoded.is_none() && input.starts_with('\u{feff}');
-        let initial = if bom { 3 } else { 0 };
-        // Strict parsing reports invalid UTF-8 first, then characters outside
-        // `Char`, but after the errors of a complete XML declaration (an
-        // unsupported encoding, a character outside `Char` in it), as libxml2
-        // and the streams do. Recovery parses the prefix before invalid UTF-8,
-        // which ends the document, and repairs characters outside `Char` as
-        // libxml2 does.
-        let strict = (!flags.recovers()).then_some(utf8).flatten();
-        let early = strict.or(character.filter(|_| !flags.recovers()));
-        let declared = match input.as_bytes()[initial..].strip_prefix(b"<?xml") {
-            Some([b' ' | b'\t' | b'\r' | b'\n', rest @ ..]) => {
-                early.is_some() && memchr::memmem::find(rest, b"?>").is_some()
-            }
-            _ => false,
-        };
-        if let Some(error) = character.filter(|_| early == character && !declared) {
-            return Err(error);
-        }
-        if input.len() - initial > decode.max_decoded_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded(Limit::DecodedBytes), 0));
-        }
-        let mut reader = Self {
-            input,
-            cursor: initial,
-            origin: None,
-            doctype: None,
-            state: ParserState::new(limits, initial)
-                .with_flags(flags)
-                .rereading(true, character.is_some()),
-            limit: TokenLimit::new(limits.max_token_bytes, decode.max_decoded_token_bytes),
-        };
-        let decoded_limit = decode.max_decoded_token_bytes < limits.max_token_bytes;
-        if decoded_limit || decoded.is_some() {
-            let limit = decode.max_decoded_token_bytes;
-            reader.state.set_encoding(encoding, initial, limit);
-        }
-        if let Some(error) = early {
-            return Err(match declared {
-                true => reader.read_step().err().unwrap_or(error),
-                false => error,
-            });
-        }
-        Ok((reader, utf8, character))
-    }
-
     fn position(&self) -> usize {
         self.cursor
     }
@@ -1162,11 +1162,11 @@ impl<'a> SliceReader<'a> {
                 self.check_token(start, end)?;
                 (TokenKind::Text, end)
             };
-            let result = self.state.read_token::<REREADS, _>(
+            let result = self.state.read_token::<REREADS>(
                 kind,
                 &self.input[start..end],
                 start..end,
-                |raw, _, _| Ok(Cow::Borrowed(raw)),
+                BorrowInput,
             );
             let consumed_error = result
                 .as_ref()
@@ -1190,7 +1190,7 @@ impl<'a> SliceReader<'a> {
             let event = result?;
             if let Some(event) = event {
                 // A tag ended early spans what was read of it.
-                self.origin = Some(SourceOrigin::input(start..self.cursor));
+                self.start = start;
                 return Ok(Some(event));
             }
         }

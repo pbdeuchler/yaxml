@@ -186,15 +186,28 @@ impl StreamingSession {
     pub(crate) fn plain(&mut self) -> Option<&mut Stream> {
         self.ordinary.as_mut()
     }
+    #[cfg(feature = "schemas")]
+    pub(crate) fn recycle_attributes(&mut self, list: Vec<crate::Attribute<'static>>) {
+        if let Some(stream) = &mut self.ordinary {
+            stream.state.recycle_attributes(list);
+        } else if let Some(Phase::Content(controller)) =
+            self.session.first_mut().and_then(|s| s.phase.as_mut())
+        {
+            controller.recycle_attributes(list);
+        }
+    }
     /// Lend the parked event. Recovery may instead reread the token.
     #[inline(always)]
     pub(crate) fn lend_ready<const RECOVERS: bool>(
         &mut self,
-    ) -> Result<Option<(Event<'_>, SourceOrigin)>, crate::ReadError> {
-        if self.ordinary.is_none() {
-            return self.lend().map(Some).map_err(crate::ReadError::Xml);
-        }
-        let stream = self.ordinary.as_mut().expect("ordinary stream");
+    ) -> Result<Option<(Event<'_>, SourceOrigin)>, Error> {
+        let Some(stream) = &mut self.ordinary else {
+            let publication = lend_current(&mut self.session, &mut self.origin)?;
+            return Ok(Some((
+                publication.event,
+                SourceOrigin::from_repr(publication.origin),
+            )));
+        };
         // A kept undeclared reference ends where it starts.
         if RECOVERS && stream.state.take_reference_end() {
             return Ok(self.origin.map(|origin| (Event::EntityEnd, origin)));
@@ -203,16 +216,12 @@ impl StreamingSession {
             &stream.tokenizer,
             &mut stream.state,
             &mut stream.recovery,
-        )
-        .map_err(crate::ReadError::Xml)?;
+        )?;
         let Some(mut event) = event else {
             return if RECOVERS {
                 Ok(None)
             } else {
-                Err(crate::ReadError::Xml(Error::new(
-                    ErrorKind::InvalidState,
-                    stream.position(),
-                )))
+                Err(Error::new(ErrorKind::InvalidState, stream.position()))
             };
         };
         publish(
@@ -280,7 +289,6 @@ impl StreamingSession {
     /// can make progress without another call to fill_buf.
     pub(crate) fn needs_input(&self) -> bool {
         !self.finalizing
-            && self.failure.is_none()
             && self.session.first().is_some_and(|s| {
                 !s.decoder_finished
                     && s.replay.is_empty()
@@ -288,45 +296,17 @@ impl StreamingSession {
                     && matches!(&s.phase,Some(Phase::Content(c)) if c.needs_input())
             })
     }
-    /// Park one source token; refeed any unconsumed transport suffix after acknowledgment.
-    pub(crate) fn prepare(&mut self, input: &[u8]) -> Result<SessionStep, Error> {
-        self.remember(|s| s.prepare_inner(input))
-    }
-    /// Seal physical EOF while allowing a parked Ready token to be lent once.
+    /// Seal physical EOF while allowing a parked token to be lent once.
     pub(crate) fn finish_step(&mut self) -> Result<SessionStep, Error> {
-        self.remember(|s| {
-            s.finalizing = true;
-            s.prepare_inner(&[])
-        })
-    }
-    /// Publish once and lend source storage until the returned borrow ends.
-    #[inline(always)]
-    pub(crate) fn lend(&mut self) -> Result<(Event<'_>, SourceOrigin), Error> {
-        self.failure = Some(Failure::Poisoned);
-        match lend_current(&mut self.session, &mut self.origin) {
-            Ok(publication) => {
-                self.failure = None;
-                Ok((
-                    publication.event,
-                    SourceOrigin::from_repr(publication.origin),
-                ))
-            }
-            Err(error) => {
-                self.failure = Some(Failure::Error(error));
-                Err(error)
-            }
-        }
+        self.finalizing = true;
+        self.prepare(&[])
     }
     /// Confirm delivery and release the paused source; no entity is entered here.
-    pub(crate) fn acknowledge(&mut self) -> Result<(), Error> {
-        self.remember(Self::acknowledge_inner)
-    }
-    fn acknowledge_inner(&mut self) -> Result<(), Error> {
+    pub(crate) fn acknowledge(&mut self) {
         match self.session[0].phase.as_mut().expect("lent phase") {
             Phase::Declarations { controller, .. } => controller.release(),
             Phase::Content(controller) => controller.acknowledge(),
         }
-        Ok(())
     }
     /// The stored error, or `InvalidState` once finished, if feeding would fail.
     pub(crate) fn terminal(&mut self) -> Option<Error> {
@@ -414,7 +394,7 @@ impl StreamingSession {
     ) -> Result<usize, Error> {
         loop {
             consumed += self.drive_chunk(&input[consumed..], emit)?;
-            let step = self.prepare_inner(&input[consumed..])?;
+            let step = self.prepare(&input[consumed..])?;
             consumed += step.consumed;
             match step.outcome {
                 SessionOutcome::Ready => {
@@ -424,7 +404,7 @@ impl StreamingSession {
                         SourceOrigin::from_repr(publication.origin),
                         publication.budget,
                     )?;
-                    self.acknowledge_inner()?;
+                    self.acknowledge();
                 }
                 SessionOutcome::NeedInput | SessionOutcome::Complete => return Ok(consumed),
             }
@@ -459,7 +439,9 @@ impl StreamingSession {
         )
     }
 
-    fn prepare_inner(&mut self, input: &[u8]) -> Result<SessionStep, Error> {
+    /// Park a DTD session event. Push delivery guards the whole drive with
+    /// remember(), while BufferedReader owns the pending read and its failure.
+    pub(crate) fn prepare(&mut self, input: &[u8]) -> Result<SessionStep, Error> {
         let step = |consumed, outcome| Ok(SessionStep { consumed, outcome });
         // The plain stream comes here only to hand over its parked DOCTYPE token.
         if self.ordinary.is_some() {
@@ -597,7 +579,7 @@ impl DtdSession {
     }
     /// Hands the complete subset's state to the content phase. Out of line,
     /// like `StreamingSession::start_dtd`: inlined, their controller moves
-    /// gave `prepare_inner` an 18 KiB frame, probed page by page each event.
+    /// gave `prepare` an 18 KiB frame, probed page by page each event.
     #[cold]
     #[inline(never)]
     fn start_content(&mut self, limits: Limits, decode: DecodeLimits) -> Result<(), Error> {

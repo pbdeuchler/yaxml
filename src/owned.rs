@@ -1,3 +1,4 @@
+use crate::fallible::At;
 use std::borrow::Cow;
 use std::collections::TryReserveError;
 use std::num::NonZeroUsize;
@@ -229,24 +230,6 @@ enum Content {
     Removed,
 }
 
-// usize::MAX is never a published slot. Keeping the sentinel private saves one
-// word per link compared with Option<NodeId>, without narrowing public IDs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Link(usize);
-
-impl Link {
-    const NONE: Self = Self(usize::MAX);
-
-    /// A slot index is below `isize::MAX`, so it never spells `NONE`.
-    fn new(id: NodeId) -> Self {
-        Self(id.index())
-    }
-
-    fn get(self) -> Option<NodeId> {
-        (self != Self::NONE).then(|| NodeId::new(self.0))
-    }
-}
-
 #[derive(Clone, Debug)]
 struct OwnedRecord {
     // The stable slot follows the record into a view without a second arena
@@ -254,26 +237,19 @@ struct OwnedRecord {
     id: NodeId,
     content: Content,
     source: Option<SourceOrigin>,
-    parent: Link,
-    first_child: Link,
-    last_child: Link,
-    previous_sibling: Link,
-    next_sibling: Link,
+    parent: Option<NodeId>,
+    first_child: Option<NodeId>,
+    last_child: Option<NodeId>,
+    previous_sibling: Option<NodeId>,
+    next_sibling: Option<NodeId>,
     subtree_size: usize,
 }
 
 impl OwnedRecord {
     fn root(source_length: usize) -> Self {
         Self {
-            id: NodeId::new(0),
-            content: Content::Document,
             source: Some(SourceOrigin::input(0..source_length)),
-            parent: Link::NONE,
-            first_child: Link::NONE,
-            last_child: Link::NONE,
-            previous_sibling: Link::NONE,
-            next_sibling: Link::NONE,
-            subtree_size: 1,
+            ..Self::detached(NodeId::new(0), Content::Document)
         }
     }
 
@@ -283,11 +259,11 @@ impl OwnedRecord {
             id,
             content,
             source: None,
-            parent: Link::NONE,
-            first_child: Link::NONE,
-            last_child: Link::NONE,
-            previous_sibling: Link::NONE,
-            next_sibling: Link::NONE,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            previous_sibling: None,
+            next_sibling: None,
             subtree_size: 1,
         }
     }
@@ -346,22 +322,39 @@ impl StoredDeclaration {
     }
 }
 
+/// A one-based end leaves zero for absence, including when the span is
+/// empty at byte zero. A pool cannot grow past isize::MAX bytes.
+#[derive(Clone, Copy, Debug)]
+struct PoolSpan(usize, NonZeroUsize);
+
+impl PoolSpan {
+    fn new(range: Range<usize>) -> Self {
+        Self(range.start, NonZeroUsize::new(range.end + 1).unwrap())
+    }
+
+    fn range(self) -> Range<usize> {
+        self.0..self.1.get() - 1
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StoredDoctype {
     name: Range<usize>,
-    public_id: Option<Range<usize>>,
-    system_id: Option<Range<usize>>,
+    public_id: Option<PoolSpan>,
+    system_id: Option<PoolSpan>,
+    // Option<Range> leaves spare discriminants for Content. Compacting
+    // this field too would save no space in the enclosing record.
     internal_subset: Option<Range<usize>>,
 }
 
 impl StoredDoctype {
     fn view<'pool>(&self, pool: &'pool str) -> Doctype<'pool> {
-        let get = |range: &Option<Range<usize>>| range.as_ref().map(|range| &pool[range.clone()]);
+        let get = |span: Option<PoolSpan>| span.map(|span| &pool[span.range()]);
         Doctype {
             name: &pool[self.name.clone()],
-            public_id: get(&self.public_id),
-            system_id: get(&self.system_id),
-            internal_subset: get(&self.internal_subset),
+            public_id: get(self.public_id),
+            system_id: get(self.system_id),
+            internal_subset: self.internal_subset.clone().map(|range| &pool[range]),
         }
     }
 }
@@ -401,9 +394,7 @@ impl Pool {
             *spent += target;
             #[cfg(test)]
             inject_edit_reservation_failure(EditReservation::Pool)?;
-            self.0
-                .try_reserve_exact(target - self.0.len())
-                .map_err(|_| EditError::new(EditErrorKind::Allocation, None))?;
+            self.0.try_reserve_exact(target - self.0.len())?;
         }
         Ok(())
     }
@@ -421,47 +412,19 @@ impl Pool {
         Ok(start..self.0.len())
     }
 
+    #[inline(always)]
     fn store(
         &mut self,
         value: &str,
         offset: usize,
         budget: &mut Budget,
     ) -> Result<Range<usize>, Error> {
-        let range = self.reserve(value.len(), offset, budget)?;
-        self.0.push_str(value);
-        Ok(range)
-    }
-
-    #[inline]
-    fn reserve(
-        &mut self,
-        additional: usize,
-        offset: usize,
-        budget: &mut Budget,
-    ) -> Result<Range<usize>, Error> {
         let start = self.0.len();
-        let needed = start.saturating_add(additional);
-        if needed > self.0.capacity() {
-            let target = self
-                .0
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(budget.remaining_owned());
-            if target < needed {
-                return Err(Error::new(
-                    ErrorKind::LimitExceeded(Limit::OwnedBytes),
-                    offset,
-                ));
-            }
-            // Charge the entire replacement buffer, even if the allocator can
-            // grow in place. Earlier requests remain cumulative work.
-            budget.charge_owned(target, offset)?;
-            self.0
-                .try_reserve_exact(target - start)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-        }
-        Ok(start..needed)
+        // The sum of two string lengths fits usize.
+        let end = start + value.len();
+        budget.reserve_text(&mut self.0, end, offset)?;
+        self.0.push_str(value);
+        Ok(start..end)
     }
 
     /// Stores `range`'s text followed by `value`, in place at the tail.
@@ -475,10 +438,12 @@ impl Pool {
         if range.end != self.0.len() {
             // HTML can append to earlier text after another node has
             // written to the pool. Reserve the whole join before copying.
-            let joined = self.reserve(range.len() + value.len(), offset, budget)?;
+            let start = self.0.len();
+            let end = start.saturating_add(range.len() + value.len());
+            budget.reserve_text(&mut self.0, end, offset)?;
             self.0.extend_from_within(range);
             self.0.push_str(value);
-            return Ok(joined);
+            return Ok(start..end);
         }
         let added = self.store(value, offset, budget)?;
         Ok(range.start..added.end)
@@ -496,8 +461,8 @@ impl Pool {
             |value: Option<&str>| value.map(|v| self.store(v, offset, budget)).transpose();
         Ok(Content::DocumentType(StoredDoctype {
             name,
-            public_id: store(doctype.public_id)?,
-            system_id: store(doctype.system_id)?,
+            public_id: store(doctype.public_id)?.map(PoolSpan::new),
+            system_id: store(doctype.system_id)?.map(PoolSpan::new),
             internal_subset: store(doctype.internal_subset)?,
         }))
     }
@@ -519,6 +484,7 @@ impl Pool {
         })
     }
 
+    #[inline(always)]
     fn name(
         &mut self,
         name: &Name<'_>,
@@ -634,7 +600,14 @@ impl OwnedDocument {
 
     /// Parses UTF-8 XML with default options.
     pub fn parse(input: &str) -> Result<Self, Error> {
-        Self::parse_slice(Slice::Text(input), ParseOptions::default())
+        Self::parse_str_with(input, ParseOptions::default())
+    }
+
+    /// [`OwnedDocument::parse_with`] for a string. Skips redundant UTF-8
+    /// validation on the UTF-8 path. A forced or declared encoding still
+    /// applies to the string's bytes, as with [`OwnedDocument::parse`].
+    pub fn parse_str_with(input: &str, options: ParseOptions) -> Result<Self, Error> {
+        Self::parse_slice(Slice::Text(input), options)
     }
 
     /// Parses UTF-8, UTF-16 or a declared single-byte encoding with default
@@ -816,10 +789,12 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
         } else {
             // Recovery reads invalid UTF-8 as libxml2 does; offsets then
             // count the repaired text.
-            let repaired = flags
-                .recovers()
-                .then(|| crate::encoding::repair_utf8(input));
-            let repaired = repaired.flatten().transpose()?;
+            let repaired = match source {
+                Slice::Bytes(bytes) if flags.recovers() => {
+                    crate::encoding::repair_utf8(bytes).transpose()?
+                }
+                _ => None,
+            };
             let source = repaired
                 .as_ref()
                 .map_or(source, |(text, _)| Slice::Text(text));
@@ -843,9 +818,9 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                     #[inline(always)]
                     |state, token, start, origin| {
                         use crate::parser::Resolved;
-                        let token = state.read_tree(token, start, &mut attributes, 0)?;
+                        let resolved = state.read_tree(token, start, &mut attributes, 0)?;
                         let budget = state.owned_budget();
-                        match token {
+                        match resolved {
                             Resolved::Leaf(value) => {
                                 let content = builder.pool.leaf(value, start, budget)?;
                                 builder.append(content, origin, false)?;
@@ -860,15 +835,22 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                                     start,
                                     budget,
                                 )?;
-                                attributes.clear();
+                                if token.normalizes_attributes() {
+                                    state.release_fields(&mut attributes);
+                                } else {
+                                    attributes.clear();
+                                }
                                 builder.append(content, origin, !empty)?;
                             }
-                            Resolved::Text(value) => builder.text(&value, origin, budget)?,
+                            Resolved::Text(value) => {
+                                builder.text(&value, origin, budget)?;
+                                state.spare(value);
+                            }
                         }
                         Ok(())
                     },
                 )?;
-                let mut event = match reader.read_general() {
+                let event = match reader.read_general() {
                     Ok(Some(event)) => event,
                     Ok(None) => break Ok(()),
                     Err(error) => break Err(error),
@@ -877,7 +859,7 @@ impl<A: Allocator + Clone> OwnedDocument<A> {
                     .event_origin()
                     .ok_or_else(|| Error::new(ErrorKind::InvalidState, reader.position()))?;
                 builder.consume(&event, origin, reader.owned_budget())?;
-                reader.recycle(&mut event);
+                reader.recycle(event);
             };
             let mut errors = Budget::conclude(reader.budget(), end)?;
             // The repair's error, recorded before reading, takes its place
@@ -909,9 +891,7 @@ impl<A: Allocator> OwnedDocument<A> {
         at: usize,
     ) -> Result<Vec<(OwnedNodeId, usize)>, Error> {
         let mut bound = Vec::new();
-        bound
-            .try_reserve_exact(ids.len())
-            .map_err(|_| Error::new(ErrorKind::Allocation, at))?;
+        bound.try_reserve_exact(ids.len()).at(at)?;
         bound.extend(ids.into_iter().map(|(slot, index)| {
             (
                 OwnedNodeId {
@@ -928,19 +908,18 @@ impl<A: Allocator> OwnedDocument<A> {
     /// subtree; a detached root stays as it is.
     fn detach(&mut self, index: usize) {
         let record = &mut self.nodes[index];
-        let Some(parent) = record.parent.get() else {
+        let Some(parent) = record.parent.take() else {
             return;
         };
-        let (previous, next) = (record.previous_sibling, record.next_sibling);
-        (record.parent, record.previous_sibling, record.next_sibling) =
-            (Link::NONE, Link::NONE, Link::NONE);
+        let previous = record.previous_sibling.take();
+        let next = record.next_sibling.take();
         let size = record.subtree_size;
         self.slots_are_preorder = false;
-        match previous.get() {
+        match previous {
             Some(previous) => self.nodes[previous.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
         }
-        match next.get() {
+        match next {
             Some(next) => self.nodes[next.index()].previous_sibling = previous,
             None => self.nodes[parent.index()].last_child = previous,
         }
@@ -948,26 +927,23 @@ impl<A: Allocator> OwnedDocument<A> {
     }
 
     /// Links the detached node at `index` under `parent` before `next`
-    /// (`Link::NONE`: as the last child).
-    fn attach(&mut self, index: usize, parent: usize, next: Link) {
-        let previous = match next.get() {
+    /// or at the end when `next` is absent.
+    fn attach(&mut self, index: usize, parent: usize, next: Option<NodeId>) {
+        let previous = match next {
             Some(next) => self.nodes[next.index()].previous_sibling,
             None => self.nodes[parent].last_child,
         };
-        let (link, parent_link) = (
-            Link::new(NodeId::new(index)),
-            Link::new(NodeId::new(parent)),
-        );
+        let (link, parent_link) = (Some(NodeId::new(index)), Some(NodeId::new(parent)));
         let record = &mut self.nodes[index];
         (record.parent, record.previous_sibling, record.next_sibling) =
             (parent_link, previous, next);
         let size = record.subtree_size;
         self.slots_are_preorder = false;
-        match previous.get() {
+        match previous {
             Some(previous) => self.nodes[previous.index()].next_sibling = link,
             None => self.nodes[parent].first_child = link,
         }
-        match next.get() {
+        match next {
             Some(next) => self.nodes[next.index()].previous_sibling = link,
             None => self.nodes[parent].last_child = link,
         }
@@ -982,7 +958,7 @@ impl<A: Allocator> OwnedDocument<A> {
                 true => record.subtree_size + size,
                 false => record.subtree_size - size,
             };
-            ancestor = record.parent.get();
+            ancestor = record.parent;
         }
     }
 
@@ -996,7 +972,7 @@ impl<A: Allocator> OwnedDocument<A> {
         // constant number of times, without recursion or a temporary stack.
         let mut current = NodeId::new(index);
         loop {
-            if let Some(last) = self.nodes[current.index()].last_child.get() {
+            if let Some(last) = self.nodes[current.index()].last_child {
                 current = last;
                 continue;
             }
@@ -1005,22 +981,22 @@ impl<A: Allocator> OwnedDocument<A> {
             let previous = record.previous_sibling;
             record.content = Content::Removed;
             record.source = None;
-            record.parent = Link::NONE;
-            record.first_child = Link::NONE;
-            record.last_child = Link::NONE;
-            record.previous_sibling = Link::NONE;
-            record.next_sibling = Link::NONE;
+            record.parent = None;
+            record.first_child = None;
+            record.last_child = None;
+            record.previous_sibling = None;
+            record.next_sibling = None;
             record.subtree_size = 0;
             if current.index() == index {
                 break;
             }
-            let parent = parent.get().expect("removed descendant has a parent");
+            let parent = parent.expect("removed descendant has a parent");
             self.nodes[parent.index()].last_child = previous;
-            if let Some(previous) = previous.get() {
-                self.nodes[previous.index()].next_sibling = Link::NONE;
+            if let Some(previous) = previous {
+                self.nodes[previous.index()].next_sibling = None;
                 current = previous;
             } else {
-                self.nodes[parent.index()].first_child = Link::NONE;
+                self.nodes[parent.index()].first_child = None;
                 current = parent;
             }
         }
@@ -1141,6 +1117,21 @@ impl<A: Allocator> OwnedDocument<A> {
         ranks.resize(self.nodes.len(), 0);
         for (rank, node) in self.nodes().enumerate() {
             ranks[node.record.id.index()] = rank;
+        }
+        // Detached subtrees are still valid XPath contexts. Give each a
+        // distinct run in local preorder after the attached document.
+        let mut rank = self.nodes().len();
+        if rank < ranks.len() {
+            for record in &self.nodes[1..] {
+                if record.parent.is_none()
+                    && let Some(root) = self.view(record.id.index())
+                {
+                    for node in root.descendants() {
+                        ranks[node.record.id.index()] = rank;
+                        rank += 1;
+                    }
+                }
+            }
         }
         Ok(Some(ranks))
     }
@@ -1540,12 +1531,11 @@ impl<A: Allocator> Editor<'_, A> {
             self.limits.max_owned_bytes,
         )?;
         let id = NodeId::new(self.document.nodes.len());
-        let allocation = EditError::new(EditErrorKind::Allocation, None);
         #[cfg(test)]
         if self.document.nodes.len() == self.document.nodes.capacity() {
             inject_edit_reservation_failure(EditReservation::Node)?;
         }
-        self.document.nodes.try_reserve(1).map_err(|_| allocation)?;
+        self.document.nodes.try_reserve(1)?;
         self.document
             .pool
             .reserve_edit(capacity, &mut self.document.edit_owned_bytes)?;
@@ -1568,7 +1558,7 @@ impl<A: Allocator> Editor<'_, A> {
             },
         };
         self.document.nodes.push(OwnedRecord::detached(id, content));
-        self.document.attach(id.index(), parent, Link::NONE);
+        self.document.attach(id.index(), parent, None);
         self.document.edit_created_nodes = created;
         Ok(OwnedNodeId {
             document: self.document.identity,
@@ -1666,8 +1656,7 @@ impl<A: Allocator> Editor<'_, A> {
                 let old = target
                     .text()
                     .ok_or(EditError::new(EditErrorKind::WrongNodeKind, None))?;
-                let joined = crate::fallible::concat(&[old, content])
-                    .map_err(|_| EditError::new(EditErrorKind::Allocation, None))?;
+                let joined = crate::fallible::concat(&[old, content])?;
                 self.set_node_value(target.id(), &joined)
             }
         }
@@ -1814,7 +1803,8 @@ impl<A: Allocator> Editor<'_, A> {
         let Content::DocumentType(doctype) = &mut self.document.nodes[index].content else {
             unreachable!("a DOCTYPE node");
         };
-        (doctype.public_id, doctype.system_id) = (public, system);
+        doctype.public_id = public.map(PoolSpan::new);
+        doctype.system_id = system.map(PoolSpan::new);
         Ok(())
     }
 
@@ -1876,8 +1866,7 @@ impl<A: Allocator> Editor<'_, A> {
             false => dtd,
         };
         let kept = if replace { "" } else { subset };
-        let joined = crate::fallible::concat(&[kept, markup])
-            .map_err(|_| EditError::new(EditErrorKind::Allocation, None))?;
+        let joined = crate::fallible::concat(&[kept, markup])?;
         let doctype = doctype.map(|node| node.id().slot);
         let name = (doctype.is_none()).then(|| name.to_owned());
         let created = self.document.edit_created_nodes + usize::from(doctype.is_none());
@@ -1905,8 +1894,7 @@ impl<A: Allocator> Editor<'_, A> {
                 );
                 let name = self.document.pool.store_edit(&name, spent, limit)?;
                 let id = NodeId::new(self.document.nodes.len());
-                (self.document.nodes.try_reserve(1))
-                    .map_err(|_| EditError::new(EditErrorKind::Allocation, None))?;
+                self.document.nodes.try_reserve(1)?;
                 let content = Content::DocumentType(StoredDoctype {
                     name,
                     public_id: None,
@@ -1915,7 +1903,7 @@ impl<A: Allocator> Editor<'_, A> {
                 });
                 self.document.nodes.push(OwnedRecord::detached(id, content));
                 let root = self.document.root_element;
-                self.document.attach(id.index(), 0, Link::new(root));
+                self.document.attach(id.index(), 0, Some(root));
                 self.document.edit_created_nodes = created;
             }
         }
@@ -2064,9 +2052,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
     /// A builder with room for the root and `expected` more nodes.
     fn new(source_length: usize, expected: usize, allocator: A) -> Result<Self, Error> {
         let mut nodes = allocator::Vec::new_in(allocator.clone());
-        nodes
-            .try_reserve(1 + expected)
-            .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
+        nodes.try_reserve(1 + expected).at(0)?;
         nodes.push(OwnedRecord::root(source_length));
         Ok(Self {
             nodes,
@@ -2123,6 +2109,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         self.nodes[id.index()].subtree_size = self.nodes.len() - id.index();
     }
 
+    #[inline(always)]
     fn close(&mut self, origin: Option<SourceOrigin>) {
         let parent = self.parent;
         self.end_subtree(parent);
@@ -2130,7 +2117,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         if let Some(origin) = origin {
             record.source = record.source.map(|opening| opening.close_element(origin));
         }
-        self.parent = record.parent.get().expect("open element or entity");
+        self.parent = record.parent.expect("open element or entity");
     }
 
     fn append(
@@ -2153,6 +2140,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         Ok(())
     }
 
+    #[inline(always)]
     fn text(
         &mut self,
         value: &str,
@@ -2163,7 +2151,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
             return Ok(());
         }
         let offset = origin.error_offset();
-        if let Some(last) = self.nodes[self.parent.index()].last_child.get()
+        if let Some(last) = self.nodes[self.parent.index()].last_child
             && let record = &mut self.nodes[last.index()]
             && let (Content::Text(range), Some(source)) = (&mut record.content, record.source)
         {
@@ -2181,9 +2169,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         if kept.is_empty() {
             return Ok(());
         }
-        self.kept
-            .try_reserve(kept.len())
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        self.kept.try_reserve(kept.len()).at(offset)?;
         let start = self.attributes.len();
         for (index, form) in kept.drain(..) {
             let range = self.pool.store(&form, offset, budget)?;
@@ -2199,9 +2185,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         let slot = NodeId::new(self.nodes.len());
         for (index, attribute) in element.attributes.iter().enumerate() {
             if attribute.name.qualified() == "xml:id" {
-                self.xml_ids
-                    .try_reserve(1)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+                self.xml_ids.try_reserve(1).at(offset)?;
                 self.xml_ids.push((slot, index));
             }
         }
@@ -2239,14 +2223,12 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         document.ids = if !flags.records_ids() {
             Vec::new()
         } else if crate::xpath::tree::declares_ids(document.dtd()) {
-            crate::xpath::tree::find_ids(&document, document.dtd())
-                .map_err(|_| Error::new(ErrorKind::Allocation, position))?
+            crate::xpath::tree::find_ids(&document, document.dtd()).at(position)?
         } else {
             document.bind_ids(xml_ids, position)?
         };
         if flags.drops_blanks() {
-            let blanks = crate::xpath::tree::blanks(&document, content)
-                .map_err(|_| Error::new(ErrorKind::Allocation, position))?;
+            let blanks = crate::xpath::tree::blanks(&document, content).at(position)?;
             for blank in blanks {
                 document.remove(blank.slot);
             }
@@ -2305,7 +2287,7 @@ fn store_declaration(
 }
 
 /// Stores a node event's strings; declarations and end tags are not nodes.
-#[inline]
+#[inline(always)]
 fn store_element<A: Allocator>(
     pool: &mut Pool,
     attributes: &mut allocator::Vec<StoredAttribute, A>,
@@ -2317,9 +2299,7 @@ fn store_element<A: Allocator>(
     budget.charge_attributes(list.len(), offset)?;
     let name = pool.name(element_name, offset, budget)?;
     let start = attributes.len();
-    attributes
-        .try_reserve(list.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+    attributes.try_reserve(list.len()).at(offset)?;
     for attribute in list.iter() {
         attributes.push(StoredAttribute {
             name: pool.name(&attribute.name, offset, budget)?,
@@ -2410,10 +2390,7 @@ impl TreeBuilder {
         if element && parent == Self::ROOT {
             self.tree.root_element = id;
         }
-        self.tree
-            .xml_ids
-            .try_reserve(ids.len())
-            .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
+        self.tree.xml_ids.try_reserve(ids.len()).at(0)?;
         self.tree
             .xml_ids
             .extend(ids.iter().map(|&index| (id, index)));
@@ -2436,6 +2413,7 @@ impl TreeBuilder {
 }
 
 /// Appends a record as `parent`'s last child; parsing appends in preorder.
+#[inline(always)]
 fn append_record<A: Allocator>(
     nodes: &mut allocator::Vec<OwnedRecord, A>,
     parent: NodeId,
@@ -2443,28 +2421,20 @@ fn append_record<A: Allocator>(
     source: Option<SourceOrigin>,
     offset: usize,
 ) -> Result<NodeId, Error> {
-    let allocation = Error::new(ErrorKind::Allocation, offset);
+    nodes.try_reserve(1).at(offset)?;
     let id = NodeId::new(nodes.len());
-    let (link, parent_link) = (Link::new(id), Link::new(parent));
-    nodes.try_reserve(1).map_err(|_| allocation)?;
-    let previous_sibling = nodes[parent.index()].last_child;
-    nodes.push(OwnedRecord {
-        id,
-        content,
-        source,
-        parent: parent_link,
-        first_child: Link::NONE,
-        last_child: Link::NONE,
-        previous_sibling,
-        next_sibling: Link::NONE,
-        subtree_size: 1,
-    });
-    if let Some(previous) = previous_sibling.get() {
-        nodes[previous.index()].next_sibling = link;
+    let previous_sibling = nodes[parent.index()].last_child.replace(id);
+    if let Some(previous) = previous_sibling {
+        nodes[previous.index()].next_sibling = Some(id);
     } else {
-        nodes[parent.index()].first_child = link;
+        nodes[parent.index()].first_child = Some(id);
     }
-    nodes[parent.index()].last_child = link;
+    nodes.push(OwnedRecord {
+        source,
+        parent: Some(parent),
+        previous_sibling,
+        ..OwnedRecord::detached(id, content)
+    });
     Ok(id)
 }
 
@@ -2584,7 +2554,7 @@ impl HtmlBuilder {
         limit: usize,
         mark: usize,
     ) -> Result<bool, Error> {
-        let last = self.tree.nodes[parent.index()].last_child.get();
+        let last = self.tree.nodes[parent.index()].last_child;
         let merge = last.and_then(|last| match &self.tree.nodes[last.index()].content {
             Content::Text(range) if !cdata => Some((last, range.clone())),
             Content::Cdata(range) if cdata => Some((last, range.clone())),
@@ -2631,11 +2601,11 @@ impl HtmlBuilder {
     }
 
     pub(crate) fn last_child(&self, parent: NodeId) -> LastChild<'_> {
-        let mut child = self.tree.nodes[parent.index()].last_child.get();
+        let mut child = self.tree.nodes[parent.index()].last_child;
         while let Some(id) = child {
             let record = &self.tree.nodes[id.index()];
             match &record.content {
-                Content::Comment(_) => child = record.previous_sibling.get(),
+                Content::Comment(_) => child = record.previous_sibling,
                 Content::Text(_) => return LastChild::Text,
                 Content::Element { name, .. } => {
                     return LastChild::Element(&self.tree.pool.0[name.qualified.clone()]);
@@ -2664,14 +2634,16 @@ impl HtmlBuilder {
             let content = self.tree.pool.doctype(html, 0, &mut self.budget)?;
             let first = self.tree.nodes[0].first_child;
             let id = self.append(NodeId::new(0), content, None)?;
-            if let Some(first) = first.get() {
+            if let Some(first) = first {
                 // Move the new last child to the front.
-                let link = Link(id.index());
-                let previous = self.tree.nodes[id.index()].previous_sibling;
-                self.tree.nodes[previous.0].next_sibling = Link::NONE;
-                self.tree.nodes[0].last_child = previous;
-                self.tree.nodes[id.index()].previous_sibling = Link::NONE;
-                self.tree.nodes[id.index()].next_sibling = Link(first.index());
+                let link = Some(id);
+                let previous = self.tree.nodes[id.index()]
+                    .previous_sibling
+                    .take()
+                    .expect("first child preceded doctype");
+                self.tree.nodes[previous.index()].next_sibling = None;
+                self.tree.nodes[0].last_child = Some(previous);
+                self.tree.nodes[id.index()].next_sibling = Some(first);
                 self.tree.nodes[first.index()].previous_sibling = link;
                 self.tree.nodes[0].first_child = link;
                 preorder = false;
@@ -2957,12 +2929,35 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
         self.record().source
     }
 
+    pub(crate) fn xpath_first_child(self) -> Option<OwnedNodeId> {
+        self.xpath_visible(self.record.first_child?)
+    }
+
+    pub(crate) fn xpath_next_sibling(self) -> Option<OwnedNodeId> {
+        self.xpath_visible(self.record.next_sibling?)
+    }
+
+    // A link identifies a live slot. XPath skips document types and
+    // needs only the ID, so avoid building another node view.
+    #[inline]
+    fn xpath_visible(self, mut id: NodeId) -> Option<OwnedNodeId> {
+        while matches!(
+            self.document.nodes[id.index()].content,
+            Content::DocumentType(_)
+        ) {
+            id = self.document.nodes[id.index()].next_sibling?;
+        }
+        Some(OwnedNodeId {
+            document: self.document.identity,
+            slot: id.index(),
+        })
+    }
+
     /// The parent; `None` for the synthetic root and a detached subtree's
     /// root.
     pub fn parent(self) -> Option<Self> {
         self.record()
             .parent
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2970,7 +2965,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn first_child(self) -> Option<Self> {
         self.record()
             .first_child
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2978,7 +2972,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn last_child(self) -> Option<Self> {
         self.record()
             .last_child
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2986,7 +2979,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn next_sibling(self) -> Option<Self> {
         self.record()
             .next_sibling
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2994,7 +2986,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn previous_sibling(self) -> Option<Self> {
         self.record()
             .previous_sibling
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 

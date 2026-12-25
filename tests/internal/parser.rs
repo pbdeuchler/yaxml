@@ -5,11 +5,20 @@ use crate::dtd_controller::content::publish_replacement;
 
 impl ParserState<'_> {
     pub(crate) fn retained_snapshot(&self) -> [(usize, usize); 4] {
+        let (prefixes, ids) = self
+            .namespace_index
+            .as_ref()
+            .map_or(((0, 0), (0, 0)), |index| {
+                (
+                    (index.prefixes.len(), index.prefixes.capacity()),
+                    (index.ids.len(), index.ids.capacity()),
+                )
+            });
         [
             (self.stack.len(), self.stack.capacity()),
             (self.bindings.len(), self.bindings.capacity()),
-            (self.namespace_index.len(), self.namespace_index.capacity()),
-            (self.namespace_ids.len(), self.namespace_ids.capacity()),
+            prefixes,
+            ids,
         ]
     }
 }
@@ -20,12 +29,7 @@ fn owned<'event>(
     raw: &'event str,
     offset: usize,
 ) -> Result<Option<Event<'event>>, Error> {
-    state.process_token(
-        kind,
-        raw,
-        offset..offset + raw.len(),
-        |raw, offset, budget| budget.copy(raw, offset),
-    )
+    state.process_token(kind, raw, offset..offset + raw.len(), CopyInput)
 }
 
 /// A replacement-text token published as the content controller publishes
@@ -38,7 +42,7 @@ fn replacement(
 ) -> Result<Option<Event<'static>>, Error> {
     let mut catalog = DtdCatalog::new(DtdLimits::STANDALONE, false);
     let origin = crate::dtd_frames::FragmentOrigin::input(offset..offset).unwrap();
-    let copy = &mut |raw: &str, offset, budget: &mut Budget| budget.copy(raw, offset);
+    let copy = CopyInput;
     let event = publish_replacement(state, &mut catalog, (kind, raw, offset, origin), copy)?;
     event
         .map(|event| owned_event(event, Some(state.owned_budget()), offset))
@@ -48,11 +52,71 @@ fn replacement(
 fn physical(source: &'static str, limits: Limits) -> ParserState<'static> {
     let mut state = ParserState::new(limits, 0);
     state
-        .process_token(TokenKind::Start, source, 0..source.len(), |raw, _, _| {
-            Ok(Cow::Borrowed(raw))
-        })
+        .process_token(TokenKind::Start, source, 0..source.len(), BorrowInput)
         .unwrap();
     state
+}
+
+#[test]
+fn returned_normalization_buffer_keeps_only_capacity() {
+    let mut state = physical("<r>", Limits::default().max_owned_bytes(11));
+    state.spare(Cow::Borrowed("unchanged"));
+    assert!(state.scratch.is_none());
+
+    let value = state.character_data("&amp;x", 3, true, false).unwrap();
+    let pointer = value.as_ptr();
+    state.spare(value);
+    let next = state.character_data("&lt;y", 9, true, false).unwrap();
+    assert_eq!(next, "<y");
+    assert_eq!(next.as_ptr(), pointer);
+    state.spare(next);
+    let error = state.character_data("&bad;", 14, true, false).unwrap_err();
+    assert_eq!(
+        error,
+        Error::new(ErrorKind::LimitExceeded(Limit::OwnedBytes), 14)
+    );
+}
+
+#[test]
+fn copied_and_borrowed_names_share_a_stack() {
+    assert!(!std::mem::needs_drop::<Frame<'static>>());
+    let mut state = physical("<a>", Limits::default().max_owned_bytes(6));
+    let scratch = String::from("<outer>");
+    owned(&mut state, TokenKind::Start, &scratch, 3).unwrap();
+    drop(scratch);
+    state
+        .process_token(TokenKind::Start, "<b>", 10..13, BorrowInput)
+        .unwrap();
+    owned(&mut state, TokenKind::Start, "<c>", 13).unwrap();
+    assert_eq!(state.frame_names, "outerc");
+    owned(&mut state, TokenKind::End, "</c>", 16).unwrap();
+    assert_eq!(state.frame_names, "outer");
+    owned(&mut state, TokenKind::End, "</b>", 20).unwrap();
+    assert_eq!(state.open_name(), Some("outer"));
+    owned(&mut state, TokenKind::End, "</outer>", 24).unwrap();
+    assert!(state.frame_names.is_empty());
+    owned(&mut state, TokenKind::End, "</a>", 32).unwrap();
+    state.validate_finish(36).unwrap();
+    assert_eq!(state.budget.owned_bytes, 6);
+}
+
+#[test]
+fn unchanged_replacement_text_reports_limits_at_the_reference() {
+    let mut catalog = DtdCatalog::new(DtdLimits::STANDALONE, false);
+    let origin = crate::dtd_frames::FragmentOrigin::input(40..43).unwrap();
+    for (limits, expected) in [
+        (Limits::default().max_events(1), Limit::Events),
+        (
+            Limits::default().max_token_bytes(3).max_events(1),
+            Limit::TokenBytes,
+        ),
+    ] {
+        let mut state = physical("<r>", limits);
+        let token = (TokenKind::Text, "abcd", 0, origin);
+        let error = publish_replacement(&mut state, &mut catalog, token, CopyInput).unwrap_err();
+        assert_eq!(error, Error::new(ErrorKind::LimitExceeded(expected), 40));
+        assert_eq!(state.events, 1);
+    }
 }
 
 #[test]
@@ -162,16 +226,15 @@ fn owned_state_outlives_temporary_tokens_and_events_outlive_scope_removal() {
     let event = owned(&mut state, TokenKind::End, &token, length).unwrap();
     assert!(state.stack.is_empty());
     assert!(state.bindings.is_empty());
-    assert!(state.namespace_index.is_empty());
-    assert!(state.namespace_ids.is_empty());
+    assert!(state.namespace_index.is_none());
     assert!(matches!(event, Some(Event::End(name)) if name.namespace() == Some("urn:p")));
     state.validate_finish(length + token.len()).unwrap();
 }
 
 #[test]
-fn interner_reference_counts_include_aliases_and_shadowed_bindings() {
+fn interner_identity_survives_aliases_and_shadowed_bindings() {
     // Without padding the scope is searched linearly; with it, indexed.
-    for pad in [0, 20] {
+    for pad in [0, INDEXED_SCOPE - 2, 20] {
         let mut state = ParserState::new(Limits::default(), 0);
         let wrapper: String = (0..pad)
             .map(|n| format!(" xmlns:z{n}='urn:z{n}'"))
@@ -179,22 +242,17 @@ fn interner_reference_counts_include_aliases_and_shadowed_bindings() {
         let wrapper = format!("<w{wrapper}>");
         owned(&mut state, TokenKind::Start, &wrapper, 0).unwrap();
         let mut offset = wrapper.len();
-        let count = |state: &ParserState<'_>, uri| {
-            state
-                .interned(uri)
-                .map(|(_, count)| if state.indexed { count } else { 2 })
-        };
         let root = "<r xmlns:p='urn:a' xmlns:q='urn:a'>";
         owned(&mut state, TokenKind::Start, root, offset).unwrap();
         offset += root.len();
-        assert_eq!(state.indexed, pad > 0);
-        assert_eq!(count(&state, "urn:a"), Some(2));
+        assert_eq!(state.namespace_index.is_some(), pad + 2 > INDEXED_SCOPE);
+        assert_eq!(state.interned("urn:a"), Some(NamespaceId::Declared(pad)));
         let aliases = &state.bindings[state.bindings.len() - 2..];
         assert_eq!(aliases[0].namespace, aliases[1].namespace);
         let child = "<p:c xmlns:p='urn:b' xmlns:q='urn:a' p:a='' q:a=''/>";
         let event = owned(&mut state, TokenKind::Start, child, offset).unwrap();
         offset += child.len();
-        assert_eq!(count(&state, "urn:a"), Some(2));
+        assert_eq!(state.interned("urn:a"), Some(NamespaceId::Declared(pad)));
         assert_eq!(state.interned("urn:b"), None);
         assert!(
             matches!(event, Some(Event::Empty(element)) if element.name.namespace() == Some("urn:b") && element.attributes[2].name.namespace() == Some("urn:b") && element.attributes[3].name.namespace() == Some("urn:a"))
@@ -206,11 +264,38 @@ fn interner_reference_counts_include_aliases_and_shadowed_bindings() {
         offset += sibling.len();
         owned(&mut state, TokenKind::End, "</r>", offset).unwrap();
         assert_eq!(state.interned("urn:a"), None);
-        assert_eq!(state.next_namespace, pad + 2);
-        if pad == 0 {
-            assert!(state.namespace_ids.is_empty());
-            assert!(state.namespace_index.is_empty());
-        }
+        assert_eq!(state.bindings.len(), pad);
+        assert_eq!(state.namespace_index.is_some(), pad != 0);
+        let mut state = state.recycled(Limits::default());
+        assert!(state.namespace_index.is_none());
+        assert_eq!(state.bound("z0"), None);
+        let event = owned(
+            &mut state,
+            TokenKind::Start,
+            "<z0:e xmlns:z0='urn:new'/>",
+            0,
+        )
+        .unwrap();
+        assert!(
+            matches!(event, Some(Event::Empty(element)) if element.name.namespace() == Some("urn:new"))
+        );
+    }
+}
+
+#[test]
+fn root_declarations_do_not_allocate_a_uri_cache() {
+    let mut state = physical("<r xmlns='urn:r' xmlns:p='urn:p'>", Limits::default());
+    assert!(state.scratch.is_none());
+    for uri in [
+        "",
+        "urn:child",
+        "urn:child",
+        "relative",
+        "bad uri",
+        "bad uri",
+        "",
+    ] {
+        assert_eq!(state.has_scheme(uri), crate::uri::has_scheme(uri));
     }
 }
 
@@ -226,19 +311,13 @@ fn completed_sibling_namespaces_do_not_accumulate() {
         offset += token.len();
         assert_eq!(state.stack.len(), 1);
         assert!(state.bindings.is_empty());
-        assert!(state.namespace_ids.is_empty());
-        assert!(state.namespace_index.is_empty());
-        let retained_capacity = (
-            state.bindings.capacity(),
-            state.namespace_ids.capacity(),
-            state.namespace_index.capacity(),
-        );
+        assert!(state.namespace_index.is_none());
+        let retained_capacity = state.bindings.capacity();
         assert_eq!(
             *capacity.get_or_insert(retained_capacity),
             retained_capacity
         );
     }
-    assert_eq!(state.next_namespace, 1000);
     owned(&mut state, TokenKind::End, "</r>", offset).unwrap();
     state.validate_finish(offset + 4).unwrap();
 }
@@ -265,9 +344,7 @@ fn retention_budget_differs_from_borrowing_without_changing_xml_semantics() {
     for (kind, token, offset) in [(TokenKind::Start, "<r>", 0), (TokenKind::End, "</r>", 3)] {
         assert!(
             borrowed
-                .process_token(kind, token, offset..offset + token.len(), |raw, _, _| Ok(
-                    Cow::Borrowed(raw)
-                ))
+                .process_token(kind, token, offset..offset + token.len(), BorrowInput)
                 .unwrap()
                 .is_some()
         );
@@ -459,12 +536,10 @@ fn malformed_private_tokens_fail_without_slicing_panics() {
 
 #[test]
 fn normalization_predicate_matches_all_flag_contexts_and_scan_boundaries() {
-    use crate::escape::needs_normalization;
-
     let contexts = [
-        (false, false, b"\r".as_slice()),
-        (false, true, b"\r&".as_slice()),
-        (true, true, b"\r\n\t&".as_slice()),
+        (ValueKind::Literal, b"\r".as_slice()),
+        (ValueKind::Text, b"\r&".as_slice()),
+        (ValueKind::Attribute, b"\r\n\t&".as_slice()),
     ];
     let alphabet = ["a", "\r", "\n", "\t", "&", "é", "🙂"];
     let mut values = vec![String::new()];
@@ -480,27 +555,19 @@ fn normalization_predicate_matches_all_flag_contexts_and_scan_boundaries() {
         frontier = next;
     }
 
-    for (attribute, references, triggers) in contexts {
+    for (kind, triggers) in contexts {
         for raw in &values {
             let expected = raw.bytes().any(|byte| triggers.contains(&byte));
-            assert_eq!(
-                needs_normalization(raw, attribute, references),
-                expected,
-                "attribute={attribute} references={references} raw={raw:?}"
-            );
+            assert_eq!(kind.changes(raw), expected, "{kind:?} raw={raw:?}");
         }
     }
 
     let lengths = [0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 257];
-    for (attribute, references, triggers) in contexts {
+    for (kind, triggers) in contexts {
         for length in lengths {
             let safe = "x".repeat(length);
-            assert!(!needs_normalization(&safe, attribute, references));
-            assert!(!needs_normalization(
-                &format!("é{safe}🙂"),
-                attribute,
-                references
-            ));
+            assert!(!kind.changes(&safe));
+            assert!(!kind.changes(&format!("é{safe}🙂")));
             if length == 0 {
                 continue;
             }
@@ -518,9 +585,9 @@ fn normalization_predicate_matches_all_flag_contexts_and_scan_boundaries() {
                     bytes[position] = sentinel;
                     let raw = std::str::from_utf8(&bytes).unwrap();
                     assert_eq!(
-                        needs_normalization(raw, attribute, references),
+                        kind.changes(raw),
                         triggers.contains(&sentinel),
-                        "attribute={attribute} references={references} length={length} position={position} sentinel={sentinel:?}"
+                        "{kind:?} length={length} position={position} sentinel={sentinel:?}"
                     );
                 }
             }
@@ -569,20 +636,17 @@ fn scanned_qname_splits_agree_with_qname() {
             offset: 5,
             old10: false,
         };
-        let mut plain = TagScanner {
-            raw: &raw,
-            cursor: 0,
-            offset: 5,
-            old10: false,
-        };
         let scanned = scan.scan_name();
-        let named = plain.name();
+        let end = raw
+            .find([' ', '\t', '\r', '\n', '=', '/', '>', '\'', '"'])
+            .unwrap();
+        let named = validate_edition(&raw[..end], 5, true, false).map(|()| &raw[..end]);
         assert_eq!(
             scanned.as_ref().map(|(name, _)| *name),
             named.as_ref().copied(),
             "{name:?}"
         );
-        assert_eq!(scan.cursor, plain.cursor);
+        assert_eq!(scan.cursor, end);
         if let (Ok((scanned, split)), Ok(named)) = (scanned, named) {
             let expected = qname(named, 5);
             let actual = split_qname(scanned, split, 5);
@@ -683,9 +747,8 @@ fn recovery_records_at_most_libxml2s_error_count() {
     }
 }
 
-/// The slice reader sizes a fresh attribute list once from the quoted values
-/// its end scan counted: exactly for well-formed tags up to the cap, still
-/// complete past it, and exact when quotes nest or declarations appear.
+/// Both readers use the quote count to size a fresh attribute list exactly
+/// up to the cap. Larger lists must still contain every attribute.
 #[test]
 fn counted_attribute_lists_are_sized_once_and_stay_complete() {
     let tag = |n: usize, extra: &str| {
@@ -696,6 +759,7 @@ fn counted_attribute_lists_are_sized_once_and_stay_complete() {
     let cases = [
         (tag(0, ""), 0, true),
         (tag(1, ""), 1, true),
+        (tag(10, " q=\"'x>y'\""), 11, true),
         (tag(12, ""), 12, true),
         (tag(EXPECTED_ATTRIBUTES, ""), EXPECTED_ATTRIBUTES, true),
         (
@@ -709,19 +773,27 @@ fn counted_attribute_lists_are_sized_once_and_stay_complete() {
         (tag(2, " xmlns:p='urn:p' p:b='v'"), 4, true),
     ];
     for (document, expected, exact) in cases {
-        let mut reader = crate::Reader::new(document.as_bytes()).unwrap();
-        let event = reader.read_event().unwrap().unwrap();
-        let crate::Event::Empty(element) = event else {
-            panic!("{document}")
+        let check = |event: crate::Event<'_>| {
+            let crate::Event::Empty(element) = event else {
+                panic!("{document}")
+            };
+            let crate::Attributes::Owned(list) = &element.attributes else {
+                panic!("{document}")
+            };
+            assert_eq!(list.len(), expected, "{document}");
+            if exact {
+                assert_eq!(list.capacity(), expected, "{document}");
+            } else {
+                assert!(list.capacity() >= expected, "{document}");
+            }
         };
-        let crate::Attributes::Owned(list) = &element.attributes else {
-            panic!("{document}")
-        };
-        assert_eq!(list.len(), expected, "{document}");
-        if exact {
-            assert_eq!(list.capacity(), expected, "{document}");
-        } else {
-            assert!(list.capacity() >= expected, "{document}");
+        let bytes = document.as_bytes();
+        let mut reader = crate::Reader::new(bytes).unwrap();
+        check(reader.read_event().unwrap().unwrap());
+        for size in [1, 7, 64, 8192] {
+            let input = std::io::BufReader::with_capacity(size, bytes);
+            let mut reader = crate::BufferedReader::new(input);
+            check(reader.read_event().unwrap().unwrap().0);
         }
     }
     // A tag cut off by the end of input is rejected as before.
@@ -743,12 +815,17 @@ fn attribute_delimiter_and_normalization_agree_with_scalar_search() {
                         bytes.push(quote);
                         bytes.extend_from_slice(b"<&\r");
                     }
-                    let expected = (3..bytes.len()).find(|&i| bytes[i] == quote).map(|end| {
-                        let plain = bytes[3..end]
-                            .iter()
-                            .all(|&b| b >= b' ' && !matches!(b, b'<' | b'&'));
-                        (end, plain)
-                    });
+                    let expected = (3..bytes.len())
+                        .find(|&i| bytes[i] == quote || bytes[i] == b'<')
+                        .map(|end| {
+                            if bytes[end] == b'<' {
+                                ValueEnd::Less(end)
+                            } else if bytes[3..end].iter().any(|&b| b < b' ' || b == b'&') {
+                                ValueEnd::Normalize(end)
+                            } else {
+                                ValueEnd::Literal(end)
+                            }
+                        });
                     assert_eq!(
                         value_end(&bytes, 3, quote),
                         expected,
@@ -765,6 +842,8 @@ fn contiguous_recognition_requires_a_complete_unambiguous_token() {
     let state = physical("<p:r xmlns:p='urn:p'>", Limits::DEFAULT);
     for (token, kind) in [
         ("<a/>", TokenKind::Start),
+        ("<é/>", TokenKind::Start),
+        ("<前:項 前:属='v'/>", TokenKind::Start),
         ("<item a='>' b=\"&amp;\" c='é'>", TokenKind::Start),
         ("<r xmlns='urn:r'/>", TokenKind::Start),
         ("<p:r>", TokenKind::Start),
@@ -797,7 +876,7 @@ fn contiguous_recognition_requires_a_complete_unambiguous_token() {
         "<x a='1'b='2'/>",
         "<x a='1' / >",
         "<x\u{a0}a='1'/>",
-        "<é/>",
+        "<é:/>",
         "</p:x>",
         "</p:r >",
         "abc]]><",
@@ -808,6 +887,22 @@ fn contiguous_recognition_requires_a_complete_unambiguous_token() {
             state.scan_plain(input, usize::MAX, false).is_none(),
             "{input:?}"
         );
+    }
+}
+
+#[test]
+fn wide_tag_requires_a_complete_suffix_before_handoff() {
+    let state = physical("<r>", Limits::DEFAULT);
+    let fields: String = (0..10).map(|i| format!(" a{i}='v'")).collect();
+    for tail in ["  p:x=\"é>é\" xmlns:p='urn:p'", "  broken", " a10='&amp;'"] {
+        let tag = format!("<e{fields}{tail}/>");
+        let input = format!("{tag}<next/>");
+        for n in 0..tag.len() {
+            assert!(state.scan_plain(&input, n, false).is_none(), "{n} {tail}");
+        }
+        let token = state.scan_plain(&input, input.len(), false).unwrap();
+        assert_eq!(token.extent(), (TokenKind::Start, tag.len()));
+        assert!(state.scan_plain(&input, input.len(), true).is_none());
     }
 }
 

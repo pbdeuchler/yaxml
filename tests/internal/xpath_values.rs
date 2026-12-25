@@ -133,3 +133,75 @@ fn rounding_substring_and_translate_follow_libxml2() {
         assert_eq!(translate(text, from, to), Ok(expected.to_owned()), "{text}");
     }
 }
+
+#[test]
+fn order_is_lazy_and_union_uses_edited_order() {
+    use crate::{EditLimits, OwnedDocument, xpath::XPath};
+    let mut tree = OwnedDocument::parse("<r><a/><b/></r>").unwrap();
+    let a = tree.root_element().first_child().unwrap().id();
+    let b = tree.root_element().last_child().unwrap().id();
+    tree.edit(EditLimits::default())
+        .unwrap()
+        .insert_before(a, b)
+        .unwrap();
+    let context = Context::new();
+    for (source, expected, ranked) in [
+        ("1+1", Value::Number(2.0), false),
+        ("self::a", Value::NodeSet(vec![a.into()]), false),
+        ("//missing", Value::NodeSet(vec![]), false),
+        ("//missing | self::a", Value::NodeSet(vec![a.into()]), false),
+        ("/r/*", Value::NodeSet(vec![b.into(), a.into()]), false),
+        (
+            "/r/a/preceding-sibling::*[1]",
+            Value::NodeSet(vec![b.into()]),
+            false,
+        ),
+        (
+            "/r/a | /r/b",
+            Value::NodeSet(vec![b.into(), a.into()]),
+            true,
+        ),
+    ] {
+        let xp = XPath::compile(source).unwrap();
+        let mut eval = Eval {
+            tree: &tree,
+            source,
+            ast: &xp.ast,
+            context: &context,
+            operations: 0,
+            max_operations: u64::MAX,
+            ranks: OnceCell::new(),
+        };
+        let focus = Focus {
+            node: a.into(),
+            position: 1,
+            size: 1,
+        };
+        eval.validate(&[focus.node]).unwrap();
+        assert_eq!(eval.expr(xp.ast.root, focus).unwrap(), expected, "{source}");
+        assert_eq!(eval.ranks.get().is_some(), ranked, "{source}");
+    }
+}
+
+#[test]
+fn focus_still_checks_limits_before_membership() {
+    use crate::{
+        OwnedDocument,
+        xpath::{Limits, XPath},
+    };
+    let tree = OwnedDocument::parse("<a/>").unwrap();
+    let other = OwnedDocument::parse("<a/>").unwrap();
+    let xp = XPath::compile("1").unwrap();
+    for (n, kind) in [
+        (0, ErrorKind::LimitExceeded(Limit::Nodes)),
+        (1, ErrorKind::InvalidContext),
+    ] {
+        let ctx = Context::new().with_limits(Limits::DEFAULT.max_nodes(n));
+        assert_eq!(
+            xp.evaluate(&tree, other.root().id(), &ctx)
+                .unwrap_err()
+                .kind,
+            kind
+        );
+    }
+}

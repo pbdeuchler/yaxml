@@ -45,6 +45,9 @@ fn contiguous_tokens_match_general_parser_at_every_limit() {
         "<r a='x&#13;y' b='&lt;' c='x\ty\r\nz'>t&amp;u\r\n</r>",
         "<r xmlns='urn:x&amp;y'><a><b xmlns=''><c/></b><d/></a></r>",
         "<p:r xmlns:p='urn:r'><r xml:space='x'>x</r></p:r>",
+        "<r xmlns:é='urn:x&amp;y'><é:名><é:b/></é:名></r>",
+        "<r><unbound:e/></r>",
+        "<r><unbound:e></unbound:e></r>",
         "<r><a x='1' x='2'/></r>",
         "<r><a b='x&amp;y' c='&bad;'/></r>",
         "<r>bad &unknown;</r>",
@@ -111,6 +114,17 @@ fn pushed(input: &str, limits: Limits, split: usize) -> String {
     )
 }
 
+fn compare_splits(doc: &str, limits: Limits) {
+    let expected = pushed(doc, limits, 0);
+    for split in 1..=doc.len() {
+        assert_eq!(
+            pushed(doc, limits, split),
+            expected,
+            "{doc} {limits:?} at {split}"
+        );
+    }
+}
+
 #[test]
 fn contiguous_and_split_push_agree_on_lookahead_scope_and_lent_values() {
     for doc in [
@@ -130,14 +144,7 @@ fn contiguous_and_split_push_agree_on_lookahead_scope_and_lent_values() {
             Limits::DEFAULT.max_attributes(1),
             Limits::DEFAULT.max_owned_bytes(10),
         ] {
-            let expected = pushed(doc, limits, 0);
-            for split in 1..=doc.len() {
-                assert_eq!(
-                    pushed(doc, limits, split),
-                    expected,
-                    "{doc} {limits:?} at {split}"
-                );
-            }
+            compare_splits(doc, limits);
         }
     }
 }
@@ -192,15 +199,73 @@ fn indented_attributes_preserve_offsets_namespaces_and_budget_errors() {
             compare(&doc, Limits::DEFAULT.max_token_bytes(n));
             compare(&doc, Limits::DEFAULT.max_owned_bytes(n));
         }
-        let expected = pushed(&doc, Limits::DEFAULT, 0);
-        for split in 1..doc.len() {
-            assert_eq!(pushed(&doc, Limits::DEFAULT, split), expected, "{split}");
+        compare_splits(&doc, Limits::DEFAULT);
+    }
+}
+
+#[test]
+fn wide_fields_match_general_parser_across_inline_boundary() {
+    for width in [7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 128, 129] {
+        let fields: String = (0..width).map(|i| format!(" a{i}='{i}'")).collect();
+        for tail in [
+            "",
+            "\n x=\"é>é\" ",
+            " a7='again'",
+            " a8='again'",
+            " a8='again' a8='twice'",
+            // 'a' and 'xd' collide in the length/last-byte filter.
+            " a='one' xd='two'",
+            " a='one' xd='two' a='three'",
+            "  属性='é'\n\tp:名='x' xmlns:p='urn:q'",
+            " a1='again' other='&bad;'",
+            " a1='again' p:x='1'",
+            " z='&amp;'",
+            " p:x='1' xmlns:p='urn:p'",
+            " xmlns='urn:s'",
+            " y='bad<'",
+            " z='unfinished",
+        ] {
+            for element in ["r", "unbound:r"] {
+                let input = format!("<{element}{fields}{tail}/>");
+                compare(&input, Limits::DEFAULT);
+                compare(&input, Limits::DEFAULT.max_attributes(width));
+                compare(&input, Limits::DEFAULT.max_token_bytes(input.len() - 1));
+            }
         }
     }
 }
 
 #[test]
-fn attribute_length_collisions_still_compare_the_full_expanded_name() {
+fn wide_tag_suffix_can_change_the_meaning_or_validity_of_earlier_fields() {
+    let fields: String = (0..9).map(|i| format!(" a{i}='{i}'")).collect();
+    for (first, suffix) in [
+        ("k='v'", "x=\"é>é\" xmlns='urn:new'"),
+        ("p:x='&amp;'", "q:x='v' xmlns:p='urn:a' xmlns:q='urn:&#97;'"),
+        ("p:x='v'", "xmlns:p='urn:&#97;' p:y='x\ty'"),
+        ("a0='v'", "bad='&#x+1;'"),
+        ("a0='v'", "broken"),
+        ("k='v'", "k='again' missing:x='v'"),
+    ] {
+        let tag = format!("<item {first}{fields} {suffix}/>");
+        let doc = format!("<r>{tag}<next/></r>");
+        let limits = Limits::DEFAULT;
+        compare(&doc, limits);
+        compare_flags(&doc, limits, crate::options::RECOVER);
+        compare_splits(&doc, limits);
+        for n in [tag.len() - 1, tag.len()] {
+            compare(&doc, limits.max_token_bytes(n));
+        }
+        for n in 9..=13 {
+            compare(&doc, limits.max_attributes(n));
+        }
+        for n in 0..=40 {
+            compare(&doc, limits.max_owned_bytes(n));
+        }
+    }
+}
+
+#[test]
+fn attribute_filter_collisions_still_compare_the_full_expanded_name() {
     for length in [1, 63, 64, 65, 127, 255, 256] {
         let key = "a".repeat(length);
         for (fields, expected) in [
@@ -403,10 +468,7 @@ fn reserved_xml_attributes_keep_normalization_and_warning_order() {
                 compare_flags(source, Limits::DEFAULT.max_owned_bytes(limit), flags);
             }
         }
-        let expected = pushed(source, Limits::DEFAULT, 0);
-        for split in 1..source.len() {
-            assert_eq!(pushed(source, Limits::DEFAULT, split), expected, "{split}");
-        }
+        compare_splits(source, Limits::DEFAULT);
     }
 }
 

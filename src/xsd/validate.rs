@@ -13,14 +13,14 @@ use crate::fallible::TryPush;
 use crate::schema_types::{Type, WhiteSpace, normalize};
 use crate::valid::Dtd;
 use crate::xpath::Tree;
-use crate::xpath::tree::{Item, QName as NodeName, XML_NAMESPACE, attributes};
+use crate::xpath::tree::{Item, QName as NodeName, attributes};
 
 use super::components::*;
 use super::fixup::derived;
 use super::idc::{Engine, FieldValue, Key, Scope as IdcScope};
 use super::model::{Leaf, Matched, Run, StepError};
 use super::parse::XSI;
-use super::simple::{self, Scope};
+use super::simple::{self, Scope, Source};
 use super::{Code, Diagnostic, Schema};
 
 /// `xsi:schemaLocation` pairs and `xsi:noNamespaceSchemaLocation`s in
@@ -32,18 +32,17 @@ pub(crate) fn schema_locations<T: Tree>(tree: &T) -> Vec<(Option<String>, String
             if name.namespace != Some(XSI) {
                 continue;
             }
-            let tokens: Vec<&str> = value
+            let mut tokens = value
                 .split([' ', '\t', '\n', '\r'])
-                .filter(|t| !t.is_empty())
-                .collect();
+                .filter(|t| !t.is_empty());
             match name.local {
                 "schemaLocation" => {
-                    for pair in tokens.chunks(2).filter(|pair| pair.len() == 2) {
-                        out.push((Some(pair[0].to_owned()), pair[1].to_owned()));
+                    while let (Some(ns), Some(uri)) = (tokens.next(), tokens.next()) {
+                        out.push((Some(ns.to_owned()), uri.to_owned()));
                     }
                 }
                 "noNamespaceSchemaLocation" => {
-                    out.extend(tokens.first().map(|t| (None, (*t).to_owned())))
+                    out.extend(tokens.next().map(|t| (None, t.to_owned())))
                 }
                 _ => {}
             }
@@ -143,21 +142,31 @@ pub(crate) struct Node<Id> {
     pub(crate) offset: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Meta {
-    Type,
-    Nil,
-    Location,
-}
-
 struct Attr<'a> {
     local: &'a str,
     ns: Option<&'a str>,
-    name: QName,
     value: &'a str,
-    meta: Option<Meta>,
+    state: State,
     /// Typed ID by the DTD or `xml:id`, so already registered.
     dtd_id: bool,
+}
+
+/// These exact built-ins accept every XML string and cannot define IDs.
+/// Derived types may impose facets, even when their base is a string.
+fn accepts_any_text(ty: TypeId) -> bool {
+    use Type::{AnySimpleType, NormalizedString, String, Token};
+    [AnySimpleType, String, NormalizedString, Token]
+        .map(builtin)
+        .contains(&ty)
+}
+
+/// How an element reaches its declaration. Only the declaration or type
+/// chosen here survives the start event.
+enum Rule {
+    Root,
+    AnyType,
+    Wildcard(Process),
+    Declared(ElemId),
 }
 
 struct Frame<Id> {
@@ -168,32 +177,28 @@ struct Frame<Id> {
     /// Namespace declarations this element pushed.
     bindings: usize,
     decl: Option<ElemId>,
-    wildcard: Option<WildId>,
     ty: Option<TypeId>,
     nilled: bool,
     local_type: bool,
     empty: bool,
     element_content: bool,
-    bad_content: bool,
-    not_expected: bool,
-    bad_type: bool,
-    run: Option<Run>,
+    run: Run,
     text: String,
     value_needed: bool,
     applied_xpath: bool,
     value: Option<Key>,
 }
 
-/// The outcome of an attribute.
-#[derive(Clone, Debug, PartialEq)]
+/// An ordinary name is needed only until a declaration or wildcard accepts
+/// it. Keep late diagnostics on the attribute to preserve source order.
+#[derive(PartialEq)]
 enum State {
-    Unknown,
-    Meta,
-    Assessed(AttrId, Option<usize>),
+    Pending(QName),
+    Type,
+    Nil,
     Skip,
-    LaxNoDecl,
+    Assessed(AttrId, Option<usize>),
     StrictNoDecl,
-    Invalid,
     FixedMismatch(Box<str>),
 }
 
@@ -201,8 +206,10 @@ enum State {
 pub(crate) struct Validator<Id> {
     schema: Schema,
     frames: Vec<Frame<Id>>,
+    attrs: Vec<Attr<'static>>,
     scopes: Vec<IdcScope<Node<Id>>>,
     engine: Engine,
+    /// Resume when this frame closes. An unexpected child skips its parent.
     skip: Option<usize>,
     /// Elements started inside skipped content and not yet ended.
     ignored: usize,
@@ -261,6 +268,7 @@ impl<Id: Copy> Validator<Id> {
         Self {
             schema: schema.clone(),
             frames: Vec::new(),
+            attrs: Vec::new(),
             scopes: Vec::new(),
             engine: Engine::new(schema),
             skip: None,
@@ -353,17 +361,6 @@ impl<Id: Copy> Validator<Id> {
         }
     }
 
-    fn namespace(&self, prefix: &str) -> Option<&str> {
-        match prefix {
-            "xml" => Some(XML_NAMESPACE),
-            _ => self
-                .namespaces
-                .iter()
-                .rfind(|(p, _)| **p == *prefix)
-                .map(|(_, uri)| &**uri),
-        }
-    }
-
     fn skipping(&self) -> bool {
         self.ignored > 0 || self.skip.is_some_and(|skip| self.frames.len() > skip)
     }
@@ -386,7 +383,7 @@ impl<Id: Copy> Validator<Id> {
         }
         let skipping = self.skipping() || (self.started && self.frames.is_empty());
         self.started = true;
-        let mut attrs = Vec::new();
+        let mut attrs = std::mem::take(&mut self.attrs);
         let mut bindings = 0;
         for (attr, value, dtd_id) in attributes {
             if dtd_id {
@@ -413,21 +410,24 @@ impl<Id: Copy> Validator<Id> {
                 bindings += 1;
                 continue;
             }
-            attrs.push(Attr {
-                local: attr.local,
-                ns: attr.namespace,
-                name: self.qname(attr.local, attr.namespace),
-                value,
-                meta: (attr.namespace == Some(XSI))
-                    .then_some(match attr.local {
-                        "type" => Some(Meta::Type),
-                        "nil" => Some(Meta::Nil),
-                        "schemaLocation" | "noNamespaceSchemaLocation" => Some(Meta::Location),
-                        _ => None,
-                    })
-                    .flatten(),
-                dtd_id,
-            });
+            let state = match (attr.namespace, attr.local) {
+                (Some(XSI), "type") => State::Type,
+                (Some(XSI), "nil") => State::Nil,
+                (Some(XSI), "schemaLocation" | "noNamespaceSchemaLocation") => State::Skip,
+                _ => State::Pending(self.qname(attr.local, attr.namespace)),
+            };
+            if attrs
+                .try_push(Attr {
+                    local: attr.local,
+                    ns: attr.namespace,
+                    value,
+                    state,
+                    dtd_id,
+                })
+                .is_err()
+            {
+                return self.refuse();
+            }
         }
         if skipping {
             self.ignored += 1;
@@ -442,24 +442,26 @@ impl<Id: Copy> Validator<Id> {
             name: qname,
             bindings,
             decl: None,
-            wildcard: None,
             ty: None,
             nilled: false,
             local_type: false,
             empty: true,
             element_content: false,
-            bad_content: false,
-            not_expected: false,
-            bad_type: false,
-            run: None,
+            run: Run::Initial,
             text: String::new(),
             value_needed: false,
             applied_xpath: false,
             value: None,
         });
         self.scopes.push(IdcScope::default());
-        if !self.validate_element(depth, name, &attrs, dtd) {
-            self.skip = Some(depth);
+        self.skip = match self.element_rule(depth) {
+            Err(parent) => Some(parent),
+            Ok(rule) => {
+                (!self.validate_element(depth, name, &mut attrs, dtd, rule)).then_some(depth)
+            }
+        };
+        if attrs.capacity() <= crate::parser::EXPECTED_ATTRIBUTES {
+            self.attrs = crate::fallible::emptied(attrs);
         }
     }
 
@@ -499,21 +501,24 @@ impl<Id: Copy> Validator<Id> {
         &mut self,
         depth: usize,
         name: NodeName<'_>,
-        attrs: &[Attr<'_>],
+        attrs: &mut [Attr<'_>],
         dtd: Option<&Dtd>,
+        rule: Rule,
     ) -> bool {
-        if depth > 0 {
-            if !self.validate_child(depth, attrs) {
+        let qname = self.frames[depth].name;
+        let decl = match rule {
+            Rule::Declared(decl) => Some(decl),
+            Rule::Wildcard(Process::Skip) => return false,
+            _ => self.schema.data.global_elements.get(&qname).copied(),
+        };
+        if let Some(decl) = decl {
+            self.frames[depth].decl = Some(decl);
+            if !self.validate_declaration(depth, decl, attrs) {
                 return false;
             }
-            if self.skip == Some(depth) {
-                return true;
-            }
         } else {
-            let name = self.frames[depth].name;
-            match self.schema.data.global_elements.get(&name) {
-                Some(&decl) => self.frames[depth].decl = Some(decl),
-                None => {
+            match rule {
+                Rule::Root => {
                     self.element_error(
                         depth,
                         Code::CvcElt1,
@@ -521,41 +526,29 @@ impl<Id: Copy> Validator<Id> {
                     );
                     return false;
                 }
-            }
-        }
-        if let Some(wildcard) = self.frames[depth].wildcard {
-            match self.schema.data.wildcards[wildcard].process {
-                Process::Skip => {
-                    self.skip = Some(depth);
-                    return true;
+                Rule::Wildcard(Process::Strict) => {
+                    self.element_error(depth, Code::CvcElt1, "No matching global element declaration available, but demanded by the strict wildcard.");
+                    return false;
                 }
-                process => {
-                    let name = self.frames[depth].name;
-                    if let Some(&decl) = self.schema.data.global_elements.get(&name) {
-                        self.frames[depth].decl = Some(decl);
-                    } else if process == Process::Strict {
-                        self.element_error(depth, Code::CvcElt1, "No matching global element declaration available, but demanded by the strict wildcard.");
-                        return false;
-                    } else if let Some(attr) = attrs.iter().find(|a| a.meta == Some(Meta::Type)) {
-                        self.frames[depth].ty = self.xsi_type(depth, attr, None).ok().flatten();
-                    } else {
-                        self.frames[depth].ty = Some(ANY_TYPE);
-                    }
-                }
+                _ => {}
             }
-        }
-        if let Some(decl) = self.frames[depth].decl
-            && !self.validate_declaration(depth, decl, attrs)
-        {
-            return false;
+            self.frames[depth].ty = match attrs.iter().find(|a| a.state == State::Type) {
+                Some(attr) => match self.xsi_type(depth, attr, None) {
+                    Ok(ty) => ty,
+                    // anyType stops at the malformed QName. A lax wildcard
+                    // also reports the absent type below.
+                    Err(()) if matches!(rule, Rule::AnyType) => return false,
+                    Err(()) => None,
+                },
+                None => Some(ANY_TYPE),
+            };
         }
         let Some(ty) = self.frames[depth].ty else {
-            self.frames[depth].bad_type = true;
             self.element_error(depth, Code::CvcType1, "The type definition is absent.");
             return false;
         };
         if self.schema.data.types[ty].abstract_ {
-            self.frames[depth].bad_type = true;
+            self.frames[depth].ty = None;
             self.element_error(depth, Code::CvcType2, "The type definition is abstract.");
             return false;
         }
@@ -569,7 +562,10 @@ impl<Id: Copy> Validator<Id> {
         match self.schema.data.types[ty].complex() {
             Some(_) => self.attributes_complex(depth, ty, attrs, dtd),
             None => {
-                for attr in attrs.iter().filter(|a| a.meta.is_none()) {
+                for attr in attrs
+                    .iter()
+                    .filter(|a| matches!(a.state, State::Pending(_)))
+                {
                     let message = format!(
                         "The attribute '{}' is not allowed.",
                         display(attr.local, attr.ns)
@@ -581,84 +577,37 @@ impl<Id: Copy> Validator<Id> {
         true
     }
 
-    /// `xmlSchemaValidateChildElem`: the child against its parent's content.
-    fn validate_child(&mut self, depth: usize, attrs: &[Attr<'_>]) -> bool {
-        let parent = depth - 1;
+    /// `xmlSchemaValidateChildElem`: an error names the parent to skip.
+    fn element_rule(&mut self, depth: usize) -> Result<Rule, usize> {
+        let Some(parent) = depth.checked_sub(1) else {
+            return Ok(Rule::Root);
+        };
         self.frames[parent].empty = false;
         self.frames[parent].element_content = true;
-        if self.frames[parent].nilled {
-            self.element_error(parent, Code::CvcElt3_2_1, "Neither character nor element content is allowed, because the element was 'nilled'.");
-            return self.unexpected(depth);
-        }
         let ptype = self.frames[parent].ty.expect("validated parent");
-        if ptype == ANY_TYPE {
-            let name = self.frames[depth].name;
-            match self.schema.data.global_elements.get(&name) {
-                Some(&decl) => self.frames[depth].decl = Some(decl),
-                None => match attrs.iter().find(|a| a.meta == Some(Meta::Type)) {
-                    Some(attr) => match self.xsi_type(depth, attr, None) {
-                        Ok(ty) => self.frames[depth].ty = ty,
-                        Err(()) => return false,
-                    },
-                    None => self.frames[depth].ty = Some(ANY_TYPE),
-                },
-            }
-            return true;
-        }
-        let complex = self.schema.data.types[ptype].complex();
-        match complex.map(|c| &c.content) {
-            Some(Content::Empty) => {
-                self.element_error(
-                    parent,
-                    Code::CvcComplexType2_1,
-                    "Element content is not allowed, because the content type is empty.",
-                );
-                self.unexpected(depth)
-            }
+        let content = self.schema.data.types[ptype].complex().map(|c| &c.content);
+        match content {
+            _ if self.frames[parent].nilled => self.element_error(parent, Code::CvcElt3_2_1, "Neither character nor element content is allowed, because the element was 'nilled'."),
+            _ if ptype == ANY_TYPE => return Ok(Rule::AnyType),
+            Some(Content::Empty) => self.element_error(parent, Code::CvcComplexType2_1, "Element content is not allowed, because the content type is empty."),
             Some(Content::Elements { model, .. }) => {
                 let name = self.frames[depth].name;
                 let cap = self.schema.data.max_counter_vectors;
-                let run = self.frames[parent].run.get_or_insert_with(|| model.start());
-                let step = model.step(run, name, cap);
-                match step {
-                    Ok(Matched::Element(decl)) => {
-                        self.frames[depth].decl = Some(decl);
-                        true
-                    }
-                    Ok(Matched::Wildcard(wildcard)) => {
-                        self.frames[depth].wildcard = Some(wildcard);
-                        true
-                    }
+                match model.step(&mut self.frames[parent].run, name, cap) {
+                    Ok(Matched::Element(decl)) => return Ok(Rule::Declared(decl)),
+                    Ok(Matched::Wildcard(w)) => return Ok(Rule::Wildcard(self.schema.data.wildcards[w].process)),
                     Err(StepError::Unexpected) => {
-                        let run = self.frames[parent].run.as_ref().expect("started");
-                        let expected = self.expected(model, run);
+                        let expected = self.expected(model, &self.frames[parent].run);
                         let message = format!("This element is not expected.{expected}");
                         self.element_error(depth, Code::ElementContent, &message);
-                        self.unexpected(depth)
                     }
-                    Err(StepError::TooComplex) => {
-                        self.element_error(
-                            depth,
-                            Code::VInternal,
-                            "The content model needs more counter states than allowed.",
-                        );
-                        self.unexpected(depth)
-                    }
+                    Err(StepError::TooComplex) => self.element_error(depth, Code::VInternal, "The content model needs more counter states than allowed."),
                 }
             }
-            Some(Content::Simple(_)) => {
-                self.element_error(parent, Code::CvcComplexType2_2, "Element content is not allowed, because the content type is a simple type definition.");
-                self.unexpected(depth)
-            }
-            None => {
-                self.element_error(
-                    parent,
-                    Code::CvcType3_1_2,
-                    "Element content is not allowed, because the type definition is simple.",
-                );
-                self.unexpected(depth)
-            }
+            Some(Content::Simple(_)) => self.element_error(parent, Code::CvcComplexType2_2, "Element content is not allowed, because the content type is a simple type definition."),
+            None => self.element_error(parent, Code::CvcType3_1_2, "Element content is not allowed, because the type definition is simple."),
         }
+        Err(parent)
     }
 
     fn expected(&self, model: &super::model::Model, run: &Run) -> String {
@@ -686,13 +635,6 @@ impl<Id: Copy> Validator<Id> {
         }
     }
 
-    fn unexpected(&mut self, depth: usize) -> bool {
-        self.skip = Some(depth);
-        self.frames[depth].not_expected = true;
-        self.frames[depth - 1].bad_content = true;
-        false
-    }
-
     /// `xmlSchemaValidateElemDecl`: abstract, `xsi:nil`, `xsi:type`, IDCs.
     fn validate_declaration(&mut self, depth: usize, decl: ElemId, attrs: &[Attr<'_>]) -> bool {
         let declaration = &self.schema.data.elements[decl];
@@ -701,7 +643,7 @@ impl<Id: Copy> Validator<Id> {
             return false;
         }
         let mut ty = declaration.ty;
-        if let Some(attr) = attrs.iter().find(|a| a.meta == Some(Meta::Nil)) {
+        if let Some(attr) = attrs.iter().find(|a| a.state == State::Nil) {
             match Type::Boolean.parse(attr.value, None) {
                 Err(_) => {
                     let message = format!(
@@ -729,7 +671,7 @@ impl<Id: Copy> Validator<Id> {
                 }
             }
         }
-        if let Some(attr) = attrs.iter().find(|a| a.meta == Some(Meta::Type))
+        if let Some(attr) = attrs.iter().find(|a| a.state == State::Type)
             && let Ok(Some(local)) = self.xsi_type(depth, attr, Some(decl))
         {
             self.frames[depth].local_type = true;
@@ -762,7 +704,7 @@ impl<Id: Copy> Validator<Id> {
             self.attribute_error(depth, attr, Code::CvcDatatypeValid1_2_1, &message);
             return Err(());
         }
-        let ns = self
+        let ns = Source::Instance(&self.namespaces, None)
             .namespace(prefix.unwrap_or(""))
             .filter(|uri| !uri.is_empty());
         if prefix.is_some() && ns.is_none() {
@@ -814,32 +756,13 @@ impl<Id: Copy> Validator<Id> {
         lexical: &str,
         dtd: Option<&Dtd>,
     ) -> Result<Typed, simple::Failure> {
-        let load = || {
-            let inner = self.namespaces.iter().rev();
-            let mut scope = vec![("xml", XML_NAMESPACE)];
-            scope.extend(inner.map(|(prefix, uri)| (&**prefix, &**uri)));
-            scope
+        let data = &self.schema.data;
+        let scope = Scope {
+            source: Source::Instance(&self.namespaces, dtd),
+            names: &data.names,
+            notations: &data.notations,
         };
-        let entity = |name: &str| {
-            dtd.is_some_and(|dtd| {
-                dtd.entity(name)
-                    .is_some_and(|entity| entity.notation.is_some())
-            })
-        };
-        let mut scope = Scope::new(
-            &load,
-            &self.schema.data.names,
-            &self.schema.data.notations,
-            &entity,
-        );
-        scope.instance = true;
-        simple::validate(
-            &self.schema.data.types,
-            &self.schema.data.names,
-            ty,
-            lexical,
-            &scope,
-        )
+        simple::validate(&data.types, ty, lexical, &scope)
     }
 
     /// Registers the ID values of a valid attribute; false on a duplicate.
@@ -847,26 +770,38 @@ impl<Id: Copy> Validator<Id> {
         if attr.dtd_id {
             return true;
         }
-        let tokens: Vec<String> = match typed {
-            Typed::Atomic(value) if value.ty() == Type::Id => {
-                vec![normalize(attr.value, WhiteSpace::Collapse).into_owned()]
-            }
-            Typed::List(items) => normalize(attr.value, WhiteSpace::Collapse)
-                .split(' ')
-                .zip(items)
-                .filter(|(_, item)| item.ty() == Type::Id)
-                .map(|(token, _)| token.to_owned())
-                .collect(),
-            Typed::Atomic(_) => Vec::new(),
+        let items = match typed {
+            Typed::Atomic(value) if value.ty() == Type::Id => std::slice::from_ref(value),
+            Typed::List(items) => items.as_slice(),
+            _ => return true,
         };
-        if self.ids.try_reserve(tokens.len()).is_err() {
-            self.refuse();
-            return true;
+        let collapsed = normalize(attr.value, WhiteSpace::Collapse);
+        for (token, item) in collapsed.split(' ').zip(items) {
+            if item.ty() != Type::Id {
+                continue;
+            }
+            if self.ids.try_reserve(1).is_err() {
+                self.refuse();
+                return true;
+            }
+            match self.ids.entry(token.to_owned()) {
+                Entry::Occupied(_) => return false,
+                Entry::Vacant(slot) => slot.insert(true),
+            };
         }
-        tokens.into_iter().all(|token| match self.ids.entry(token) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => *slot.insert(true),
-        })
+        true
+    }
+
+    fn attribute_field(&mut self, depth: usize, node: Node<Id>, key: Option<&Key>) {
+        let value = FieldValue::Simple(key);
+        let (scopes, out) = (&mut self.scopes, &mut self.out);
+        if self
+            .engine
+            .process(depth + 1, node, value, scopes, &mut sink(out))
+            .is_err()
+        {
+            self.refuse();
+        }
     }
 
     /// `xmlSchemaVAttributesComplex`.
@@ -874,61 +809,47 @@ impl<Id: Copy> Validator<Id> {
         &mut self,
         depth: usize,
         ty: TypeId,
-        attrs: &[Attr<'_>],
+        attrs: &mut [Attr<'_>],
         dtd: Option<&Dtd>,
     ) {
         let schema = self.schema.clone();
         let complex = schema.data.types[ty].complex().expect("complex");
-        let mut states: Vec<State> = attrs
-            .iter()
-            .map(|a| {
-                if a.meta.is_some() {
-                    State::Meta
-                } else {
-                    State::Unknown
-                }
-            })
-            .collect();
         let mut missing = Vec::new();
         let mut defaults = Vec::new();
+        let need_defaults = self.created.is_some() || self.engine.active();
         for (u, use_) in complex.attributes.iter().enumerate() {
             let decl = &schema.data.attributes[use_.decl];
-            match attrs
-                .iter()
-                .position(|a| a.meta.is_none() && a.name == decl.name && a.name.local != UNKNOWN)
+            if let Some(attr) = attrs
+                .iter_mut()
+                .find(|a| a.state == State::Pending(decl.name))
             {
-                Some(i) => states[i] = State::Assessed(use_.decl, Some(u)),
-                None if use_.required => missing.push(use_.decl),
-                None if use_.value.is_some() || decl.value.is_some() => defaults.push(u),
-                None => {}
+                attr.state = State::Assessed(use_.decl, Some(u));
+            } else if use_.required {
+                if missing.try_push(use_.decl).is_err() {
+                    return self.refuse();
+                }
+            } else if need_defaults
+                && (use_.value.is_some() || decl.value.is_some())
+                && defaults.try_push(u).is_err()
+            {
+                return self.refuse();
             }
         }
-        if let Some(wildcard) = complex.wildcard.map(|w| &schema.data.wildcards[w]) {
-            for (i, attr) in attrs.iter().enumerate() {
-                if states[i] != State::Unknown || !wildcard.ns.allows(attr.name.ns) {
-                    continue;
-                }
-                states[i] = match (
-                    wildcard.process,
-                    schema.data.global_attributes.get(&attr.name),
-                ) {
-                    (Process::Skip, _) => State::Skip,
+        let wildcard = complex.wildcard.map(|w| &schema.data.wildcards[w]);
+        let node = self.frames[depth].node;
+        for attr in attrs.iter_mut() {
+            if let State::Pending(name) = attr.state
+                && let Some(wildcard) = wildcard
+                && wildcard.ns.allows(name.ns)
+            {
+                attr.state = match (wildcard.process, schema.data.global_attributes.get(&name)) {
+                    (Process::Skip, _) | (Process::Lax, None) => State::Skip,
                     (_, Some(&decl)) => State::Assessed(decl, None),
-                    (Process::Lax, None) => State::LaxNoDecl,
                     (Process::Strict, None) => State::StrictNoDecl,
                 };
             }
-        }
-        let node = self.frames[depth].node;
-        for (i, attr) in attrs.iter().enumerate() {
-            let State::Assessed(decl, use_index) = states[i] else {
+            let State::Assessed(decl, use_index) = attr.state else {
                 continue;
-            };
-            let resolved = match self.engine.active() {
-                true => self
-                    .engine
-                    .evaluate(attr.local, attr.ns, true, depth, &self.scopes),
-                false => 0,
             };
             let declaration = &schema.data.attributes[decl];
             let use_ = use_index.map(|u| &complex.attributes[u]);
@@ -936,13 +857,21 @@ impl<Id: Copy> Validator<Id> {
                 .and_then(|u| u.value.as_ref())
                 .or(declaration.value.as_ref());
             let fixed = constraint.filter(|c| c.fixed);
+            let active = self.engine.active();
+            if !active && fixed.is_none() && accepts_any_text(declaration.ty) {
+                continue;
+            }
+            let matched = active
+                && self
+                    .engine
+                    .evaluate(attr.local, attr.ns, true, depth, &self.scopes)
+                    > 0;
             let mut key = None;
             match self.scope_value(declaration.ty, attr.value, dtd) {
                 Err(failure) => {
                     for (code, message) in failure {
                         self.attribute_error(depth, attr, code, &message);
                     }
-                    states[i] = State::Invalid;
                 }
                 Ok(typed) => {
                     if !self.register_ids(attr, &typed) {
@@ -951,62 +880,50 @@ impl<Id: Copy> Validator<Id> {
                             attr.value
                         );
                         self.attribute_error(depth, attr, Code::CvcDatatypeValid1_2_1, &message);
-                        states[i] = State::Invalid;
                     } else {
                         if let Some(fixed) = fixed
                             && let Some(expected) = &fixed.value
                             && !expected.equals(&typed)
                         {
-                            states[i] = State::FixedMismatch(fixed.lexical.clone());
+                            attr.state = State::FixedMismatch(fixed.lexical.clone());
                         }
-                        let text = normalize(
-                            attr.value,
-                            simple::whitespace(&schema.data.types, declaration.ty),
-                        )
-                        .into_owned();
-                        key = Some(Key { value: typed, text });
+                        if matched {
+                            let text = normalize(
+                                attr.value,
+                                simple::whitespace(&schema.data.types, declaration.ty),
+                            )
+                            .into_owned();
+                            key = Some(Key { value: typed, text });
+                        }
                     }
                 }
             }
-            if resolved > 0 {
-                let processed = self.engine.process(
-                    depth + 1,
-                    node,
-                    FieldValue::Simple(key.as_ref()),
-                    &mut self.scopes,
-                    &mut sink(&mut self.out),
-                );
-                if processed.is_err() {
-                    self.refuse();
-                }
-            } else if self.engine.active() {
+            if matched {
+                self.attribute_field(depth, node, key.as_ref());
+            } else if active {
                 self.engine.pop();
             }
         }
-        let creating = self.created.is_some();
-        for &u in defaults.iter().filter(|_| creating) {
+        for u in defaults {
             let use_ = &complex.attributes[u];
             let declaration = &schema.data.attributes[use_.decl];
-            let constraint = use_.value.as_ref().or(declaration.value.as_ref());
             let local = schema.data.names.str(declaration.name.local);
             let ns = Some(schema.data.names.str(declaration.name.ns)).filter(|ns| !ns.is_empty());
-            let lexical = &constraint.expect("default").lexical;
-            self.create(depth, Some((ns, local)), lexical, declaration.ty);
-        }
-        for &u in &defaults {
+            let constraint = use_
+                .value
+                .as_ref()
+                .or(declaration.value.as_ref())
+                .expect("default");
+            self.create(
+                depth,
+                Some((ns, local)),
+                &constraint.lexical,
+                declaration.ty,
+            );
             if !self.engine.active() {
-                break;
+                continue;
             }
-            let use_ = &complex.attributes[u];
-            let declaration = &schema.data.attributes[use_.decl];
-            let local = schema.data.names.str(declaration.name.local);
-            let ns = Some(schema.data.names.str(declaration.name.ns)).filter(|ns| !ns.is_empty());
             if self.engine.evaluate(local, ns, true, depth, &self.scopes) > 0 {
-                let constraint = use_
-                    .value
-                    .as_ref()
-                    .or(declaration.value.as_ref())
-                    .expect("default");
                 let key = constraint.value.clone().map(|value| Key {
                     value,
                     text: constraint.lexical.to_string(),
@@ -1018,22 +935,13 @@ impl<Id: Copy> Validator<Id> {
                         "The default/fixed value on an attribute use was not precomputed.",
                     );
                 }
-                let processed = self.engine.process(
-                    depth + 1,
-                    node,
-                    FieldValue::Simple(key.as_ref()),
-                    &mut self.scopes,
-                    &mut sink(&mut self.out),
-                );
-                if processed.is_err() {
-                    self.refuse();
-                }
+                self.attribute_field(depth, node, key.as_ref());
             } else {
                 self.engine.pop();
             }
         }
-        for (i, attr) in attrs.iter().enumerate() {
-            match &states[i] {
+        for attr in attrs {
+            match &attr.state {
                 State::FixedMismatch(expected) => {
                     let message = format!("The value '{}' does not match the fixed value constraint '{expected}'.", attr.value);
                     self.attribute_error(depth, attr, Code::CvcAu, &message);
@@ -1044,7 +952,7 @@ impl<Id: Copy> Validator<Id> {
                     Code::CvcWildcard,
                     "No matching global attribute declaration available, but demanded by the strict wildcard.",
                 ),
-                State::Unknown => {
+                State::Pending(_) => {
                     let code = match complex.wildcard {
                         None => Code::CvcComplexType3_2_1,
                         Some(_) => Code::CvcComplexType3_2_2,
@@ -1124,6 +1032,9 @@ impl<Id: Copy> Validator<Id> {
 
     /// Validates character content against `ty` (`xmlSchemaVCheckINodeDataType`).
     fn check_value(&mut self, depth: usize, ty: TypeId, lexical: &str) -> bool {
+        if !self.frames[depth].value_needed && accepts_any_text(ty) {
+            return true;
+        }
         match self.scope_value(ty, lexical, None) {
             Ok(typed) => {
                 if self.frames[depth].value_needed {
@@ -1180,11 +1091,7 @@ impl<Id: Copy> Validator<Id> {
 
     fn pop_content(&mut self, depth: usize) {
         let frame = &self.frames[depth];
-        if frame.not_expected {
-            self.skip = Some(depth - 1);
-            return;
-        }
-        let Some(ty) = frame.ty.filter(|_| !frame.bad_type) else {
+        let Some(ty) = frame.ty else {
             return;
         };
         let schema = self.schema.clone();
@@ -1192,17 +1099,13 @@ impl<Id: Copy> Validator<Id> {
         if let Some(Content::Elements { model, mixed }) = content
             && ty != ANY_TYPE
         {
-            if !frame.bad_content && !frame.nilled {
-                let run = frame.run.clone().unwrap_or_else(|| model.start());
-                if !model.accepts(&run) {
-                    let expected = self.expected(model, &run);
-                    self.frames[depth].bad_content = true;
-                    self.element_error(
-                        depth,
-                        Code::ElementContent,
-                        &format!("Missing child element(s).{expected}"),
-                    );
-                }
+            if self.skip != Some(depth) && !frame.nilled && !model.accepts(&frame.run) {
+                let expected = self.expected(model, &frame.run);
+                self.element_error(
+                    depth,
+                    Code::ElementContent,
+                    &format!("Missing child element(s).{expected}"),
+                );
             }
             if !mixed {
                 return;
@@ -1214,15 +1117,9 @@ impl<Id: Copy> Validator<Id> {
             Some(Content::Simple(ct)) => Some(*ct),
             _ => None,
         };
-        let Some(decl) = frame.decl else {
-            if let Some(st) = simple_type {
-                let text = std::mem::take(&mut self.frames[depth].text);
-                self.check_value(depth, st, &text);
-            }
-            return;
-        };
-        let declaration = &schema.data.elements[decl];
-        let constraint = declaration.value.as_ref();
+        let constraint = frame
+            .decl
+            .and_then(|decl| schema.data.elements[decl].value.as_ref());
         if let Some(constraint) = constraint.filter(|_| frame.empty && !frame.nilled) {
             if frame.local_type {
                 let mixed_emptiable =
@@ -1232,9 +1129,8 @@ impl<Id: Copy> Validator<Id> {
                     return;
                 }
             }
-            let lexical = constraint.lexical.clone();
-            if simple_type.is_none_or(|st| self.check_value(depth, st, &lexical)) {
-                self.create(depth, None, &lexical, ty);
+            if simple_type.is_none_or(|st| self.check_value(depth, st, &constraint.lexical)) {
+                self.create(depth, None, &constraint.lexical, ty);
             }
             return;
         }

@@ -51,6 +51,8 @@ pub(crate) struct Tokenizer {
     /// a token stores plain fields instead of repacking one tuple.
     ready: Option<TokenKind>,
     span: TokenSpan,
+    /// Closed quote pairs in this token, including across chunk splits.
+    quoted_values: u8,
     /// No buffered byte can start a character outside `Char`: short runs
     /// are screened as they are appended, so their token skips the screen.
     screened: bool,
@@ -70,6 +72,7 @@ impl Tokenizer {
             limit,
             decoded_limit,
             ready: None,
+            quoted_values: 0,
             span: TokenSpan {
                 decoded: 0..0,
                 source: 0..0,
@@ -121,6 +124,11 @@ impl Tokenizer {
         self.screened
     }
 
+    /// A saturating reservation hint. Invalid fields can have quote pairs.
+    pub(crate) fn quoted_values(&self) -> u8 {
+        self.quoted_values
+    }
+
     fn raw_length(&self) -> usize {
         self.source_position - self.source_start
     }
@@ -155,6 +163,7 @@ impl Tokenizer {
     pub(crate) fn release(&mut self) {
         if self.ready.take().is_some() {
             self.buffer.clear();
+            self.quoted_values = 0;
             self.screened = true;
             self.scan = Scan::Text;
         }
@@ -191,21 +200,13 @@ impl Tokenizer {
         let Some((next, replay)) = self.idle_utf8() else {
             return Ok(None);
         };
-        let found = if replay {
-            markup_after_lt(input).map(|(kind, used)| (kind, used, used + 1))
-        } else if REFERENCES && !input.starts_with(b"<") {
-            // In DTD content an ampersand in text transfers control to
-            // the reference coordinator, even before the next '<'.
-            memchr2(b'<', b'&', input)
-                .filter(|&i| input[i] == b'<')
-                .map(|i| (TokenKind::Text, i, i))
-        } else {
-            complete_token(input).map(|(kind, used)| (kind, used, used))
-        };
-        let Some((kind, used, length)) = found.filter(|found| found.2 <= self.borrow_limit())
-        else {
+        let Some((kind, used, values)) = complete_token::<REFERENCES>(input, replay) else {
             return Ok(None);
         };
+        let length = used + usize::from(replay);
+        if length > self.borrow_limit() {
+            return Ok(None);
+        }
         let start = next - usize::from(replay);
         if replay {
             // A released text token left capacity for its replayed `<`.
@@ -221,6 +222,7 @@ impl Tokenizer {
         self.skip_borrowed(kind, start + length);
         self.start = start;
         self.source_start = start;
+        self.quoted_values = values;
         self.mark_at(kind, start + length, start + length);
         Ok(Some(used + usize::from(kind == TokenKind::Text)))
     }
@@ -301,6 +303,7 @@ impl Tokenizer {
             Scan::Prefix => self.prefix(input, at),
             Scan::Tag { quote: Some(quote) } => match memchr(quote, rest) {
                 Some(index) => {
+                    self.quoted_values = self.quoted_values.saturating_add(1);
                     self.scan = Scan::Tag { quote: None };
                     (at + index + 1, None)
                 }
@@ -613,14 +616,32 @@ fn decoded_width(encoding: SourceEncoding, bytes: &[u8]) -> usize {
     encoding.source_length(bytes)
 }
 
-/// Kind and length of a complete UTF-8 token at the start of `input`, using
-/// the incremental scanner's delimiters. `None` when more input could change
-/// the token, or for prefixes it alone classifies (DOCTYPE, invalid markup).
-pub(crate) fn complete_token(input: &[u8]) -> Option<(TokenKind, usize)> {
-    match input.split_first()? {
-        (b'<', rest) => markup_after_lt(rest).map(|(kind, length)| (kind, length + 1)),
-        _ => memchr(b'<', input).map(|at| (TokenKind::Text, at)),
+/// Kind, bytes consumed from this window and quote-pair hint. A replayed
+/// opening `<` belongs to the preceding window. Incomplete tokens, DOCTYPE
+/// and invalid declarations stay with the incremental scanner.
+#[inline(always)]
+pub(crate) fn complete_token<const REFERENCES: bool>(
+    input: &[u8],
+    replay: bool,
+) -> Option<(TokenKind, usize, u8)> {
+    let markup = if replay {
+        Some(input)
+    } else {
+        input.strip_prefix(b"<")
+    };
+    if let Some(rest) = markup {
+        let skip = input.len() - rest.len();
+        let (kind, _) = markup_kind(rest);
+        let (length, n) = markup_end(kind, rest)?;
+        return Some((kind, length + skip, n.min(u8::MAX as usize) as u8));
     }
+    // In DTD content, hand a reference before the next '<' to the coordinator.
+    let end = if REFERENCES {
+        memchr2(b'<', b'&', input).filter(|&i| input[i] == b'<')?
+    } else {
+        memchr(b'<', input)?
+    };
+    Some((TokenKind::Text, end, 0))
 }
 
 /// A token ceiling: its bytes and the limit reported beyond them.
@@ -723,11 +744,6 @@ fn markup_end(kind: TokenKind, rest: &[u8]) -> Option<(usize, usize)> {
     Some((prefix + at + delimiter.len(), 0))
 }
 
-fn markup_after_lt(rest: &[u8]) -> Option<(TokenKind, usize)> {
-    let (kind, _) = markup_kind(rest);
-    markup_end(kind, rest).map(|(length, _)| (kind, length))
-}
-
 /// Smallest input worth checking for a whole token to adopt in one copy.
 const ADOPT_WINDOW: usize = 32;
 
@@ -740,7 +756,19 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Length through the first unquoted `>` and number of quoted values.
 #[inline]
-fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
+    // A single quote style paired before the first '>' proves the bound.
+    let end = memchr(b'>', bytes)?;
+    let head = &bytes[..end];
+    for (quote, other) in [(b'\'', b'"'), (b'"', b'\'')] {
+        if memchr(other, head).is_none() {
+            let count = memchr_iter(quote, head).count();
+            if count.is_multiple_of(2) {
+                return Some((end + 1, count / 2));
+            }
+            break;
+        }
+    }
     let (mut at, mut values) = (0, 0);
     loop {
         at += memchr3(b'\'', b'"', b'>', &bytes[at..])?;
@@ -759,28 +787,23 @@ fn tag_close_counting(bytes: &[u8]) -> Option<(usize, usize)> {
 /// markers that already trail before `input`. Otherwise the trailing run.
 fn delimited_end(input: &[u8], marker: u8, run: u8) -> Result<usize, u8> {
     let needed = if marker == b'?' { 1 } else { 2 };
-    let trailing = |bytes: &[u8], carried: u8| {
+    let trailing = |bytes: &[u8]| {
         let count = bytes
             .iter()
             .rev()
             .take(needed)
             .take_while(|byte| **byte == marker)
             .count();
-        let carried = if count == bytes.len() { carried } else { 0 };
+        let carried = if count == bytes.len() { run } else { 0 };
         (count as u8 + carried).min(needed as u8)
     };
-    let mut from = 0;
-    // Markers before the first `>` may continue the carried run.
-    let mut carried = run;
-    while let Some(index) = memchr(b'>', &input[from..]) {
-        let close = from + index;
-        if usize::from(trailing(&input[from..close], carried)) == needed {
+    // Any earlier '>' already interrupts the marker run.
+    for close in memchr_iter(b'>', input) {
+        if usize::from(trailing(&input[..close])) == needed {
             return Ok(close + 1);
         }
-        from = close + 1;
-        carried = 0;
     }
-    Err(trailing(&input[from..], carried))
+    Err(trailing(input))
 }
 
 #[cfg(test)]

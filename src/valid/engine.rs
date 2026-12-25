@@ -429,57 +429,84 @@ impl<Id: Copy> Validator<Id> {
         (ordinal, node): (usize, Node<Id>),
         name: QName<'_>,
         declared: &[AttributeDecl],
-        present: impl Iterator<Item = (QName<'x>, &'x str)>,
+        present: impl Iterator<Item = (QName<'x>, &'x str)> + Clone,
     ) {
-        // Indexed once per element so each required attribute is one lookup,
-        // not a scan of the present attributes.
-        let mut namespaces = HashSet::new();
-        let mut ordinary: HashMap<&str, (bool, HashSet<Option<&str>>)> = HashMap::new();
-        for (name, _) in present {
-            if name.is_namespace_declaration() {
-                namespaces.insert(name.qualified);
+        let required = declared
+            .iter()
+            .filter(|a| matches!(a.default, StoredDefault::Required));
+        if required.clone().next().is_none() {
+            return;
+        }
+        #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+        enum AttributeKey<'a> {
+            Namespace(&'a str),
+            Local(&'a str),
+        }
+        use AttributeKey::*;
+        let names = present.map(|(attr, _)| {
+            if attr.is_namespace_declaration() {
+                (Namespace(attr.qualified), None)
             } else {
-                let prefix = name.qualified.split_once(':').map(|(prefix, _)| prefix);
-                let (prefixed, prefixes) = ordinary.entry(name.local).or_default();
-                *prefixed |= prefix.is_some();
-                prefixes.insert(prefix);
+                (
+                    Local(attr.local),
+                    attr.qualified.split_once(':').map(|(p, _)| p),
+                )
+            }
+        });
+        // Bound repeated scans. Keep one prefix per local name inline, spilling
+        // only when multiple prefixes share a local name on the same element.
+        let mut index = HashMap::new();
+        let mut others = HashSet::new();
+        if required.clone().nth(8).is_some() {
+            for (key, prefix) in names.clone() {
+                if index.try_reserve(1).is_err() {
+                    return self.refuse();
+                }
+                let first = index.entry(key).or_insert(None);
+                if first.is_none() {
+                    *first = prefix;
+                } else if let Some(p) = prefix {
+                    if others.try_reserve(1).is_err() {
+                        return self.refuse();
+                    }
+                    others.insert((key, p));
+                }
             }
         }
-        for attribute in declared {
-            if !matches!(attribute.default, StoredDefault::Required) {
-                continue;
-            }
+        for attribute in required {
             let wanted = attribute.name.as_str();
-            let namespace = wanted == "xmlns" || wanted.starts_with("xmlns:");
-            let code = match wanted.split_once(':') {
-                _ if namespace => (!namespaces.contains(wanted)).then_some(Code::MissingAttribute),
-                None => (!ordinary.contains_key(wanted)).then_some(Code::MissingAttribute),
-                Some((prefix, local)) => match ordinary.get(local) {
-                    None => Some(Code::MissingAttribute),
-                    Some((_, prefixes)) if prefixes.contains(&Some(prefix)) => None,
-                    Some((true, _)) => Some(Code::DifferentPrefix),
-                    Some((false, _)) => Some(Code::NoPrefix),
-                },
+            let (key, prefix) = match wanted.split_once(':') {
+                Some(("xmlns", _)) => (Namespace(wanted), None),
+                Some((p, local)) => (Local(local), Some(p)),
+                None if wanted == "xmlns" => (Namespace(wanted), None),
+                None => (Local(wanted), None),
+            };
+            let found = if index.is_empty() {
+                names
+                    .clone()
+                    .filter_map(|(k, p)| (k == key).then_some(p))
+                    .max_by_key(|p| (*p == prefix, p.is_some()))
+            } else {
+                index.get(&key).copied()
+            };
+            let code = match (found, prefix) {
+                (None, _) => Code::MissingAttribute,
+                (Some(_), None) => continue,
+                (Some(None), _) => Code::NoPrefix,
+                (Some(Some(p)), Some(q)) if p == q || others.contains(&(key, q)) => continue,
+                _ => Code::DifferentPrefix,
             };
             let element = name.local;
             let message = match code {
-                None => continue,
-                Some(Code::MissingAttribute) => {
-                    format!("Element {element} does not carry attribute {wanted}")
-                }
-                Some(Code::NoPrefix) => {
+                Code::NoPrefix => {
                     format!("Element {element} required attribute {wanted} has no prefix")
                 }
-                Some(_) => {
+                Code::DifferentPrefix => {
                     format!("Element {element} required attribute {wanted} has different prefix")
                 }
+                _ => format!("Element {element} does not carry attribute {wanted}"),
             };
-            self.report(
-                (ordinal, REQUIRED),
-                code.expect("reported"),
-                Some(node),
-                message,
-            );
+            self.report((ordinal, REQUIRED), code, Some(node), message);
         }
     }
 

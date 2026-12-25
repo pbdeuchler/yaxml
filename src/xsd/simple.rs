@@ -1,50 +1,46 @@
 //! `xmlSchemaVCheckCVCSimpleType`: values against simple type definitions.
 
-use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use crate::schema_types::{self, Facet, Type, WhiteSpace, normalize};
 
 use super::Code;
 use super::components::{ANY_TYPE, Names, QName, TypeDef, TypeId, Typed, Variety};
+use crate::XML_NAMESPACE;
+use crate::valid::Dtd;
 
 /// The namespaces, notations and unparsed entities a value can refer to.
 pub(crate) struct Scope<'a> {
-    namespaces: OnceCell<Vec<(&'a str, &'a str)>>,
-    load: &'a dyn Fn() -> Vec<(&'a str, &'a str)>,
-    names: &'a Names,
-    notations: &'a HashSet<QName>,
-    entity: &'a dyn Fn(&str) -> bool,
-    /// Instance values report an unbound QName prefix separately, as
-    /// libxml2's `xmlSchemaValidateQName` does.
-    pub(crate) instance: bool,
+    pub(super) source: Source<'a>,
+    pub(super) names: &'a Names,
+    pub(super) notations: &'a HashSet<QName>,
 }
 
-impl<'a> Scope<'a> {
-    pub(crate) fn new(
-        load: &'a dyn Fn() -> Vec<(&'a str, &'a str)>,
-        names: &'a Names,
-        notations: &'a HashSet<QName>,
-        entity: &'a dyn Fn(&str) -> bool,
-    ) -> Self {
-        Self {
-            namespaces: OnceCell::new(),
-            load,
-            names,
-            notations,
-            entity,
-            instance: false,
+/// Schema values resolve at the declaration. Instance values can also
+/// refer to unparsed entities and report unbound prefixes separately.
+pub(super) enum Source<'a> {
+    Schema(&'a dyn Fn(&str) -> Option<&'a str>),
+    Instance(&'a [(Box<str>, Box<str>)], Option<&'a Dtd>),
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn namespace(&self, prefix: &str) -> Option<&'a str> {
+        if prefix == "xml" {
+            return Some(XML_NAMESPACE);
+        }
+        match self {
+            Self::Schema(resolve) => resolve(prefix),
+            Self::Instance(bindings, _) => bindings
+                .iter()
+                .rfind(|(p, _)| &**p == prefix)
+                .map(|(_, uri)| &**uri),
         }
     }
 }
 
 impl schema_types::Context for Scope<'_> {
     fn namespace(&self, prefix: &str) -> Option<&str> {
-        let namespaces = self.namespaces.get_or_init(self.load);
-        namespaces
-            .iter()
-            .find(|&&(p, _)| p == prefix)
-            .map(|&(_, uri)| uri)
+        self.source.namespace(prefix)
     }
 
     /// `xmlSchemaValidateNotation`: a declared notation; an unprefixed name
@@ -62,7 +58,7 @@ impl schema_types::Context for Scope<'_> {
     }
 
     fn has_unparsed_entity(&self, name: &str) -> bool {
-        (self.entity)(name)
+        matches!(self.source, Source::Instance(_, Some(dtd)) if dtd.entity(name).is_some_and(|entity| entity.notation.is_some()))
     }
 }
 
@@ -102,11 +98,11 @@ pub(crate) fn whitespace(types: &[TypeDef], ty: TypeId) -> WhiteSpace {
 /// Validates `lexical` against simple type `ty`.
 pub(crate) fn validate(
     types: &[TypeDef],
-    names: &Names,
     ty: TypeId,
     lexical: &str,
     scope: &Scope<'_>,
 ) -> Result<Typed, Failure> {
+    let names = scope.names;
     let Some(simple) = types[ty].simple() else {
         return Ok(Typed::Atomic(
             Type::AnySimpleType.parse(lexical, None).expect("any"),
@@ -129,7 +125,7 @@ pub(crate) fn validate(
                 false => Code::CvcDatatypeValid1_2_1,
             };
             let value = simple.builtin.parse(&text, Some(scope)).map_err(|_| {
-                let unbound = scope.instance
+                let unbound = matches!(scope.source, Source::Instance(..))
                     && simple.builtin == Type::QName
                     && text.split_once(':').is_some_and(|(prefix, _)| {
                         schema_types::Context::namespace(scope, prefix).is_none() && prefix != "xml"
@@ -152,7 +148,7 @@ pub(crate) fn validate(
             let text = normalize(lexical, WhiteSpace::Collapse);
             let mut items = Vec::new();
             for token in text.split(' ').filter(|token| !token.is_empty()) {
-                match validate(types, names, *item, token, scope) {
+                match validate(types, *item, token, scope) {
                     Ok(Typed::Atomic(value)) => items.push(value),
                     Ok(Typed::List(values)) => items.extend(values),
                     Err(mut failure) => {
@@ -173,7 +169,7 @@ pub(crate) fn validate(
             let (member, typed) = members
                 .iter()
                 .find_map(|&member| {
-                    validate(types, names, member, lexical, scope)
+                    validate(types, member, lexical, scope)
                         .ok()
                         .map(|typed| (member, typed))
                 })

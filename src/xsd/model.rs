@@ -455,14 +455,16 @@ pub(crate) enum StepError {
 type Config = (u32, Vec<u32>);
 
 /// The matching state of one element's children.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum Run {
+    /// No child has been offered. Text alone needs no configuration storage.
+    Initial,
     Graph(Vec<Config>),
     All(Vec<bool>),
 }
 
 impl Model {
-    pub(crate) fn start(&self) -> Run {
+    fn start(&self) -> Run {
         match self {
             Model::Graph(_) => Run::Graph(vec![(0, Vec::new())]),
             Model::All(all) => Run::All(vec![false; all.items.len()]),
@@ -477,6 +479,9 @@ impl Model {
         name: QName,
         cap: usize,
     ) -> Result<Matched, StepError> {
+        if matches!(run, Run::Initial) {
+            *run = self.start();
+        }
         match (self, run) {
             (Model::Graph(graph), Run::Graph(configs)) => {
                 let mut next = Vec::new();
@@ -491,18 +496,26 @@ impl Model {
                         let Some(counts) = graph.fire(edge, counts) else {
                             continue;
                         };
-                        matched.get_or_insert(leaf.target());
                         let config = (edge.to, counts);
-                        if seen.insert(config.clone()) {
-                            next.push(config);
-                            if next.len() > cap {
-                                return Err(StepError::TooComplex);
+                        // The first configuration also selects the declaration.
+                        // Only distinct alternatives need a set and scratch space.
+                        if let Some((_, first)) = &matched {
+                            if first == &config || !seen.insert(config.clone()) {
+                                continue;
                             }
+                            next.push(config);
+                        } else {
+                            matched = Some((leaf.target(), config));
+                        }
+                        if next.len() >= cap {
+                            return Err(StepError::TooComplex);
                         }
                     }
                 }
-                let matched = matched.ok_or(StepError::Unexpected)?;
-                *configs = next;
+                let (matched, first) = matched.ok_or(StepError::Unexpected)?;
+                configs.clear();
+                configs.push(first);
+                configs.append(&mut next);
                 // Follow the chain of hidden particles to the one kept.
                 let shown = std::iter::successors(Some(matched), |hidden| {
                     graph
@@ -537,6 +550,10 @@ impl Model {
     /// Whether the children so far form a complete content.
     pub(crate) fn accepts(&self, run: &Run) -> bool {
         match (self, run) {
+            (Model::Graph(graph), Run::Initial) => graph.accepting[0],
+            (Model::All(all), Run::Initial) => {
+                all.optional || all.items.iter().all(|(_, required)| !required)
+            }
             (Model::Graph(graph), Run::Graph(configs)) => configs.iter().any(|(state, counts)| {
                 graph.accepting[*state as usize] && graph.exitable(*state, counts, 0)
             }),
@@ -556,6 +573,7 @@ impl Model {
     pub(crate) fn expected<'m>(&'m self, run: &Run) -> Vec<&'m Leaf> {
         let mut out: Vec<&Leaf> = Vec::new();
         match (self, run) {
+            (_, Run::Initial) => return self.expected(&self.start()),
             (Model::Graph(graph), Run::Graph(configs)) => {
                 for (state, counts) in configs {
                     for &edge in graph.out(*state) {

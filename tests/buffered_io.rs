@@ -239,6 +239,41 @@ fn interruptions_and_short_visible_windows_preserve_exact_consumption() {
 }
 
 #[test]
+fn reset_discards_the_pending_declaration_before_the_next_read() {
+    let declaration = b"<?xml version='1.0' encoding='ISO-8859-1'?>";
+    let document = [declaration.as_slice(), b"<r>\xe9</r>"].concat();
+    for capacity in 1..=document.len() {
+        let source = |bytes: &[u8]| Source::new(bytes.to_vec(), capacity, Faults::default()).0;
+        let mut reader = BufferedReader::new(source(&document));
+        assert!(matches!(
+            reader.read_event(),
+            Ok(Some((Event::Declaration(_), _)))
+        ));
+        let unread = reader.reset(source(b"<r>\xe9</r>"));
+        assert_eq!(&unread.bytes[unread.offset..], b"<r>\xe9</r>");
+        assert!(matches!(
+            reader.read_event(),
+            Ok(Some((Event::Start(_), _)))
+        ));
+        let error = xml(reader.read_event().unwrap_err());
+        assert_eq!((error.kind, error.offset), (ErrorKind::InvalidUtf8, 3));
+        assert_eq!(reader.position(), reader.get_ref().offset);
+
+        reader.reset(source(&document));
+        assert!(matches!(
+            reader.read_event(),
+            Ok(Some((Event::Declaration(_), _)))
+        ));
+        assert!(matches!(
+            reader.read_event(),
+            Ok(Some((Event::Start(_), _)))
+        ));
+        assert!(matches!(reader.read_event(), Ok(Some((Event::Text(value), _))) if value == "é"));
+        assert_eq!(reader.position(), reader.get_ref().offset);
+    }
+}
+
+#[test]
 fn mid_token_io_failures_preserve_the_original_error_without_partial_events() {
     let mut cases = vec![
         (b"<r>abc".to_vec(), 6, 1),
@@ -293,6 +328,23 @@ fn mid_token_io_failures_preserve_the_original_error_without_partial_events() {
 }
 
 #[test]
+#[cfg(feature = "textreader")]
+fn a_source_panic_cannot_expose_a_spare_textreader_node() {
+    let xml = b"<root/>";
+    let faults = Faults {
+        panic_fill_at: Some(xml.len()),
+        ..Faults::default()
+    };
+    let (source, _) = Source::new(xml.to_vec(), 65536, faults);
+    let mut reader = yaxml::TextReader::new(source);
+    assert!(reader.read().unwrap());
+    assert!(catch_unwind(AssertUnwindSafe(|| reader.read())).is_err());
+    assert_eq!(reader.node_type(), yaxml::NodeType::None);
+    assert_eq!(reader.depth(), 0);
+    assert!(reader.read().is_err());
+}
+
+#[test]
 fn recovered_source_panics_poison_without_later_fill_or_consume() {
     for faults in [
         Faults {
@@ -312,13 +364,20 @@ fn recovered_source_panics_poison_without_later_fill_or_consume() {
             ..Faults::default()
         },
     ] {
-        let (source, trace) = Source::new(b"<r>text</r>".to_vec(), 65536, faults);
-        let mut reader = BufferedReader::new(source);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            while reader.read_event().unwrap().is_some() {}
-        }));
-        assert!(result.is_err());
-        assert_poisoned(&mut reader, &trace);
+        for prefix in ["", "<!DOCTYPE r>"] {
+            let input = format!("{prefix}<r>text</r>");
+            let faults = Faults {
+                panic_fill_at: faults.panic_fill_at.map(|at| prefix.len() + at),
+                ..faults
+            };
+            let (source, trace) = Source::new(input.into_bytes(), 65536, faults);
+            let mut reader = BufferedReader::new(source);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                while reader.read_event().unwrap().is_some() {}
+            }));
+            assert!(result.is_err());
+            assert_poisoned(&mut reader, &trace);
+        }
     }
 }
 

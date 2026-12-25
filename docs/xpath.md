@@ -28,7 +28,11 @@ assert_eq!(nodes.len(), 1);
   a context node (`Into<xpath::Node<Id>>`) and returns one of the four value
   types. The context position and size are 1. Node-sets are sorted in document
   order without duplicates. Namespace nodes follow their element and precede
-  its attributes.
+  its attributes. A single axis uses its natural order through predicate
+  evaluation, then reverses if needed. A merge of nonempty sets on an
+  edited tree prepares ranks once per evaluation. Detached subtrees keep
+  local document order and have distinct ranks after the attached tree.
+  Public `compare` still returns `None` across unrelated roots.
 - `xpath::Node` is `Tree(id)`, `Attribute(owner, index)` or `Namespace(owner,
   index)`. The attribute index addresses the DOM's attribute list, which also
   holds namespace declarations; those are never attribute nodes. Namespace
@@ -42,7 +46,8 @@ assert_eq!(nodes.len(), 1);
   the expression byte offset; evaluation errors carry the offset of the
   unknown prefix, variable or function name that caused them.
 - CDATA sections are text nodes. `id()` matches `xml:id` attributes, the only
-  ID attributes without a DTD.
+  ID attributes without a DTD. It checks the node limit as it collects
+  results and restores document order before evaluating predicates.
 - Kept entity references (trees parsed without `NOENT`) are invisible, as
   in libxml2: no node test selects them, no axis enters them, and their
   text still counts in string values.

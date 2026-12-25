@@ -278,7 +278,7 @@ fn compare_reparse(events: &[Event<'_>], limits: WriterLimits) {
                 kind,
                 raw,
                 start..start + raw.len(),
-                |raw, offset, budget| budget.copy(raw, offset),
+                crate::parser::CopyInput,
             )?;
             check_event(event, parsed.as_ref(), start).map_err(|error| {
                 oracle.state.errors()[kept..]

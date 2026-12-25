@@ -9,7 +9,10 @@ use memchr::{memchr, memchr2};
 use super::*;
 use crate::dtd_frames::{ByteSpan, EntityFrame, EntityId};
 use crate::dtd_reference::{ReferenceKind, classify};
-use crate::parser::{ParserState, PlainToken, owned_event};
+use crate::fallible::At;
+use crate::parser::{
+    BorrowInput, CopyInput, ParserState, PlainToken, Retain, owned_event, released_attributes,
+};
 use crate::tokenizer::text::{TextCoordinator, TextOutcome, Work};
 use crate::tokenizer::{TokenKind, TokenLimit, Tokenizer, markup_kind};
 use crate::valid::Code;
@@ -40,6 +43,13 @@ pub(crate) struct LentContent<'event> {
 enum Marker {
     Start(String),
     End,
+}
+
+/// Contiguous input can lend the reference. Scratch protects text from
+/// the coordinator or catalog, including an already resolved entity.
+enum Reference<'a> {
+    Input(&'a str),
+    Scratch(Option<EntityId>),
 }
 
 enum Source<'input> {
@@ -82,8 +92,6 @@ pub(crate) struct ContentControllerCore<'input> {
     origin: FragmentOrigin,
     /// Each entered entity's replacement text, scanned once (by `EntityId`).
     pieces: Vec<Option<Box<[Piece]>>>,
-    /// The next piece of each entity being expanded, innermost last.
-    replay: Vec<usize>,
     /// Recorded expansions (by `EntityId`; see [`template`]), the one
     /// being recorded, the one being replayed, and the bytes they hold.
     templates: Vec<template::Slot<'input>>,
@@ -172,7 +180,6 @@ impl<'input> ContentControllerCore<'input> {
             open: Vec::new(),
             shared: (usize::MAX, 0, 0),
             pieces: Vec::new(),
-            replay: Vec::new(),
             templates: Vec::new(),
             recording: None,
             replaying: None,
@@ -187,7 +194,7 @@ impl<'input> ContentControllerCore<'input> {
     pub(crate) fn owned_budget(&mut self) -> &mut Budget {
         self.parser.owned_budget()
     }
-    pub(crate) fn recycle_attributes(&mut self, attributes: Vec<crate::Attribute<'static>>) {
+    pub(crate) fn recycle_attributes(&mut self, attributes: Vec<crate::Attribute<'_>>) {
         self.parser.recycle_attributes(attributes);
     }
 
@@ -245,8 +252,7 @@ impl<'input> ContentControllerCore<'input> {
             if let Some(token) = self.plain_token(input, at, limit) {
                 let end = at + token.extent().1;
                 (self.body.decoded_position, self.body.physical_position) = (end, end);
-                let retain = |value, _, _: &mut Budget| Ok(Cow::Borrowed(value));
-                let event = self.parser.read_plain(&token, at, retain);
+                let event = self.parser.read_plain(&token, at, BorrowInput);
                 note_content(&mut self.parser, &mut self.body.catalog, &event);
                 if !matches!(event, Ok(None)) {
                     self.origin = FragmentOrigin::input(at..end).expect("token range");
@@ -268,13 +274,15 @@ impl<'input> ContentControllerCore<'input> {
                         _ => &input[range.clone()],
                     };
                     let origin = FragmentOrigin::input(range).expect("token range");
-                    let event = self
-                        .window_event(kind, raw, origin, |value, _, _| Ok(Cow::Borrowed(value)));
+                    let event = self.window_event(kind, raw, origin, BorrowInput);
                     if !matches!(event, Ok(None)) {
                         return event;
                     }
                 }
-                Scanned::Reference(end) => self.enter_general(at..end, None)?,
+                Scanned::Reference(end) => {
+                    let origin = FragmentOrigin::input(at..end).expect("reference");
+                    self.enter(origin, Reference::Input(&input[at..end]))?;
+                }
                 Scanned::End => {
                     self.parser.validate_finish(at)?;
                     return Ok(None);
@@ -290,7 +298,7 @@ impl<'input> ContentControllerCore<'input> {
         &mut self,
         append: impl FnMut(
             &mut ParserState<'input>,
-            &crate::parser::PlainToken<'input>,
+            &PlainToken<'input>,
             usize,
             SourceOrigin,
         ) -> Result<(), Error>,
@@ -365,7 +373,7 @@ impl<'input> ContentControllerCore<'input> {
                 &mut self.parser,
                 &mut self.body.catalog,
                 (kind, raw, range.start, origin),
-                &mut |value, _, _| Ok(Cow::Borrowed(value)),
+                BorrowInput,
             );
             self.spend_catalog_work(before);
             self.origin = origin;
@@ -406,7 +414,7 @@ impl<'input> ContentControllerCore<'input> {
         let mut at = 0;
         loop {
             let start = base + at;
-            let retain = |value: &str, offset, budget: &mut Budget| budget.copy(value, offset);
+            let retain = CopyInput;
             let event = if let Some(token) = self.plain_token(text, at, limit) {
                 let length = token.extent().1;
                 self.advance_window(start + length, length, skip);
@@ -433,9 +441,7 @@ impl<'input> ContentControllerCore<'input> {
                 at = end;
                 let origin = FragmentOrigin::input(start..base + end).expect("token range");
                 let Scanned::Token(kind, _) = scanned else {
-                    self.scratch.clear();
-                    self.scratch.push_str(raw);
-                    self.enter(origin, None)?;
+                    self.enter(origin, Reference::Input(raw))?;
                     self.drain(emit)?;
                     continue;
                 };
@@ -447,7 +453,7 @@ impl<'input> ContentControllerCore<'input> {
                     SourceOrigin::input(start..base + at),
                     self.parser.owned_budget(),
                 )?;
-                if let Some(list) = crate::parser::released_attributes(event) {
+                if let Some(list) = released_attributes(event) {
                     self.parser.recycle_attributes(list);
                 }
             }
@@ -462,7 +468,7 @@ impl<'input> ContentControllerCore<'input> {
         kind: TokenKind,
         raw: &'a str,
         origin: FragmentOrigin,
-        mut retain: impl FnMut(&'a str, usize, &mut Budget) -> Result<Cow<'input, str>, Error>,
+        retain: impl Retain<'a, 'input>,
     ) -> Result<Option<Event<'a>>, Error>
     where
         'input: 'a,
@@ -478,7 +484,7 @@ impl<'input> ContentControllerCore<'input> {
             &mut self.parser,
             &mut self.body.catalog,
             (kind, raw, &span),
-            &mut retain,
+            retain,
         );
         self.spend_catalog_work(before);
         if !matches!(event, Ok(None)) {
@@ -544,19 +550,15 @@ impl<'input> ContentControllerCore<'input> {
     }
 
     pub(crate) fn is_non_event(&self) -> bool {
-        let token = match (self.ready.as_ref(), &self.source) {
-            (Some(Ready::Stream), Source::Stream(coordinator)) => {
-                coordinator.current().map(|(kind, raw, _)| (kind, raw))
-            }
-            (Some(Ready::Replacement(kind, range)), _) => {
-                let frame = self.body.frames.top().expect("active replacement");
-                let text = self.body.catalog.replacement(frame.entity);
-                Some((*kind, &text.expect("replacement").as_bytes()[range.clone()]))
-            }
-            _ => None,
+        // Replacement pieces are nonempty and entered inside content.
+        // A frame cannot close an element outside its own replacement.
+        let (Some(Ready::Stream), Source::Stream(coordinator)) = (&self.ready, &self.source) else {
+            return false;
         };
         self.pending.is_none()
-            && token.is_some_and(|(kind, raw)| self.parser.is_non_event(kind, raw))
+            && coordinator
+                .current()
+                .is_some_and(|(kind, bytes, _)| self.parser.is_non_event(kind, bytes))
     }
 
     /// Releases the lent token's source storage.
@@ -614,7 +616,7 @@ impl<'input> ContentControllerCore<'input> {
                 self.scratch.clear();
                 self.scratch.push_str(reference.raw());
                 coordinator.release_general();
-                self.enter(origin, None)?;
+                self.enter(origin, Reference::Scratch(None))?;
                 step(text.consumed, ContentOutcome::Progress)
             }
             TextOutcome::NeedInput => step(text.consumed, ContentOutcome::NeedPhysicalInput),
@@ -633,19 +635,33 @@ impl<'input> ContentControllerCore<'input> {
         frame: EntityFrame,
     ) -> Result<Option<(TokenKind, Range<usize>)>, Error> {
         let at = frame.cursor;
-        let next = self.replay.last_mut().expect("replayed entity");
         let pieces = self.pieces[frame.entity.0]
             .as_deref()
             .expect("scanned entity");
-        let Some(&Piece { end, kind }) = pieces.get(*next) else {
+        debug_assert_eq!(at, frame.units.checked_sub(1).map_or(0, |i| pieces[i].end));
+        let Some(&Piece { end, kind }) = pieces.get(frame.units) else {
             return self.finish_general().map(|()| None);
         };
-        *next += 1;
         let reference = frame.physical_reference.start;
         self.work.charge(end - at, reference)?;
         match kind {
             PieceKind::Token(kind) => Ok(Some((kind, at..end))),
-            PieceKind::Reference(known) => self.enter_general(at..end, known).map(|()| None),
+            PieceKind::Reference(known) => {
+                let origin = FragmentOrigin::Replacement {
+                    declaration: frame.entity,
+                    invocation: frame.invocation,
+                    local: ByteSpan::new(at..end).expect("reference range"),
+                    physical_reference: frame.physical_reference,
+                };
+                // A resolved entity needs its name only for its reference node.
+                self.scratch.clear();
+                if known.is_none() || self.markers {
+                    let text = self.body.catalog.replacement(frame.entity).expect("entity");
+                    self.scratch.push_str(&text[at..end]);
+                }
+                self.enter(origin, Reference::Scratch(known))?;
+                Ok(None)
+            }
             PieceKind::Fail(kind) => Err(Error::new(kind, reference)),
         }
     }
@@ -662,7 +678,7 @@ impl<'input> ContentControllerCore<'input> {
         if self.pieces.len() <= id.0 {
             self.pieces
                 .try_reserve(id.0 + 1 - self.pieces.len())
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+                .at(offset)?;
             self.pieces.resize(id.0 + 1, None);
         }
         if self.pieces[id.0].is_some() {
@@ -685,7 +701,7 @@ impl<'input> ContentControllerCore<'input> {
                 },
                 Ok(Scanned::Reference(end)) => {
                     let known = match catalog.lookup_general(&text[at + 1..end - 1]) {
-                        EntityLookup::Internal { id, .. } => Some(id),
+                        EntityLookup::Internal(id) => Some(id),
                         _ => None,
                     };
                     Piece {
@@ -698,9 +714,7 @@ impl<'input> ContentControllerCore<'input> {
                     kind: PieceKind::Fail(error.kind),
                 },
             };
-            pieces
-                .try_reserve(1)
-                .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+            pieces.try_reserve(1).at(offset)?;
             pieces.push(piece);
             match piece.kind {
                 PieceKind::Fail(_) => break,
@@ -714,62 +728,35 @@ impl<'input> ContentControllerCore<'input> {
         Ok(())
     }
 
-    /// Enters the reference spelled at `range` of stable input or of the
-    /// innermost replacement text, to the internal entity `known` when it
-    /// was resolved before.
-    fn enter_general(&mut self, range: Range<usize>, known: Option<EntityId>) -> Result<(), Error> {
-        let (text, origin) = match self.body.frames.top() {
-            Some(frame) => (
-                self.body.catalog.replacement(frame.entity).expect("entity"),
-                FragmentOrigin::Replacement {
-                    declaration: frame.entity,
-                    invocation: frame.invocation,
-                    local: ByteSpan::new(range.clone()).expect("reference range"),
-                    physical_reference: frame.physical_reference,
-                },
-            ),
-            None => match self.source {
-                Source::Stable(input, _) => (
-                    input,
-                    FragmentOrigin::input(range.clone()).expect("ordered"),
-                ),
-                Source::Stream(_) => unreachable!("streamed references come from the coordinator"),
-            },
-        };
-        // A resolved entity needs its name only for its reference node.
-        self.scratch.clear();
-        if known.is_none() || self.markers {
-            self.scratch.push_str(&text[range]);
-        }
-        self.enter(origin, known)
-    }
-
-    /// Enters the reference in `scratch`, spelled at `origin`, to the
-    /// internal entity `known` when it was resolved before.
-    fn enter(&mut self, origin: FragmentOrigin, known: Option<EntityId>) -> Result<(), Error> {
+    /// Enters the reference at `origin`, reusing a known internal entity.
+    fn enter(&mut self, origin: FragmentOrigin, reference: Reference<'_>) -> Result<(), Error> {
         let left = self.share_expansion();
+        let (raw, known) = match reference {
+            Reference::Input(raw) => (Some(raw), None),
+            Reference::Scratch(known) => (None, known),
+        };
         self.record_reference(known);
         let fail = |kind| Error::new(kind, origin.error_offset());
         if !self.parser.in_content() {
             return Err(fail(ErrorKind::TextOutsideRoot));
         }
-        let name = self.scratch.get(1..self.scratch.len().saturating_sub(1));
+        let raw = raw.unwrap_or(&self.scratch);
+        let name = raw.get(1..raw.len().saturating_sub(1));
         let name = name.unwrap_or_default();
-        let marker = match self.markers {
-            true => Some(owned_name(
-                name,
-                self.parser.owned_budget(),
-                origin.error_offset(),
-            )?),
-            false => None,
+        let marker = if self.markers {
+            let at = origin.error_offset();
+            self.parser.owned_budget().charge_owned(name.len(), at)?;
+            Some(crate::fallible::copied(name).at(at)?)
+        } else {
+            None
         };
         let catalog = &mut self.body.catalog;
         let lookup = match known {
-            Some(id) => Ok(catalog.entity_lookup(id)),
+            Some(id) => Ok(EntityLookup::Internal(id)),
             None => catalog.resolve_general(name),
         };
         let resolved = match lookup.map_err(|error| fail(error.kind))? {
-            EntityLookup::Internal { id, replacement } => Some((id, replacement.len())),
+            EntityLookup::Internal(id) => Some(id),
             // libxml2 drops a reference that unread markup could declare,
             // and one to an external entity that it cannot load.
             EntityLookup::UnreadEntity => {
@@ -797,7 +784,7 @@ impl<'input> ContentControllerCore<'input> {
                 None
             }
         };
-        let Some((id, len)) = resolved else {
+        let Some(id) = resolved else {
             // The skipped reference is consumed from its replacement frame too.
             if let Some(local) = origin.replacement_range() {
                 self.body.frames.advance(local.len())?;
@@ -820,14 +807,10 @@ impl<'input> ContentControllerCore<'input> {
             .replacement_range()
             .unwrap_or_else(|| origin.physical_context());
         let depth = Some(self.parser.element_depth());
-        let entered = self.body.frames.enter(id, len, reference, depth);
+        let entered = self.body.frames.enter(id, reference, depth);
         self.sync_frame_work(before);
         entered?;
         self.scan_pieces(id)?;
-        self.replay
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
-        self.replay.push(0);
         if let Some(name) = marker {
             self.open
                 .try_reserve(1)
@@ -842,7 +825,6 @@ impl<'input> ContentControllerCore<'input> {
     /// its parent resumes after the reference.
     fn finish_general(&mut self) -> Result<(), Error> {
         self.body.frames.finish(self.parser.element_depth())?;
-        self.replay.pop();
         if self.recording.is_some() && self.body.frames.stack().is_empty() {
             self.conclude();
         }
@@ -1001,6 +983,7 @@ impl<'input> ContentControllerCore<'input> {
         })
     }
 
+    #[inline(always)]
     fn lend_replacement(
         &mut self,
         kind: TokenKind,
@@ -1013,7 +996,7 @@ impl<'input> ContentControllerCore<'input> {
             &mut self.parser,
             &mut self.body.catalog,
             (kind, &self.scratch, range.start, origin),
-            &mut |value, offset, budget| budget.copy(value, offset),
+            CopyInput,
         );
         self.work
             .spend(self.body.catalog.usage().work - catalog_before);
@@ -1060,7 +1043,7 @@ impl<'input> ContentControllerCore<'input> {
                     &mut self.parser,
                     &mut self.body.catalog,
                     (kind, raw, span),
-                    &mut |value, offset, budget| budget.copy(value, offset),
+                    CopyInput,
                 );
                 (event, origin, catalog_before)
             }
@@ -1197,7 +1180,7 @@ fn publish_physical<'source, 'raw, const WINDOW: bool>(
     parser: &mut ParserState<'source>,
     catalog: &mut DtdCatalog,
     (kind, raw, span): (TokenKind, &'raw str, &TokenSpan),
-    retain: &mut impl FnMut(&'raw str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
+    retain: impl Retain<'raw, 'source>,
 ) -> Result<Option<Event<'raw>>, Error>
 where
     'source: 'raw,
@@ -1257,38 +1240,37 @@ pub(crate) fn publish_replacement<'source, 'raw>(
     parser: &mut ParserState<'source>,
     catalog: &mut DtdCatalog,
     (kind, raw, offset, origin): (TokenKind, &'raw str, usize, FragmentOrigin),
-    retain: &mut impl FnMut(&'raw str, usize, &mut Budget) -> Result<Cow<'source, str>, Error>,
+    retain: impl Retain<'raw, 'source>,
 ) -> Result<Option<Event<'raw>>, Error>
 where
     'source: 'raw,
 {
+    let reference = origin.error_offset();
+    parser.check_token_limit(raw.len(), reference)?;
+    // Unchanged character data cannot update the catalog or issue a
+    // diagnostic. Charge its event directly at the reference.
+    if kind == TokenKind::Text
+        && parser.in_content()
+        && !raw.is_empty()
+        && crate::parser::text_changes(raw.as_bytes()) == Ok(false)
+    {
+        return parser.read_plain(&PlainToken::Text(raw, false), reference, retain);
+    }
     parser.set_replacement(true);
     let recorded = parser.errors().len();
-    let result = parser
-        .check_token_limit(raw.len(), offset)
-        .and_then(|()| match kind {
-            TokenKind::Start if !catalog.plain_tag(raw) => {
-                let declarations = (&mut *catalog, LiteralSource::Replacement);
-                parser.process_dtd_start(raw, offset, declarations, retain)
-            }
-            _ => parser.process_token(kind, raw, offset..offset + raw.len(), retain),
-        });
+    let result = match kind {
+        TokenKind::Start if !catalog.plain_tag(raw) => {
+            let declarations = (&mut *catalog, LiteralSource::Replacement);
+            parser.process_dtd_start(raw, offset, declarations, retain)
+        }
+        _ => parser.process_token(kind, raw, offset..offset + raw.len(), retain),
+    };
     parser.set_replacement(false);
     note_catalogs(parser, catalog, kind);
     note_content(parser, catalog, &result);
-    let at = |error: Error| Error::new(error.kind, origin.error_offset());
+    let at = |error: Error| Error::new(error.kind, reference);
     (parser.owned_budget()).remap(recorded, at);
     result.map_err(at)
-}
-
-/// A budgeted copy of an entity name for its `EntityStart` marker.
-fn owned_name(name: &str, budget: &mut Budget, offset: usize) -> Result<String, Error> {
-    budget.charge_owned(name.len(), offset)?;
-    let mut copy = String::new();
-    copy.try_reserve_exact(name.len())
-        .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
-    copy.push_str(name);
-    Ok(copy)
 }
 
 /// Account for scanning and processing, as in the incremental path.

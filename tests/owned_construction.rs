@@ -1171,6 +1171,71 @@ fn looser_construction_ceilings_never_create_scratch_overflow_failures() {
 }
 
 #[test]
+fn duplicate_probes_charge_only_the_operands_compared() {
+    let plain = exact("lang", None, None);
+    let xml = exact("lang", Some(XML), Some("xml"));
+    for (first, second, cost) in [
+        (plain, exact("id", None, None), 1 + 4 + 2),
+        (plain, xml, 1),
+        (xml, plain, 1),
+        (
+            xml,
+            exact("lang", Some("urn:q"), Some("q")),
+            1 + XML.len() + 5,
+        ),
+        (
+            xml,
+            exact("id", Some(XML), Some("xml")),
+            1 + 2 * XML.len() + 4 + 2,
+        ),
+    ] {
+        let items = [attribute(first, ""), attribute(second, "")];
+        let create = |limit| {
+            OwnedDocument::create(
+                ElementSpec {
+                    items: &items,
+                    ..empty("r")
+                },
+                EditLimits::default().max_namespace_work(limit),
+            )
+        };
+        assert_error(
+            create(cost - 1),
+            EditErrorKind::LimitExceeded(EditLimit::NamespaceWork),
+            None,
+        );
+        create(cost).unwrap();
+    }
+
+    // Each local name costs two bytes. The collision is visible only
+    // after paying the probe and comparing both operands.
+    let items = [attribute(exact("é", None, None), ""); 2];
+    let duplicate = |limit| {
+        OwnedDocument::create(
+            ElementSpec {
+                items: &items,
+                ..empty("r")
+            },
+            EditLimits::default().max_namespace_work(limit),
+        )
+    };
+    assert_error(
+        duplicate(4),
+        EditErrorKind::LimitExceeded(EditLimit::NamespaceWork),
+        None,
+    );
+    assert_error(
+        duplicate(5),
+        EditErrorKind::DuplicateAttribute,
+        Some(EditLocation::AttributeItem {
+            index: 1,
+            component: None,
+            byte_offset: None,
+        }),
+    );
+}
+
+#[test]
 fn namespace_work_charges_both_probes_for_a_local_miss() {
     let explicit = [namespace(Some("p"), "urn:p")];
     let generated = [attribute(exact("a", Some("urn:q"), Some("q")), "v")];
@@ -1768,4 +1833,33 @@ fn add_content_extends_values_and_element_text() {
     let text = editor.document().root_element().last_child().unwrap().id();
     let exceeded = EditErrorKind::LimitExceeded(EditLimit::ValueBytes);
     assert_eq!(kind(editor.add_content(text, "z")), Err(exceeded));
+}
+
+#[test]
+fn length_preflight_covers_later_values_before_validating_earlier_names() {
+    let items = [
+        namespace(Some("p"), "urn:p"),
+        attribute(exact("a", None, None), "é"),
+    ];
+    let spec = ElementSpec {
+        name: automatic("!", None),
+        items: &items,
+    };
+    assert_error(
+        OwnedDocument::create(spec, EditLimits::default().max_value_bytes(1)),
+        EditErrorKind::LimitExceeded(EditLimit::ValueBytes),
+        Some(EditLocation::AttributeItem {
+            index: 1,
+            component: Some(EditComponent::Value),
+            byte_offset: Some(1),
+        }),
+    );
+    assert_error(
+        OwnedDocument::create(spec, EditLimits::default().max_value_bytes(2)),
+        EditErrorKind::InvalidName,
+        Some(EditLocation::ElementName {
+            component: EditComponent::LocalName,
+            byte_offset: Some(0),
+        }),
+    );
 }

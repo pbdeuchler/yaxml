@@ -340,8 +340,7 @@ impl<'input> ContentControllerCore<'input> {
         self.parser
             .owned_budget()
             .charge_owned(entry.owned, offset)?;
-        let event = duplicate(&entry.event, &mut 0)
-            .map_err(|_| Error::new(ErrorKind::Allocation, offset))?;
+        let event = duplicate(&entry.event, &mut 0).at(offset)?;
         self.origin = origin;
         Ok(Some(event))
     }

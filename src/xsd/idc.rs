@@ -243,7 +243,6 @@ impl Engine {
         scopes: &mut [Scope<Id>],
         report: &mut dyn FnMut(Id, Code, String),
     ) -> Result<(), TryReserveError> {
-        let mut remove = Vec::new();
         for i in (0..self.states.len()).rev() {
             let state = &mut self.states[i];
             state.stream.pop();
@@ -351,11 +350,8 @@ impl Engine {
             }
             let state = &self.states[i];
             if state.history.is_empty() && state.depth == depth {
-                remove.push(i);
+                self.states.remove(i);
             }
-        }
-        for i in remove {
-            self.states.remove(i);
         }
         Ok(())
     }

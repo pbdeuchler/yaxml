@@ -15,7 +15,8 @@ use super::automaton;
 use super::components::*;
 use super::model::{AllGroup, Budget, Graph, Kind as NodeKind, Leaf, Model, Node, TooComplex};
 use super::parse::{
-    AttrItem, Compositor, Drafts, GlobalKind, Loc, Particle, RawFacet, Ref, Shape, Term,
+    AttrDraft, AttrItem, Compositor, Drafts, ElemDraft, GlobalKind, Loc, Particle, RawFacet, Ref,
+    Shape, Term,
 };
 use super::simple::{self, Scope};
 use super::{Code, Compiled, Error, Limits, Notes, Schema};
@@ -287,8 +288,8 @@ struct Fix {
     wildcards: Vec<Wildcard>,
     refers: Vec<Option<IdcId>>,
     notations: HashSet<QName>,
-    /// Each derivation step's own facets and whether they are fixed.
-    own_facets: HashMap<TypeId, Vec<(&'static str, bool)>>,
+    /// Effective fixed facets, inherited once per restriction step.
+    fixed_facets: HashMap<TypeId, Vec<&'static str>>,
     /// Effective content particles of complex types with element content
     /// (libxml2's `subtypes`).
     particles: HashMap<TypeId, Particle>,
@@ -354,7 +355,7 @@ pub(crate) fn build(drafts: Drafts, limits: &Limits) -> Result<Schema, Error> {
             items: HashMap::new(),
             members: HashMap::new(),
             notations: HashSet::new(),
-            own_facets: HashMap::new(),
+            fixed_facets: HashMap::new(),
             particles: HashMap::new(),
             model: Budget {
                 work: limits.max_model_work,
@@ -622,21 +623,14 @@ impl Fix {
 
     fn resolve(&mut self) {
         for e in 0..self.d.elements.len() {
-            let draft = self.d.elements[e].clone();
-            if let Some(Ref::Named(name)) = draft.ty {
-                match self.lookup(GlobalKind::Type, name) {
-                    Some(ty) => self.elem_types[e] = ty,
-                    None => self.unresolved(draft.loc, "type", name, "type definition"),
-                }
-            } else if let Some(Ref::Id(ty)) = draft.ty {
+            let ElemDraft { ty, head, loc, .. } = self.d.elements[e];
+            if let Some(ty) = ty.and_then(|r| self.resolve_ref(r, loc, "type", false)) {
                 self.elem_types[e] = ty;
             }
-            if let Some(head) = draft.head {
+            if let Some(head) = head {
                 match self.lookup(GlobalKind::Element, head) {
                     Some(id) => self.elem_heads[e] = Some(id),
-                    None => {
-                        self.unresolved(draft.loc, "substitutionGroup", head, "element declaration")
-                    }
+                    None => self.unresolved(loc, "substitutionGroup", head, "element declaration"),
                 }
             }
         }
@@ -644,29 +638,15 @@ impl Fix {
             self.resolve_type(index);
         }
         for a in 0..self.d.attributes.len() {
-            let draft = self.d.attributes[a].clone();
-            match draft.ty {
-                Some(Ref::Named(name)) => match self.lookup(GlobalKind::Type, name) {
-                    Some(ty) if self.is_simple(ty) => self.attr_types[a] = ty,
-                    _ => self.unresolved(draft.loc, "type", name, "simple type definition"),
-                },
-                Some(Ref::Id(ty)) => self.attr_types[a] = ty,
-                None => {}
+            let AttrDraft { ty, loc, .. } = self.d.attributes[a];
+            if let Some(ty) = ty.and_then(|r| self.resolve_ref(r, loc, "type", true)) {
+                self.attr_types[a] = ty;
             }
         }
-        let Ok(mut items) = collected(
-            self.d
-                .types
-                .iter_mut()
-                .map(|t| std::mem::take(&mut t.attrs)),
-        ) else {
-            return self.d.refuse();
-        };
-        for list in &mut items {
-            self.resolve_attr_items(list);
-        }
-        for (draft, list) in self.d.types.iter_mut().zip(items) {
-            draft.attrs = list;
+        for t in 0..self.d.types.len() {
+            let mut list = std::mem::take(&mut self.d.types[t].attrs);
+            self.resolve_attr_items(&mut list);
+            self.d.types[t].attrs = list;
         }
         for g in 0..self.d.attr_groups.len() {
             let mut list = std::mem::take(&mut self.d.attr_groups[g].attrs);
@@ -696,7 +676,7 @@ impl Fix {
             }
         }
         for i in 0..self.d.idcs.len() {
-            let draft = self.d.idcs[i].clone();
+            let draft = &self.d.idcs[i];
             let Some(refer) = draft.refer else { continue };
             match self.lookup(GlobalKind::Idc, refer) {
                 None => {
@@ -1204,26 +1184,23 @@ impl Fix {
         }
     }
 
-    fn scope_for(&self, loc: Loc) -> Vec<(String, String)> {
-        self.d
-            .scope(loc)
-            .into_iter()
-            .map(|(p, u)| (p.to_owned(), u.to_owned()))
-            .collect()
-    }
-
     /// Validates `lexical` against `ty` with the namespaces in scope at `loc`.
     fn value(&self, ty: TypeId, lexical: &str, loc: Loc) -> Result<Typed, simple::Failure> {
-        let scope = self.scope_for(loc);
-        let load = || {
-            scope
-                .iter()
-                .map(|(p, u)| (p.as_str(), u.as_str()))
-                .collect()
+        // A list or union can resolve many QNames at this same declaration.
+        let bindings = std::cell::LazyCell::new(|| {
+            crate::xpath::tree::namespaces(&*self.d.docs[loc.doc].1, loc.node)
+        });
+        let scope = Scope {
+            source: simple::Source::Schema(&|prefix| {
+                bindings
+                    .iter()
+                    .find(|&&(p, _)| p == prefix)
+                    .map(|&(_, uri)| uri)
+            }),
+            names: &self.d.names,
+            notations: &self.notations,
         };
-        let no_entities = |_: &str| false;
-        let cx = Scope::new(&load, &self.d.names, &self.notations, &no_entities);
-        simple::validate(&self.types, &self.d.names, ty, lexical, &cx)
+        simple::validate(&self.types, ty, lexical, &scope)
     }
 
     /// `xmlSchemaFixupSimpleTypeStageOne` and `StageTwo`.
@@ -1238,8 +1215,7 @@ impl Fix {
             return;
         };
         let errors = self.d.diagnostics.len();
-        let base_def = self.types[base].clone();
-        let name = self.type_name(id);
+        let base_def = &self.types[base];
         let loc = draft.loc;
         let any_simple = builtin(Type::AnySimpleType);
         // Variety and st-props-correct.
@@ -1256,7 +1232,7 @@ impl Fix {
                 for &member in self.members.get(&id).into_iter().flatten() {
                     match self.variety_of(member) {
                         Some(Variety::Union(inner)) if !is_builtin(member) => {
-                            flat.extend(inner.clone())
+                            flat.extend_from_slice(inner)
                         }
                         _ => flat.push(member),
                     }
@@ -1302,7 +1278,6 @@ impl Fix {
             _ => Type::AnySimpleType,
         };
         // cos-st-restricts.
-        let facet_kinds: Vec<&str> = draft.facets.iter().map(|f| f.kind).collect();
         let restricting = matches!(draft.shape, Shape::Restriction | Shape::Complex { .. });
         match &variety {
             Variety::Atomic => {
@@ -1361,7 +1336,6 @@ impl Fix {
                 }
             }
             Variety::Union(members) => {
-                let members = members.clone();
                 if let Some(&bad) = members.iter().find(|&&m| {
                     !matches!(self.variety_of(m), Some(Variety::Atomic | Variety::List(_)))
                 }) {
@@ -1393,9 +1367,21 @@ impl Fix {
                 }
             }
         }
-        let _ = facet_kinds;
         // Facet values (xmlSchemaCheckFacetValues) and derivation.
-        let mut own: Vec<(Facet, bool, Loc)> = Vec::new();
+        let mut own = Vec::new();
+        let count = draft
+            .facets
+            .iter()
+            .filter(|f| !matches!(f.kind, "pattern" | "enumeration"))
+            .count();
+        if own.try_reserve_exact(count).is_err() {
+            return self.d.refuse();
+        }
+        let inherited = self.fixed_facets.get(&base).map_or(&[][..], Vec::as_slice);
+        let Ok(mut fixed) = crate::fallible::cloned(inherited) else {
+            return self.d.refuse();
+        };
+        let inherited = fixed.len();
         let mut patterns = Vec::new();
         let mut enumeration: Option<Vec<Typed>> = None;
         for facet in &draft.facets {
@@ -1404,19 +1390,26 @@ impl Fix {
                 Some(FacetValue::Enumeration(value)) => {
                     enumeration.get_or_insert_with(Vec::new).push(value)
                 }
-                Some(FacetValue::Other(value)) => own.push((value, facet.fixed, facet.loc)),
+                Some(FacetValue::Other(value)) => {
+                    if facet.fixed
+                        && !fixed.contains(&value.name())
+                        && fixed.try_push(value.name()).is_err()
+                    {
+                        return self.d.refuse();
+                    }
+                    own.push(value);
+                }
                 None => {}
             }
         }
         if self.d.diagnostics.len() != errors {
             return;
         }
-        let base_facets = base_def
+        let base_facets = self.types[base]
             .simple()
-            .map(|s| s.facets.clone())
+            .map(|s| s.facets.as_slice())
             .unwrap_or_default();
-        let base_fixed = self.fixed_facets(base);
-        let facets = self.derive_facets(&own, &base_facets, &base_fixed, loc);
+        let facets = Self::derive_facets(&mut self.d, own, base_facets, &fixed[..inherited], loc);
         let whitespace = match &variety {
             Variety::List(_) => WhiteSpace::Collapse,
             Variety::Union(_) => WhiteSpace::Preserve,
@@ -1432,7 +1425,6 @@ impl Fix {
                     _ => WhiteSpace::Collapse,
                 }),
         };
-        let _ = name;
         self.types[id] = TypeDef {
             name: draft.name,
             base,
@@ -1450,13 +1442,12 @@ impl Fix {
             }),
             loc: Some(draft.loc),
         };
-        if self.own_facets.try_reserve(1).is_err() {
-            return self.d.refuse();
+        if !fixed.is_empty() {
+            if self.fixed_facets.try_reserve(1).is_err() {
+                return self.d.refuse();
+            }
+            self.fixed_facets.insert(id, fixed);
         }
-        self.own_facets.insert(
-            id,
-            own.iter().map(|(f, fixed, _)| (f.name(), *fixed)).collect(),
-        );
     }
 
     fn union_has_non_atomic(&self, ty: TypeId) -> bool {
@@ -1478,13 +1469,15 @@ enum FacetValue {
 fn compare_facets(a: &Facet, b: &Facet) -> Comparison {
     use Facet::*;
     let count = Facet::count;
-    let value = |f: &Facet| match f {
-        MinInclusive(v) | MaxInclusive(v) | MinExclusive(v) | MaxExclusive(v) => Some(v.clone()),
-        _ => None,
-    };
+    fn value(f: &Facet) -> Option<&crate::schema_types::Value> {
+        match f {
+            MinInclusive(v) | MaxInclusive(v) | MinExclusive(v) | MaxExclusive(v) => Some(v),
+            _ => None,
+        }
+    }
     match (count(a), count(b), value(a), value(b)) {
         (Some(x), Some(y), _, _) => x.cmp(&y).into(),
-        (_, _, Some(x), Some(y)) => x.compare(&y),
+        (_, _, Some(x), Some(y)) => x.compare(y),
         _ => Comparison::Incomparable,
     }
 }
@@ -1559,37 +1552,18 @@ impl Fix {
         }
     }
 
-    fn fixed_facets(&self, ty: TypeId) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        let mut t = ty;
-        while !is_builtin(t) {
-            if let Some(own) = self.own_facets.get(&t) {
-                out.extend(
-                    own.iter()
-                        .filter(|(_, fixed)| *fixed)
-                        .map(|(name, _)| *name),
-                );
-            }
-            t = self.types[t].base;
-        }
-        out
-    }
-
     /// `xmlSchemaDeriveAndValidateFacets`: checks this step's facets
     /// against each other and the base's, and returns the effective set.
     fn derive_facets(
-        &mut self,
-        own: &[(Facet, bool, Loc)],
+        drafts: &mut Drafts,
+        own: Vec<Facet>,
         base: &[Facet],
         base_fixed: &[&'static str],
         loc: Loc,
     ) -> Vec<Facet> {
-        let find = |set: &[Facet], name: &str| set.iter().find(|f| f.name() == name).cloned();
-        let own_set: Vec<Facet> = own.iter().map(|(f, ..)| f.clone()).collect();
-        let mine = |name: &str| find(&own_set, name);
-        let theirs = |name: &str| find(base, name);
-        let mut errors: Vec<String> = Vec::new();
-        let mut err = |msg: String| errors.push(msg);
+        let mine = |name: &str| own.iter().find(|f| f.name() == name);
+        let theirs = |name: &str| base.iter().find(|f| f.name() == name);
+        let mut err = |msg| drafts.report(Some(loc), Code::InvalidFacetValue, msg);
         if mine("length").is_some() && (mine("minLength").is_some() || mine("maxLength").is_some())
         {
             err("It is an error for both 'length' and either of 'minLength' or 'maxLength' to be specified on the same type definition".into());
@@ -1604,81 +1578,41 @@ impl Fix {
                 ));
             }
         }
-        // (facet, other, other-from-base, failing comparisons)
+        // Indeterminate passes only exclusion tests. Incomparable always fails.
+        enum Constraint {
+            Require(Comparison),
+            Reject(Comparison),
+        }
         use Comparison::*;
-        let rules: &[(&str, &str, bool, &[Comparison])] = &[
-            ("length", "length", true, &[Less, Greater, Indeterminate]),
-            ("minLength", "minLength", true, &[Less]),
-            ("maxLength", "maxLength", true, &[Greater]),
-            ("maxInclusive", "minInclusive", false, &[Less]),
-            ("maxInclusive", "maxInclusive", true, &[Greater]),
-            (
-                "maxInclusive",
-                "maxExclusive",
-                true,
-                &[Equal, Greater, Indeterminate],
-            ),
-            ("maxInclusive", "minInclusive", true, &[Less]),
-            (
-                "maxInclusive",
-                "minExclusive",
-                true,
-                &[Less, Equal, Indeterminate],
-            ),
-            ("maxExclusive", "minExclusive", false, &[Less]),
-            ("maxExclusive", "maxExclusive", true, &[Greater]),
-            ("maxExclusive", "maxInclusive", true, &[Greater]),
-            (
-                "maxExclusive",
-                "minInclusive",
-                true,
-                &[Less, Equal, Indeterminate],
-            ),
-            (
-                "maxExclusive",
-                "minExclusive",
-                true,
-                &[Less, Equal, Indeterminate],
-            ),
-            (
-                "minExclusive",
-                "maxInclusive",
-                false,
-                &[Equal, Greater, Indeterminate],
-            ),
-            ("minExclusive", "minExclusive", true, &[Less]),
-            ("minExclusive", "maxInclusive", true, &[Greater]),
-            ("minExclusive", "minInclusive", true, &[Less]),
-            (
-                "minExclusive",
-                "maxExclusive",
-                true,
-                &[Equal, Greater, Indeterminate],
-            ),
-            (
-                "minInclusive",
-                "maxExclusive",
-                false,
-                &[Equal, Greater, Indeterminate],
-            ),
-            ("minInclusive", "minInclusive", true, &[Less]),
-            ("minInclusive", "maxInclusive", true, &[Greater]),
-            (
-                "minInclusive",
-                "minExclusive",
-                true,
-                &[Less, Equal, Indeterminate],
-            ),
-            (
-                "minInclusive",
-                "maxExclusive",
-                true,
-                &[Equal, Greater, Indeterminate],
-            ),
-            ("totalDigits", "totalDigits", true, &[Greater]),
-            ("fractionDigits", "fractionDigits", true, &[Greater]),
+        use Constraint::*;
+        const RULES: &[(&str, &str, bool, Constraint)] = &[
+            ("length", "length", true, Require(Equal)),
+            ("minLength", "minLength", true, Reject(Less)),
+            ("maxLength", "maxLength", true, Reject(Greater)),
+            ("maxInclusive", "minInclusive", false, Reject(Less)),
+            ("maxInclusive", "maxInclusive", true, Reject(Greater)),
+            ("maxInclusive", "maxExclusive", true, Require(Less)),
+            ("maxInclusive", "minInclusive", true, Reject(Less)),
+            ("maxInclusive", "minExclusive", true, Require(Greater)),
+            ("maxExclusive", "minExclusive", false, Reject(Less)),
+            ("maxExclusive", "maxExclusive", true, Reject(Greater)),
+            ("maxExclusive", "maxInclusive", true, Reject(Greater)),
+            ("maxExclusive", "minInclusive", true, Require(Greater)),
+            ("maxExclusive", "minExclusive", true, Require(Greater)),
+            ("minExclusive", "maxInclusive", false, Require(Less)),
+            ("minExclusive", "minExclusive", true, Reject(Less)),
+            ("minExclusive", "maxInclusive", true, Reject(Greater)),
+            ("minExclusive", "minInclusive", true, Reject(Less)),
+            ("minExclusive", "maxExclusive", true, Require(Less)),
+            ("minInclusive", "maxExclusive", false, Require(Less)),
+            ("minInclusive", "minInclusive", true, Reject(Less)),
+            ("minInclusive", "maxInclusive", true, Reject(Greater)),
+            ("minInclusive", "minExclusive", true, Require(Greater)),
+            ("minInclusive", "maxExclusive", true, Require(Less)),
+            ("totalDigits", "totalDigits", true, Reject(Greater)),
+            ("fractionDigits", "fractionDigits", true, Reject(Greater)),
         ];
-        for &(name, other, from_base, failing) in rules {
+        for &(name, other, from_base, ref rule) in RULES {
             let (Some(facet), Some(against)) = (
                 mine(name),
                 if from_base {
@@ -1689,8 +1623,12 @@ impl Fix {
             ) else {
                 continue;
             };
-            let result = compare_facets(&facet, &against);
-            if result == Incomparable || failing.contains(&result) {
+            let result = compare_facets(facet, against);
+            let invalid = match rule {
+                Require(c) => result != *c,
+                Reject(c) => result == *c,
+            };
+            if result == Incomparable || invalid {
                 let whose = if from_base { " of the base type" } else { "" };
                 err(format!(
                     "'{name}' is not a valid restriction of '{other}'{whose}"
@@ -1704,7 +1642,7 @@ impl Fix {
         if let Some(length) = length {
             for (other, failing) in [("minLength", Less), ("maxLength", Greater)] {
                 if let Some(against) = mine(other).or_else(|| theirs(other))
-                    && compare_facets(&length, &against) == failing
+                    && compare_facets(length, against) == failing
                 {
                     err(format!("'length' is not a valid restriction of '{other}'"));
                 }
@@ -1713,7 +1651,7 @@ impl Fix {
         if let (Some(fraction), Some(total)) = (
             mine("fractionDigits").or_else(|| theirs("fractionDigits")),
             mine("totalDigits").or_else(|| theirs("totalDigits")),
-        ) && compare_facets(&fraction, &total) == Greater
+        ) && compare_facets(fraction, total) == Greater
         {
             err("'fractionDigits' has to be less than or equal to 'totalDigits'".into());
         }
@@ -1725,17 +1663,14 @@ impl Fix {
                 WhiteSpace::Replace => 1,
                 WhiteSpace::Collapse => 2,
             };
-            if rank(ws) < rank(bws) {
+            if rank(*ws) < rank(*bws) {
                 err("The 'whitespace' value has to be equal to or stronger than the 'whitespace' value of the base type".into());
             }
             if ws != bws && base_fixed.contains(&"whiteSpace") {
                 err("The base type's facet is 'fixed', thus the value must not differ".into());
             }
         }
-        for message in errors {
-            self.report(loc, Code::InvalidFacetValue, message);
-        }
-        let mut effective = own_set;
+        let mut effective = own;
         for facet in base {
             if !effective.iter().any(|f| f.name() == facet.name()) {
                 effective.push(facet.clone());

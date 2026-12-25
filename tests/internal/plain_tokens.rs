@@ -101,7 +101,7 @@ fn parse(input: &[u8], flags: u32, limits: Limits, plain: bool) -> Vec<String> {
     outcomes
 }
 
-const DOCUMENTS: [(&str, &str); 15] = [
+const DOCUMENTS: [(&str, &str); 18] = [
     (
         "nothing declared",
         "<!DOCTYPE r><r a='1' b=\"2\">x<s/>y<t c='>'>z</t ></r>\n",
@@ -112,12 +112,18 @@ const DOCUMENTS: [(&str, &str); 15] = [
     ),
     (
         "character references",
-        "<!DOCTYPE r><r a='&lt;&#65;' b='c\td'>&amp;x&#66;<s a='&quot;'/>y</r>",
+        "<!DOCTYPE r><r a='&lt;&#65;' b='c\td'>&amp;x&#66;<s a='&quot;'/>y&amp;z<t/>y&#66;</r>",
     ),
     (
         "entities",
         "<!DOCTYPE r [<!ENTITY e 'v<i>w</i>'><!ENTITY f 'g'>]><r a='&f;'>a&e;b&e;<s>c&e;</s></r>",
     ),
+    (
+        "empty and external entities",
+        "<!DOCTYPE r [<!ENTITY e ''><!ENTITY ext SYSTEM 'x'>]><r>é&e; &ext;z</r>",
+    ),
+    ("undeclared entity", "<!DOCTYPE r><r>x&missing;y</r>"),
+    ("invalid reference", "<!DOCTYPE r><r>x&bad!;</r>"),
     (
         "nested markup with inherited namespaces",
         "<!DOCTYPE r [<!ENTITY a '<p:i>t</p:i>'><!ENTITY b '&a;<!--x-->&a;'>]><r xmlns:p='urn:p'>&b;<s/>&b;</r>",

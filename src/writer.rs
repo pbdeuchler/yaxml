@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use crate::dtd::DtdLimits;
 use crate::dtd_controller::DtdController;
 use crate::escape::invalid_char;
-use crate::parser::{ParserState, space};
+use crate::parser::{CopyInput, ParserState, released_attributes, space};
 use crate::tokenizer::TokenKind;
 use crate::{
     DecodeLimits, Doctype, Document, Element, Error, ErrorKind, Event, Limit, Limits, Name,
@@ -251,17 +251,14 @@ impl<W: Write> Writer<W> {
             kind,
             raw,
             self.position..self.position + raw.len(),
-            |raw, offset, budget| budget.copy(raw, offset),
+            CopyInput,
         )?;
         if let Some(token) = &mut parsed {
             self.state.lend_event(token);
         }
         let result = check_event(event, parsed.as_ref(), self.position);
-        if let Some(Event::Start(element) | Event::Empty(element)) = parsed
-            && let crate::Attributes::Owned(list) = element.attributes
-        {
-            let storage = crate::parser::emptied(list);
-            self.state.recycle_attributes(storage);
+        if let Some(list) = parsed.and_then(released_attributes) {
+            self.state.recycle_attributes(list);
         }
         // An event that does not reparse as given fails with the namespace
         // error that explains it (a declaration the parser drops), if any.

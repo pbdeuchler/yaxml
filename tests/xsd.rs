@@ -353,6 +353,24 @@ const CASES: &[Case] = &[
         "S 1717",
     ),
     (
+        "indeterminate date order passes inclusive bounds",
+        "<xs:simpleType name='t'><xs:restriction base='xs:date'><xs:minInclusive value='2000-01-01'/><xs:maxInclusive value='2000-01-01Z'/></xs:restriction></xs:simpleType><xs:element name='r' type='xs:string'/>",
+        "<r/>",
+        "V",
+    ),
+    (
+        "indeterminate date order fails a strict comparison",
+        "<xs:simpleType name='t'><xs:restriction base='xs:date'><xs:minInclusive value='2000-01-01'/><xs:maxExclusive value='2000-01-01Z'/></xs:restriction></xs:simpleType>",
+        "<r/>",
+        "S 1717",
+    ),
+    (
+        "fixed facet inherited through intermediate type",
+        "<xs:simpleType name='b'><xs:restriction base='xs:int'><xs:maxInclusive value='5' fixed='true'/></xs:restriction></xs:simpleType><xs:simpleType name='m'><xs:restriction base='b'/></xs:simpleType><xs:simpleType name='t'><xs:restriction base='m'><xs:maxInclusive value='4'/></xs:restriction></xs:simpleType>",
+        "<r/>",
+        "S 1717",
+    ),
+    (
         "fixed facet changed",
         "<xs:simpleType name='b'><xs:restriction base='xs:int'><xs:maxInclusive value='5' fixed='true'/></xs:restriction></xs:simpleType><xs:simpleType name='t'><xs:restriction base='b'><xs:maxInclusive value='4'/></xs:restriction></xs:simpleType>",
         "<r/>",

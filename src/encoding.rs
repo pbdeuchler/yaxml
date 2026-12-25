@@ -4,6 +4,7 @@
 //! The parsers decode by themselves; [`Converters`] plug other charsets into a
 //! parse, and [`Transcoded`] hands decoded text to the borrowing parsers.
 
+use crate::fallible::At;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -254,8 +255,7 @@ fn convert(custom: &mut Custom, input: &[u8], last: bool, at: usize) -> Result<(
     let converter = converter.as_deref_mut().expect("converter");
     out.clear();
     *cursor = 0;
-    out.try_reserve(input.len().saturating_mul(3))
-        .map_err(|_| Error::new(ErrorKind::Allocation, at))?;
+    out.try_reserve(input.len().saturating_mul(3)).at(at)?;
     if !converter.decode(input, out, last) {
         *failed = Some(Error::new(ErrorKind::UnmappedByte, at + out.len()));
     }
@@ -819,9 +819,7 @@ impl Decoder {
                     false => memchr::memmem::find(rest, b"?>").map_or(rest.len(), |end| end + 2),
                 }
                 .min(HEAD_LIMIT - custom.head.len());
-                (custom.head)
-                    .try_reserve(take)
-                    .map_err(|_| Error::new(ErrorKind::Allocation, self.position))?;
+                (custom.head).try_reserve(take).at(self.position)?;
                 custom.head.extend_from_slice(&rest[..take]);
                 (self.position, cursor) = (self.position + take, cursor + take);
                 if custom.head.ends_with(b"?>") || custom.head.len() == HEAD_LIMIT {
@@ -1290,9 +1288,7 @@ pub(crate) fn transcode(
                 let needed = output.len() + bytes.len();
                 if needed > output.capacity() {
                     let target = needed.max((output.capacity() * 2).min(limit));
-                    output
-                        .try_reserve_exact(target - output.len())
-                        .map_err(|_| Error::new(ErrorKind::Allocation, 0))?;
+                    output.try_reserve_exact(target - output.len()).at(0)?;
                 }
                 output.extend_from_slice(bytes);
                 bytes.len()

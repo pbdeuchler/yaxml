@@ -6,6 +6,39 @@ use std::borrow::Cow;
 use std::collections::TryReserveError;
 use std::io;
 
+/// Return a cleared allocation after all its borrows have expired.
+/// The iterator collects in place for identical element layouts.
+#[inline(always)]
+pub(crate) fn emptied<T, U>(mut list: Vec<T>) -> Vec<U> {
+    const {
+        assert!(
+            std::mem::size_of::<T>() == std::mem::size_of::<U>()
+                && std::mem::align_of::<T>() == std::mem::align_of::<U>()
+        );
+    }
+    list.clear();
+    list.into_iter().map(|_| unreachable!("cleared")).collect()
+}
+
+/// Attach the parser's source offset to an allocation failure. Limit and
+/// syntax errors have no such conversion.
+pub(crate) trait At<T> {
+    fn at(self, offset: usize) -> Result<T, crate::Error>;
+}
+
+impl<T> At<T> for Result<T, TryReserveError> {
+    #[inline]
+    fn at(self, offset: usize) -> Result<T, crate::Error> {
+        self.map_err(|_| crate::Error::new(crate::ErrorKind::Allocation, offset))
+    }
+}
+
+impl From<TryReserveError> for crate::EditError {
+    fn from(_: TryReserveError) -> Self {
+        Self::new(crate::EditErrorKind::Allocation, None)
+    }
+}
+
 /// `push` and `push_str` that report a refused allocation.
 pub(crate) trait TryPush<T> {
     fn try_push(&mut self, item: T) -> Result<(), TryReserveError>;

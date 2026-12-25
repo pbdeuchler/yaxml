@@ -52,8 +52,8 @@ const VALUE_BYTES: ErrorKind = limit(Limit::TokenBytes);
 const ALLOCATION: ErrorKind = ErrorKind::Allocation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EntityLookup<'a> {
-    Internal { id: EntityId, replacement: &'a str },
+pub(crate) enum EntityLookup {
+    Internal(EntityId),
     ExternalUnavailable { id: EntityId },
     Unparsed,
     UnreadEntity,
@@ -316,7 +316,7 @@ impl DtdCatalog {
 
     /// Loaded external general entities resolve like internal ones; external
     /// parameter entities are always included by `include_parameter`.
-    fn lookup(&self, parameter: bool, name: &str) -> EntityLookup<'_> {
+    fn lookup(&self, parameter: bool, name: &str) -> EntityLookup {
         let table = if parameter {
             &self.dtd.parameter
         } else {
@@ -329,19 +329,12 @@ impl DtdCatalog {
         }
     }
 
-    /// A general entity's lookup by its id.
-    pub(crate) fn entity_lookup(&self, id: EntityId) -> EntityLookup<'_> {
-        self.classify(false, id)
-    }
-
-    fn classify(&self, parameter: bool, id: EntityId) -> EntityLookup<'_> {
+    fn classify(&self, parameter: bool, id: EntityId) -> EntityLookup {
         match &self.dtd.entities[id.0].body {
-            EntityBody::Internal(replacement) => EntityLookup::Internal { id, replacement },
+            EntityBody::Internal(_) => EntityLookup::Internal(id),
             EntityBody::External(entity) => match (&entity.notation, &entity.text) {
                 (Some(_), _) => EntityLookup::Unparsed,
-                (None, Some(replacement)) if !parameter => {
-                    EntityLookup::Internal { id, replacement }
-                }
+                (None, Some(_)) if !parameter => EntityLookup::Internal(id),
                 (None, _) => EntityLookup::ExternalUnavailable { id },
             },
         }
@@ -349,11 +342,11 @@ impl DtdCatalog {
 
     /// A general entity; predefined names are character references, never
     /// looked up here.
-    pub(crate) fn lookup_general(&self, name: &str) -> EntityLookup<'_> {
+    pub(crate) fn lookup_general(&self, name: &str) -> EntityLookup {
         self.lookup(false, name)
     }
     /// A general entity referenced in content, loading external text first.
-    pub(crate) fn resolve_general(&mut self, name: &str) -> Result<EntityLookup<'_>, DtdError> {
+    pub(crate) fn resolve_general(&mut self, name: &str) -> Result<EntityLookup, DtdError> {
         let id = self.recent_entities.get(name).or_else(|| {
             let id = self.dtd.general.get(name).copied();
             if let Some(id) = id {
@@ -370,7 +363,7 @@ impl DtdCatalog {
             None => Ok(EntityLookup::Undeclared),
         }
     }
-    pub(crate) fn lookup_parameter(&self, name: &str) -> EntityLookup<'_> {
+    pub(crate) fn lookup_parameter(&self, name: &str) -> EntityLookup {
         self.lookup(true, name)
     }
 
@@ -400,8 +393,7 @@ impl DtdCatalog {
     /// Whether a reference to general entity `name` is kept: it is declared
     /// and expandable.
     pub(crate) fn keeps(&self, name: &str) -> bool {
-        predefined(name).is_none()
-            && matches!(self.lookup_general(name), EntityLookup::Internal { .. })
+        predefined(name).is_none() && matches!(self.lookup_general(name), EntityLookup::Internal(_))
     }
 
     /// Whether non-namespace default attributes are added (`DTDATTR`).

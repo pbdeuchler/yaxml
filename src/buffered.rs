@@ -11,6 +11,8 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum Status {
+    Initial,
+    /// The previous event awaits acknowledgment before advancing.
     Active,
     /// Under `RECOVER`, after an error no site repairs: what is open closes
     /// at its offset.
@@ -56,8 +58,6 @@ pub struct BufferedReader<R: BufRead> {
     session: StreamingSession,
     max_input_bytes: usize,
     eof: bool,
-    /// The previously lent event awaits acknowledgment before advancing.
-    pending: bool,
     status: Status,
     /// `RECOVER` or `NOBLANKS`: events are copied out of the session.
     detached: Option<Box<Detached>>,
@@ -100,8 +100,7 @@ impl<R: BufRead> BufferedReader<R> {
             session,
             max_input_bytes: limits.max_input_bytes,
             eof: false,
-            pending: false,
-            status: Status::Active,
+            status: Status::Initial,
             detached: Detached::new(flags),
         })
     }
@@ -136,8 +135,7 @@ impl<R: BufRead> BufferedReader<R> {
     fn restart(&mut self, input: R) -> R {
         self.detached = Detached::new(self.session.flags());
         self.eof = false;
-        self.pending = false;
-        self.status = Status::Active;
+        self.status = Status::Initial;
         std::mem::replace(&mut self.input, input)
     }
 
@@ -189,6 +187,25 @@ impl<R: BufRead> BufferedReader<R> {
         self.read_lent::<false>()
     }
 
+    /// A consumer that finishes with the event here can return its attribute
+    /// storage before the next read. Only the consumer's result escapes.
+    #[cfg(feature = "schemas")]
+    pub(crate) fn with_event<T>(
+        &mut self,
+        consume: impl FnOnce(&Event<'_>, SourceOrigin) -> T,
+    ) -> Result<Option<T>, ReadError> {
+        let Some((event, origin)) = self.read_event()? else {
+            return Ok(None);
+        };
+        let result = consume(&event, origin);
+        if let Some(list) = crate::parser::released_attributes(event)
+            && list.capacity() <= crate::parser::EXPECTED_ATTRIBUTES
+        {
+            self.session.recycle_attributes(list);
+        }
+        Ok(Some(result))
+    }
+
     /// [`Self::read_event`] under `RECOVER` or `NOBLANKS`: each event is
     /// copied out of the session, so that an error met reading it can stop a
     /// recovering parse (which then closes what is open) instead of ending
@@ -227,7 +244,7 @@ impl<R: BufRead> BufferedReader<R> {
                         self.status = Status::Xml(error);
                         ReadError::Xml(error)
                     })?;
-                    (self.status, self.pending) = (Status::Closing(at), false);
+                    self.status = Status::Closing(at);
                 }
                 Err(error) => {
                     if let ReadError::Xml(error) = error {
@@ -277,37 +294,35 @@ impl<R: BufRead> BufferedReader<R> {
     fn read_lent<const RECOVERS: bool>(
         &mut self,
     ) -> Result<Option<(Event<'_>, SourceOrigin)>, ReadError> {
-        match self.status {
+        let pending = match self.status {
             Status::Finished => return Ok(None),
             Status::Xml(error) => return Err(ReadError::Xml(error)),
             Status::Poisoned => {
                 let error = Error::new(ErrorKind::InvalidState, self.position());
                 return Err(ReadError::Xml(error));
             }
-            Status::Active | Status::Closing(_) => {}
-        }
+            Status::Active => true,
+            Status::Initial | Status::Closing(_) => false,
+        };
         // Poison before releasing tokens, mutating semantic state, or calling
         // the source. A caught panic cannot resume uncertain stream progress.
         self.status = Status::Poisoned;
-        match self.prepare::<RECOVERS>() {
+        let event = match self.prepare::<RECOVERS>(pending) {
             Ok(false) => {
                 self.status = Status::Finished;
                 return Ok(None);
             }
-            Err(error) => {
-                if let ReadError::Xml(xml) = &error {
-                    self.status = Status::Xml(*xml);
-                }
-                return Err(error);
-            }
-            Ok(true) => {}
-        }
-        self.pending = true;
-        self.status = Status::Active;
-        let event = self.session.lend_ready::<RECOVERS>();
-        if let Err(ReadError::Xml(error)) = &event {
-            self.status = Status::Xml(*error);
-        }
+            Ok(true) => self
+                .session
+                .lend_ready::<RECOVERS>()
+                .map_err(ReadError::Xml),
+            Err(error) => Err(error),
+        };
+        self.status = match &event {
+            Ok(_) => Status::Active,
+            Err(ReadError::Xml(error)) => Status::Xml(*error),
+            Err(ReadError::Io(_)) => Status::Poisoned,
+        };
         event
     }
 
@@ -315,16 +330,16 @@ impl<R: BufRead> BufferedReader<R> {
     /// saved lookahead before touching the source and commit accepted bytes
     /// even on lexical failure. A panic in either operation leaves us poisoned.
     #[inline(always)]
-    fn prepare<const RECOVERS: bool>(&mut self) -> Result<bool, ReadError> {
-        if std::mem::take(&mut self.pending) {
+    fn prepare<const RECOVERS: bool>(&mut self, pending: bool) -> Result<bool, ReadError> {
+        if pending {
             if let Some(stream) = self.session.plain() {
                 stream.release_in::<RECOVERS>();
             } else {
-                self.session.acknowledge().map_err(ReadError::Xml)?;
+                self.session.acknowledge();
             }
         }
         loop {
-            let window = if let Some(stream) = self.session.plain()
+            let (before, plain) = if let Some(stream) = self.session.plain()
                 && !stream.hands_over()
             {
                 if RECOVERS && stream.ends_reference() {
@@ -345,14 +360,16 @@ impl<R: BufRead> BufferedReader<R> {
                     stream.validate_finish().map_err(ReadError::Xml)?;
                     return Ok(false);
                 }
-                let window = if RECOVERS { None } else { stream.forwarding() };
-                if window.is_none() {
+                let at = if !RECOVERS && let Some((at, _)) = stream.forwarding() {
+                    at
+                } else {
                     stream.advance_in::<RECOVERS>(&[]).map_err(ReadError::Xml)?;
                     if stream.has_token() {
                         continue;
                     }
-                }
-                window
+                    stream.position()
+                };
+                (at, Some(stream))
             } else {
                 if self.eof || !self.session.needs_input() {
                     let step = if self.eof {
@@ -366,9 +383,8 @@ impl<R: BufRead> BufferedReader<R> {
                         SessionOutcome::NeedInput => {}
                     }
                 }
-                None
+                (self.position(), None)
             };
-            let before = window.map_or_else(|| self.position(), |(at, _)| at);
             let input = match self.input.fill_buf() {
                 Ok(input) => input,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -386,16 +402,9 @@ impl<R: BufRead> BufferedReader<R> {
                 )));
             }
             let input = &input[..input.len().min(remaining)];
-            if let Some(stream) = self.session.plain() {
-                let result = if window.is_some_and(|(_, allowance)| input.len() <= allowance) {
-                    stream.forward_utf8(input)
-                } else {
-                    stream.advance_in::<RECOVERS>(input)
-                };
-                let taken = match result {
-                    Ok(n) if window.is_some() => n,
-                    _ => stream.position() - before,
-                };
+            if let Some(stream) = plain {
+                let result = stream.advance_in::<RECOVERS>(input);
+                let taken = result.unwrap_or_else(|_| stream.position() - before);
                 self.input.consume(taken);
                 result.map_err(ReadError::Xml)?;
             } else {

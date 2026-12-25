@@ -407,7 +407,7 @@ TREE_FIELDS = {
 
 TABLE = r"""
 # ---- parser.h: entry points
-I|xmlReadDoc xmlReadMemory xmlParseDoc xmlParseMemory|Document::parse_with, OwnedDocument::parse_with
+I|xmlReadDoc xmlReadMemory xmlParseDoc xmlParseMemory|Document::parse_with, OwnedDocument::parse_with, Document::parse_str_with, OwnedDocument::parse_str_with
 P|xmlReadFd xmlReadIO xmlReadFile xmlParseFile xmlCtxtReadDoc xmlCtxtReadFd xmlCtxtReadFile xmlCtxtReadIO xmlCtxtReadMemory xmlParseDocument xmlCtxtParseDocument|OwnedDocument::parse_with - caller supplies bytes or a Read; no ctxt reuse for DOMs
 P|xmlRecoverDoc xmlRecoverMemory xmlRecoverFile|OwnedDocument::parse_with, options::RECOVER
 I|xmlParseDTD|valid::Dtd::parse

@@ -654,9 +654,10 @@ impl Schema {
     ) -> Result<Vec<Diagnostic<usize>>, ReadError> {
         let mut reader = BufferedReader::with_options(input, options).map_err(ReadError::Xml)?;
         let mut validator = StreamValidator::new(self);
-        while let Some((event, origin)) = reader.read_event()? {
-            validator.event(&event, origin);
-        }
+        while reader
+            .with_event(|event, origin| validator.event(event, origin))?
+            .is_some()
+        {}
         Ok(validator.finish())
     }
 }

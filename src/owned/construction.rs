@@ -51,304 +51,118 @@ impl Work {
     }
 }
 
-pub(super) fn allocation_error() -> EditError {
-    EditError::new(EditErrorKind::Allocation, None)
-}
-
 fn namespace_work_error() -> EditError {
     EditError::new(EditErrorKind::LimitExceeded(EditLimit::NamespaceWork), None)
 }
 
-fn location(component: EditComponent, offset: Option<usize>) -> EditLocation {
-    EditLocation::ElementName {
-        component,
-        byte_offset: offset,
-    }
+/// A construction error refers to the element itself or one of two kinds
+/// of item. Single-item edits use the same locations with index zero.
+#[derive(Clone, Copy)]
+pub(super) enum Site {
+    Element,
+    Attribute(usize),
+    Namespace(usize),
 }
 
-fn item_location(
-    index: usize,
-    namespace: bool,
-    component: Option<EditComponent>,
-    offset: Option<usize>,
-) -> EditLocation {
-    if namespace {
-        EditLocation::NamespaceItem {
-            index,
-            component,
-            byte_offset: offset,
-        }
-    } else {
-        EditLocation::AttributeItem {
-            index,
-            component,
-            byte_offset: offset,
-        }
-    }
-}
-
-fn located(kind: EditErrorKind, component: EditComponent, offset: Option<usize>) -> EditError {
-    EditError::located(kind, location(component, offset))
-}
-
-fn located_item(
-    kind: EditErrorKind,
-    index: usize,
-    namespace: bool,
-    component: Option<EditComponent>,
-    offset: Option<usize>,
-) -> EditError {
-    EditError::located(kind, item_location(index, namespace, component, offset))
-}
-
-fn limit_error(limit: EditLimit, component: EditComponent, offset: usize) -> EditError {
-    located(EditErrorKind::LimitExceeded(limit), component, Some(offset))
-}
-
-fn limit_item_error(
-    limit: EditLimit,
-    index: usize,
-    namespace: bool,
-    component: EditComponent,
-    offset: usize,
-) -> EditError {
-    located_item(
-        EditErrorKind::LimitExceeded(limit),
-        index,
-        namespace,
-        Some(component),
-        Some(offset),
-    )
-}
-
-fn check_length(
-    value: &str,
-    component: EditComponent,
-    item: Option<(usize, bool)>,
-    limit: usize,
-    supplied: &mut usize,
-    limits: EditLimits,
-) -> Result<(), EditError> {
-    if value.len() > limit {
-        return Err(match item {
-            Some((index, namespace)) => {
-                limit_item_error(EditLimit::NameBytes, index, namespace, component, limit)
-            }
-            None => limit_error(EditLimit::NameBytes, component, limit),
-        });
-    }
-    let next = supplied.saturating_add(value.len());
-    if next > limits.max_supplied_bytes {
-        return Err(match item {
-            Some((index, namespace)) => limit_item_error(
-                EditLimit::SuppliedBytes,
+impl Site {
+    pub(super) fn at(self, component: EditComponent, byte_offset: Option<usize>) -> EditLocation {
+        match self {
+            Site::Element => EditLocation::ElementName {
+                component,
+                byte_offset,
+            },
+            Site::Attribute(index) => EditLocation::AttributeItem {
                 index,
-                namespace,
-                component,
-                limits.max_supplied_bytes - *supplied,
-            ),
-            None => limit_error(
-                EditLimit::SuppliedBytes,
-                component,
-                limits.max_supplied_bytes - *supplied,
-            ),
-        });
+                component: Some(component),
+                byte_offset,
+            },
+            Site::Namespace(index) => EditLocation::NamespaceItem {
+                index,
+                component: Some(component),
+                byte_offset,
+            },
+        }
     }
-    *supplied = next;
-    Ok(())
+
+    #[inline]
+    pub(super) fn validate(self, component: EditComponent, value: &str) -> Result<(), EditError> {
+        let fail = |kind, at| EditError::located(kind, self.at(component, Some(at)));
+        if let Some(at) = crate::escape::invalid_char(value) {
+            return Err(fail(EditErrorKind::InvalidCharacter, at));
+        }
+        if matches!(component, EditComponent::LocalName | EditComponent::Prefix) {
+            crate::name::validate_name(value, 0, false)
+                .map_err(|e| fail(EditErrorKind::InvalidName, e.offset))?;
+        }
+        Ok(())
+    }
 }
 
-fn check_value_length(
-    value: &str,
-    index: usize,
-    supplied: &mut usize,
-    limits: EditLimits,
+impl NameSpec<'_> {
+    #[inline(always)]
+    pub(super) fn visit(
+        self,
+        site: Site,
+        mut visit: impl FnMut(Site, EditComponent, &str) -> Result<(), EditError>,
+    ) -> Result<(), EditError> {
+        visit(site, EditComponent::LocalName, self.local)?;
+        if let Some(uri) = self.namespace {
+            visit(site, EditComponent::NamespaceUri, uri)?;
+        }
+        if let PrefixPolicy::Exact(Some(prefix)) = self.prefix {
+            visit(site, EditComponent::Prefix, prefix)?;
+        }
+        Ok(())
+    }
+}
+
+/// Both passes must visit exactly the same fields in source order. A later
+/// size error takes precedence over an earlier invalid character.
+fn visit_parts(
+    spec: &ElementSpec<'_>,
+    mut visit: impl FnMut(Site, EditComponent, &str) -> Result<(), EditError>,
 ) -> Result<(), EditError> {
-    if value.len() > limits.max_value_bytes {
-        return Err(limit_item_error(
-            EditLimit::ValueBytes,
-            index,
-            false,
-            EditComponent::Value,
-            limits.max_value_bytes,
-        ));
-    }
-    let next = supplied.saturating_add(value.len());
-    if next > limits.max_supplied_bytes {
-        return Err(limit_item_error(
-            EditLimit::SuppliedBytes,
-            index,
-            false,
-            EditComponent::Value,
-            limits.max_supplied_bytes - *supplied,
-        ));
-    }
-    *supplied = next;
-    Ok(())
-}
-
-fn check_spec_lengths(spec: &ElementSpec<'_>, limits: EditLimits) -> Result<usize, EditError> {
-    let mut total = 0;
-    let mut name = |part: &str, component| {
-        check_length(
-            part,
-            component,
-            None,
-            limits.max_name_bytes,
-            &mut total,
-            limits,
-        )
-    };
-    name(spec.name.local, EditComponent::LocalName)?;
-    if let Some(uri) = spec.name.namespace {
-        name(uri, EditComponent::NamespaceUri)?;
-    }
-    if let PrefixPolicy::Exact(Some(prefix)) = spec.name.prefix {
-        name(prefix, EditComponent::Prefix)?;
-    }
-    for (index, item) in spec.items.iter().enumerate() {
+    spec.name.visit(Site::Element, &mut visit)?;
+    for (i, item) in spec.items.iter().enumerate() {
         match item {
-            ElementItem::Namespace(declaration) => {
-                if let Some(prefix) = declaration.prefix {
-                    check_length(
-                        prefix,
-                        EditComponent::Prefix,
-                        Some((index, true)),
-                        limits.max_name_bytes,
-                        &mut total,
-                        limits,
-                    )?;
+            ElementItem::Namespace(ns) => {
+                if let Some(prefix) = ns.prefix {
+                    visit(Site::Namespace(i), EditComponent::Prefix, prefix)?;
                 }
-                check_length(
-                    declaration.uri,
-                    EditComponent::NamespaceUri,
-                    Some((index, true)),
-                    limits.max_name_bytes,
-                    &mut total,
-                    limits,
-                )?;
+                visit(Site::Namespace(i), EditComponent::NamespaceUri, ns.uri)?;
             }
-            ElementItem::Attribute(attribute) => {
-                check_length(
-                    attribute.name.local,
-                    EditComponent::LocalName,
-                    Some((index, false)),
-                    limits.max_name_bytes,
-                    &mut total,
-                    limits,
-                )?;
-                if let Some(uri) = attribute.name.namespace {
-                    check_length(
-                        uri,
-                        EditComponent::NamespaceUri,
-                        Some((index, false)),
-                        limits.max_name_bytes,
-                        &mut total,
-                        limits,
-                    )?;
-                }
-                if let PrefixPolicy::Exact(Some(prefix)) = attribute.name.prefix {
-                    check_length(
-                        prefix,
-                        EditComponent::Prefix,
-                        Some((index, false)),
-                        limits.max_name_bytes,
-                        &mut total,
-                        limits,
-                    )?;
-                }
-                check_value_length(attribute.value, index, &mut total, limits)?;
+            ElementItem::Attribute(attr) => {
+                attr.name.visit(Site::Attribute(i), &mut visit)?;
+                visit(Site::Attribute(i), EditComponent::Value, attr.value)?;
             }
         }
     }
+    Ok(())
+}
+
+fn validate_spec(spec: &ElementSpec<'_>, limits: EditLimits) -> Result<usize, EditError> {
+    let mut total = 0usize;
+    visit_parts(spec, |site, part, value| {
+        let fail = |limit, at| {
+            EditError::located(EditErrorKind::LimitExceeded(limit), site.at(part, Some(at)))
+        };
+        let (kind, max) = match part {
+            EditComponent::Value => (EditLimit::ValueBytes, limits.max_value_bytes),
+            _ => (EditLimit::NameBytes, limits.max_name_bytes),
+        };
+        if value.len() > max {
+            return Err(fail(kind, max));
+        }
+        let remaining = limits.max_supplied_bytes - total;
+        if value.len() > remaining {
+            return Err(fail(EditLimit::SuppliedBytes, remaining));
+        }
+        total += value.len();
+        Ok(())
+    })?;
+    visit_parts(spec, Site::validate)?;
+    validate_reserved_declarations(spec)?;
     Ok(total)
-}
-
-pub(super) fn validate_part(
-    value: &str,
-    component: EditComponent,
-    item: Option<(usize, bool)>,
-    is_name: bool,
-) -> Result<(), EditError> {
-    if let Some(offset) = crate::escape::invalid_char(value) {
-        return Err(match item {
-            Some((index, namespace)) => located_item(
-                EditErrorKind::InvalidCharacter,
-                index,
-                namespace,
-                Some(component),
-                Some(offset),
-            ),
-            None => located(EditErrorKind::InvalidCharacter, component, Some(offset)),
-        });
-    }
-    if is_name {
-        crate::name::validate_name(value, 0, false).map_err(|error| match item {
-            Some((index, namespace)) => located_item(
-                EditErrorKind::InvalidName,
-                index,
-                namespace,
-                Some(component),
-                Some(error.offset),
-            ),
-            None => located(EditErrorKind::InvalidName, component, Some(error.offset)),
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_spec(spec: &ElementSpec<'_>) -> Result<(), EditError> {
-    validate_part(spec.name.local, EditComponent::LocalName, None, true)?;
-    if let Some(uri) = spec.name.namespace {
-        validate_part(uri, EditComponent::NamespaceUri, None, false)?;
-    }
-    if let PrefixPolicy::Exact(Some(prefix)) = spec.name.prefix {
-        validate_part(prefix, EditComponent::Prefix, None, true)?;
-    }
-    for (index, item) in spec.items.iter().enumerate() {
-        match item {
-            ElementItem::Namespace(declaration) => {
-                if let Some(prefix) = declaration.prefix {
-                    validate_part(prefix, EditComponent::Prefix, Some((index, true)), true)?;
-                }
-                validate_part(
-                    declaration.uri,
-                    EditComponent::NamespaceUri,
-                    Some((index, true)),
-                    false,
-                )?;
-            }
-            ElementItem::Attribute(attribute) => {
-                validate_part(
-                    attribute.name.local,
-                    EditComponent::LocalName,
-                    Some((index, false)),
-                    true,
-                )?;
-                if let Some(uri) = attribute.name.namespace {
-                    validate_part(
-                        uri,
-                        EditComponent::NamespaceUri,
-                        Some((index, false)),
-                        false,
-                    )?;
-                }
-                if let PrefixPolicy::Exact(Some(prefix)) = attribute.name.prefix {
-                    validate_part(prefix, EditComponent::Prefix, Some((index, false)), true)?;
-                }
-                if let Some(offset) = crate::escape::invalid_char(attribute.value) {
-                    return Err(located_item(
-                        EditErrorKind::InvalidCharacter,
-                        index,
-                        false,
-                        Some(EditComponent::Value),
-                        Some(offset),
-                    ));
-                }
-            }
-        }
-    }
-    validate_reserved_declarations(spec)
 }
 
 fn validate_reserved_declarations(spec: &ElementSpec<'_>) -> Result<(), EditError> {
@@ -361,11 +175,10 @@ fn validate_reserved_declarations(spec: &ElementSpec<'_>) -> Result<(), EditErro
             || (declaration.prefix == Some("xml") && declaration.uri != XML)
             || (declaration.prefix != Some("xml") && declaration.uri == XML)
             || (declaration.prefix.is_some() && declaration.uri.is_empty());
-        if invalid_prefix {
-            return Err(namespace_error(item_location(index, true, None, None)));
-        }
-        if invalid_uri {
-            return Err(namespace_error(item_location(index, true, None, None)));
+        if invalid_prefix || invalid_uri {
+            return Err(namespace_error(
+                Site::Namespace(index).at(EditComponent::Prefix, None),
+            ));
         }
     }
     Ok(())
@@ -380,9 +193,7 @@ fn reserve_vec<T>(items: &mut Vec<T>, amount: usize) -> Result<(), EditError> {
     {
         inject_edit_reservation_failure(EditReservation::Scratch)?;
     }
-    items
-        .try_reserve_exact(amount)
-        .map_err(|_| allocation_error())
+    items.try_reserve_exact(amount).map_err(EditError::from)
 }
 
 fn push_string(target: &mut String, value: &str) -> Result<(), EditError> {
@@ -390,9 +201,7 @@ fn push_string(target: &mut String, value: &str) -> Result<(), EditError> {
     if !value.is_empty() && target.len().saturating_add(value.len()) > target.capacity() {
         inject_edit_reservation_failure(EditReservation::Scratch)?;
     }
-    target
-        .try_reserve_exact(value.len())
-        .map_err(|_| allocation_error())?;
+    target.try_reserve_exact(value.len())?;
     target.push_str(value);
     Ok(())
 }
@@ -481,7 +290,7 @@ fn search_ancestors<'a, A: Allocator, T>(
                 return Ok(Some(found));
             }
         }
-        current = record.parent.get().map(|node| node.index());
+        current = record.parent.map(NodeId::index);
     }
     Ok(None)
 }
@@ -635,15 +444,13 @@ fn next_prefix<A: Allocator>(
     spec: &ElementSpec<'_>,
     limits: EditLimits,
     work: &mut Work,
-    error_location: EditLocation,
+    site: Site,
 ) -> Result<String, EditError> {
     let mut number = 1usize;
     let mut candidate = String::new();
     #[cfg(test)]
     inject_edit_reservation_failure(EditReservation::Scratch)?;
-    candidate
-        .try_reserve_exact(22)
-        .map_err(|_| allocation_error())?;
+    candidate.try_reserve_exact(22)?;
     loop {
         candidate.clear();
         candidate.push_str("ns");
@@ -652,7 +459,7 @@ fn next_prefix<A: Allocator>(
         if candidate.len() > limits.max_name_bytes {
             return Err(EditError::located(
                 EditErrorKind::LimitExceeded(EditLimit::NameBytes),
-                prefix_limit_location(error_location, limits.max_name_bytes),
+                site.at(EditComponent::Prefix, Some(limits.max_name_bytes)),
             ));
         }
         work.charge(1)?;
@@ -674,84 +481,56 @@ fn find_matching_prefix<'a, A: Allocator>(
     local: &'a [LocalBinding<'a>],
     generated: &'a [GeneratedBinding],
     uri: &str,
-    include_default: bool,
     work: &mut Work,
     limits: EditLimits,
-    error_location: EditLocation,
+    site: Site,
 ) -> Result<Option<String>, EditError> {
     for binding in local_bindings(local, generated) {
         work.charge(1)?;
-        if binding.prefix.is_none() && !include_default {
-            continue;
-        }
-        if work.compare(binding.uri, uri)?
-            && (binding.prefix.is_none()
-                || exact_prefix_is_compatible(spec, binding.prefix.unwrap_or(""), uri, work)?)
+        if let Some(prefix) = binding.prefix
+            && work.compare(binding.uri, uri)?
+            && exact_prefix_is_compatible(spec, prefix, uri, work)?
         {
-            return binding
-                .prefix
-                .map(|prefix| selected_prefix(prefix, limits, work, error_location))
-                .transpose();
+            return selected_prefix(prefix, limits, work, site).map(Some);
         }
     }
     search_ancestors(document, parent, work, |prefix, _, work| {
-        if (include_default || prefix.is_some())
-            && let Some(effective) = lookup(document, parent, prefix, local, generated, work)?
+        if let Some(prefix) = prefix
+            && let Some(effective) = lookup(document, parent, Some(prefix), local, generated, work)?
             && work.compare(effective, uri)?
-            && exact_prefix_is_compatible(spec, prefix.unwrap_or(""), uri, work)?
+            && exact_prefix_is_compatible(spec, prefix, uri, work)?
         {
-            return prefix
-                .map(|value| selected_prefix(value, limits, work, error_location))
-                .transpose()
-                .map(Some);
+            return selected_prefix(prefix, limits, work, site).map(Some);
         }
         Ok(None)
     })
-    .map(Option::flatten)
 }
 
 fn selected_prefix(
     prefix: &str,
     limits: EditLimits,
     work: &mut Work,
-    error_location: EditLocation,
+    site: Site,
 ) -> Result<String, EditError> {
     if prefix.len() > limits.max_name_bytes {
         return Err(EditError::located(
             EditErrorKind::LimitExceeded(EditLimit::NameBytes),
-            prefix_limit_location(error_location, limits.max_name_bytes),
+            site.at(EditComponent::Prefix, Some(limits.max_name_bytes)),
         ));
     }
     work.charge(prefix.len())?;
     clone_string(prefix)
 }
 
-fn prefix_limit_location(location: EditLocation, offset: usize) -> EditLocation {
-    match location {
-        EditLocation::ElementName { .. } => EditLocation::ElementName {
-            component: EditComponent::Prefix,
-            byte_offset: Some(offset),
-        },
-        EditLocation::NamespaceItem { index, .. } => EditLocation::NamespaceItem {
-            index,
-            component: Some(EditComponent::Prefix),
-            byte_offset: Some(offset),
-        },
-        EditLocation::AttributeItem { index, .. } => EditLocation::AttributeItem {
-            index,
-            component: Some(EditComponent::Prefix),
-            byte_offset: Some(offset),
-        },
-    }
-}
-
 fn namespace_error(loc: EditLocation) -> EditError {
-    let location = match loc {
-        EditLocation::ElementName { .. } => loc,
-        EditLocation::NamespaceItem { index, .. } => item_location(index, true, None, None),
-        EditLocation::AttributeItem { index, .. } => item_location(index, false, None, None),
-    };
-    EditError::located(EditErrorKind::Namespace, location)
+    // A namespace conflict implicates the entire item.
+    let mut loc = loc;
+    match &mut loc {
+        EditLocation::ElementName { .. } => {}
+        EditLocation::NamespaceItem { component, .. }
+        | EditLocation::AttributeItem { component, .. } => *component = None,
+    }
+    EditError::located(EditErrorKind::Namespace, loc)
 }
 
 fn put_string(scratch: &mut String, value: &str) -> Range<usize> {
@@ -775,7 +554,7 @@ fn ensure_scratch(
     }
     scratch
         .try_reserve_exact(additional)
-        .map_err(|_| allocation_error())
+        .map_err(EditError::from)
 }
 
 fn make_name(
@@ -848,23 +627,12 @@ fn make_declaration(
     })
 }
 
-fn semantic_name_location(
-    item_index: Option<usize>,
-    element_component: EditComponent,
-) -> EditLocation {
-    match item_index {
-        Some(index) => item_location(index, false, None, None),
-        None => location(element_component, None),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn resolve_name<A: Allocator>(
     document: &OwnedDocument<A>,
     parent: Option<usize>,
     spec: &ElementSpec<'_>,
     name: NameSpec<'_>,
-    is_element: bool,
     item_index: Option<usize>,
     local: &[LocalBinding<'_>],
     generated: &mut Vec<GeneratedBinding>,
@@ -873,23 +641,32 @@ fn resolve_name<A: Allocator>(
     scratch: &mut String,
     scratch_limit: usize,
 ) -> Result<StagedName, EditError> {
-    let component_location = semantic_name_location(item_index, EditComponent::Prefix);
-    let namespace_location = semantic_name_location(item_index, EditComponent::NamespaceUri);
+    let is_element = item_index.is_none();
+    let site = item_index.map_or(Site::Element, Site::Attribute);
+    let component_location = site.at(EditComponent::Prefix, None);
+    let namespace_location = site.at(EditComponent::NamespaceUri, None);
     let namespace = name.namespace;
     if namespace.is_some_and(|uri| uri.is_empty() || uri == XMLNS) {
         return Err(namespace_error(namespace_location));
     }
     let xml_namespace = namespace == Some(XML);
-    let exact_xml_prefix = match name.prefix {
-        PrefixPolicy::Exact(Some(prefix)) => prefix == "xml",
-        _ => false,
-    };
-    if matches!(name.prefix, PrefixPolicy::Exact(_)) && xml_namespace && !exact_xml_prefix {
-        return Err(namespace_error(semantic_name_location(
-            item_index,
-            EditComponent::Prefix,
-        )));
+    if matches!(name.prefix, PrefixPolicy::Exact(p) if xml_namespace && p != Some("xml")) {
+        return Err(namespace_error(component_location));
     }
+    let bind = |prefix: Option<&str>, uri: &str, generated: &mut Vec<_>, work: &mut Work| {
+        ensure_binding(
+            document,
+            parent,
+            local,
+            generated,
+            prefix,
+            uri,
+            work,
+            namespace_location,
+            spec.items.len(),
+            limits.max_attributes,
+        )
+    };
     let prefix = match (name.prefix, namespace) {
         (PrefixPolicy::Exact(None) | PrefixPolicy::Automatic, None) => {
             if is_element {
@@ -900,18 +677,7 @@ fn resolve_name<A: Allocator>(
                     if explicit_default {
                         return Err(namespace_error(namespace_location));
                     }
-                    ensure_binding(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        None,
-                        "",
-                        work,
-                        namespace_location,
-                        spec.items.len(),
-                        limits.max_attributes,
-                    )?;
+                    bind(None, "", generated, work)?;
                 }
             }
             None
@@ -928,33 +694,11 @@ fn resolve_name<A: Allocator>(
                 (Some(_uri), Some("xml")) if xml_namespace => Some(clone_string("xml")?),
                 (Some(_uri), Some("xml")) => return Err(namespace_error(namespace_location)),
                 (Some(uri), Some(prefix)) => {
-                    ensure_binding(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        Some(prefix),
-                        uri,
-                        work,
-                        namespace_location,
-                        spec.items.len(),
-                        limits.max_attributes,
-                    )?;
+                    bind(Some(prefix), uri, generated, work)?;
                     Some(clone_string(prefix)?)
                 }
                 (Some(uri), None) if is_element => {
-                    ensure_binding(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        None,
-                        uri,
-                        work,
-                        namespace_location,
-                        spec.items.len(),
-                        limits.max_attributes,
-                    )?;
+                    bind(None, uri, generated, work)?;
                     None
                 }
                 (Some(_), None) => return Err(namespace_error(component_location)),
@@ -971,70 +715,23 @@ fn resolve_name<A: Allocator>(
                     return make_name(scratch, name.local, namespace, None, scratch_limit);
                 }
                 if is_element && lookup_local(local, &[], None, work)?.is_none() {
-                    ensure_binding(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        None,
-                        uri,
-                        work,
-                        namespace_location,
-                        spec.items.len(),
-                        limits.max_attributes,
-                    )?;
+                    bind(None, uri, generated, work)?;
                     None
                 } else if let Some(prefix) = find_matching_prefix(
-                    document,
-                    parent,
-                    spec,
-                    local,
-                    generated,
-                    uri,
-                    false,
-                    work,
-                    limits,
-                    component_location,
+                    document, parent, spec, local, generated, uri, work, limits, site,
                 )? {
                     Some(prefix)
                 } else {
-                    let prefix = next_prefix(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        spec,
-                        limits,
-                        work,
-                        component_location,
-                    )?;
-                    ensure_binding(
-                        document,
-                        parent,
-                        local,
-                        generated,
-                        Some(&prefix),
-                        uri,
-                        work,
-                        namespace_location,
-                        spec.items.len(),
-                        limits.max_attributes,
-                    )?;
+                    let prefix =
+                        next_prefix(document, parent, local, generated, spec, limits, work, site)?;
+                    bind(Some(&prefix), uri, generated, work)?;
                     Some(prefix)
                 }
             }
         },
     };
-    let unprefixed_xmlns_attribute = if !is_element && namespace.is_none() && prefix.is_none() {
-        name.local == "xmlns"
-    } else {
-        false
-    };
-    if unprefixed_xmlns_attribute {
-        return Err(namespace_error(semantic_name_location(
-            item_index,
-            EditComponent::LocalName,
-        )));
+    if !is_element && namespace.is_none() && prefix.is_none() && name.local == "xmlns" {
+        return Err(namespace_error(site.at(EditComponent::LocalName, None)));
     }
     make_name(
         scratch,
@@ -1051,8 +748,7 @@ fn stage<A: Allocator>(
     spec: &ElementSpec<'_>,
     limits: EditLimits,
 ) -> Result<StagedElement, EditError> {
-    let supplied_bytes = check_spec_lengths(spec, limits)?;
-    validate_spec(spec)?;
+    let supplied_bytes = validate_spec(spec, limits)?;
     let generated_bound = spec
         .items
         .iter()
@@ -1086,9 +782,7 @@ fn stage<A: Allocator>(
     let mut strings = String::new();
     #[cfg(test)]
     inject_edit_reservation_failure(EditReservation::Scratch)?;
-    strings
-        .try_reserve_exact(string_capacity)
-        .map_err(|_| allocation_error())?;
+    strings.try_reserve_exact(string_capacity)?;
 
     let mut work = Work {
         used: 0,
@@ -1101,12 +795,13 @@ fn stage<A: Allocator>(
                 uri: declaration.uri,
             };
             if lookup_local(&local, &[], binding.prefix, &mut work)?.is_some() {
-                return Err(located_item(
+                return Err(EditError::located(
                     EditErrorKind::DuplicateAttribute,
-                    index,
-                    true,
-                    None,
-                    None,
+                    EditLocation::NamespaceItem {
+                        index,
+                        component: None,
+                        byte_offset: None,
+                    },
                 ));
             }
             local.push(binding);
@@ -1117,7 +812,6 @@ fn stage<A: Allocator>(
         parent,
         spec,
         spec.name,
-        true,
         None,
         &local,
         &mut generated,
@@ -1142,7 +836,6 @@ fn stage<A: Allocator>(
                     parent,
                     spec,
                     attribute.name,
-                    false,
                     Some(index),
                     &local,
                     &mut generated,
@@ -1151,30 +844,36 @@ fn stage<A: Allocator>(
                     &mut strings,
                     scratch_limit,
                 )?;
+                let local = &strings[name.local.clone()];
+                let namespace = name.namespace.clone().map(|r| &strings[r]);
                 for previous in &attributes {
                     if previous.is_declaration {
                         continue;
                     }
-                    work.charge(1)?;
-                    let namespace_matches = match (&previous.name.namespace, &name.namespace) {
-                        (None, None) => true,
+                    let prior = &previous.name;
+                    // Charge the probe and the first comparison together.
+                    match (&prior.namespace, namespace) {
+                        (None, None) => work.charge(1 + prior.local.len() + local.len())?,
                         (Some(left), Some(right)) => {
-                            work.compare(&strings[left.clone()], &strings[right.clone()])?
+                            work.charge(1 + left.len() + right.len())?;
+                            if &strings[left.clone()] != right {
+                                continue;
+                            }
+                            work.charge(prior.local.len() + local.len())?;
                         }
-                        _ => false,
-                    };
-                    if namespace_matches
-                        && work.compare(
-                            &strings[previous.name.local.clone()],
-                            &strings[name.local.clone()],
-                        )?
-                    {
-                        return Err(located_item(
+                        _ => {
+                            work.charge(1)?;
+                            continue;
+                        }
+                    }
+                    if &strings[prior.local.clone()] == local {
+                        return Err(EditError::located(
                             EditErrorKind::DuplicateAttribute,
-                            index,
-                            false,
-                            None,
-                            None,
+                            EditLocation::AttributeItem {
+                                index,
+                                component: None,
+                                byte_offset: None,
+                            },
                         ));
                     }
                 }
@@ -1256,7 +955,7 @@ fn depth_bounded<A: Allocator>(
     maximum: usize,
 ) -> usize {
     std::iter::successors(Some(NodeId::new(parent)), |id| {
-        document.nodes[id.index()].parent.get()
+        document.nodes[id.index()].parent
     })
     .filter(|id| matches!(document.nodes[id.index()].content, Content::Element { .. }))
     .take(maximum)
@@ -1317,18 +1016,14 @@ pub(super) fn create<A: Allocator + Clone>(
 
     #[cfg(test)]
     inject_edit_reservation_failure(EditReservation::Node)?;
-    staging_document
-        .nodes
-        .try_reserve_exact(2)
-        .map_err(|_| allocation_error())?;
+    staging_document.nodes.try_reserve_exact(2)?;
     #[cfg(test)]
     if created_attributes > 0 {
         inject_edit_reservation_failure(EditReservation::Attribute)?;
     }
     staging_document
         .attributes
-        .try_reserve_exact(created_attributes)
-        .map_err(|_| allocation_error())?;
+        .try_reserve_exact(created_attributes)?;
     staging_document
         .pool
         .reserve_edit(capacity, &mut staging_document.edit_owned_bytes)?;
@@ -1336,8 +1031,8 @@ pub(super) fn create<A: Allocator + Clone>(
     let mut document_node = OwnedRecord::root(0);
     document_node.source = None;
     let root_id = NodeId::new(1);
-    let root_link = Link::new(root_id);
-    let document_link = Link::new(NodeId::new(0));
+    let root_link = Some(root_id);
+    let document_link = Some(NodeId::new(0));
     let root_name = store_name(&mut staging_document.pool.0, &staged.strings, &staged.name);
     let start = staging_document.attributes.len();
     let expected_end = start + created_attributes;
@@ -1357,10 +1052,10 @@ pub(super) fn create<A: Allocator + Clone>(
         },
         source: None,
         parent: document_link,
-        first_child: Link::NONE,
-        last_child: Link::NONE,
-        previous_sibling: Link::NONE,
-        next_sibling: Link::NONE,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
         subtree_size: 1,
     });
     staging_document.nodes[0].first_child = root_link;
@@ -1414,11 +1109,7 @@ pub(super) fn append<A: Allocator>(
     if editor.document.nodes.len() == editor.document.nodes.capacity() {
         inject_edit_reservation_failure(EditReservation::Node)?;
     }
-    editor
-        .document
-        .nodes
-        .try_reserve(1)
-        .map_err(|_| allocation_error())?;
+    editor.document.nodes.try_reserve(1)?;
     #[cfg(test)]
     if editor
         .document
@@ -1432,8 +1123,7 @@ pub(super) fn append<A: Allocator>(
     editor
         .document
         .attributes
-        .try_reserve(staged.attributes.len())
-        .map_err(|_| allocation_error())?;
+        .try_reserve(staged.attributes.len())?;
     editor
         .document
         .pool
@@ -1456,7 +1146,7 @@ pub(super) fn append<A: Allocator>(
         .document
         .nodes
         .push(OwnedRecord::detached(node_id, content));
-    editor.document.attach(node_id.index(), parent, Link::NONE);
+    editor.document.attach(node_id.index(), parent, None);
     editor.document.edit_created_nodes = created_nodes;
     editor.document.edit_created_attributes = created_attributes;
     Ok(OwnedNodeId {

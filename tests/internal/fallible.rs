@@ -3,6 +3,19 @@ use std::io::Write;
 use super::*;
 
 #[test]
+fn cleared_storage_outlives_the_values_it_held() {
+    let mut reusable: Vec<&'static str> = {
+        let value = String::from("temporary");
+        emptied(vec![value.as_str()])
+    };
+    assert!(reusable.is_empty());
+    assert!(reusable.capacity() >= 1);
+    reusable.push("next");
+    assert_eq!(reusable, ["next"]);
+    assert_eq!(emptied::<&str, &str>(Vec::new()).capacity(), 0);
+}
+
+#[test]
 fn helpers_copy_and_fill() {
     assert_eq!(copied("abc"), Ok("abc".to_owned()));
     assert_eq!(concat(&["a", "", "bc"]), Ok("abc".to_owned()));
@@ -21,6 +34,21 @@ fn helpers_report_capacity_they_cannot_reserve() {
     let mut items = vec![0u64];
     assert!(items.try_reserve(usize::MAX).is_err());
     assert_eq!(items, [0], "a refusal leaves the vector as it was");
+}
+
+#[test]
+fn allocation_errors_keep_the_callers_context() {
+    use crate::{EditError, EditErrorKind, Error, ErrorKind};
+    let mut bytes = Vec::<u8>::new();
+    assert_eq!(bytes.try_reserve(1).at(7), Ok(()));
+    assert_eq!(
+        bytes.try_reserve(usize::MAX).at(7),
+        Err(Error::new(ErrorKind::Allocation, 7))
+    );
+    assert_eq!(
+        bytes.try_reserve(usize::MAX).map_err(EditError::from),
+        Err(EditError::new(EditErrorKind::Allocation, None))
+    );
 }
 
 #[test]
