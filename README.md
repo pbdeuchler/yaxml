@@ -20,10 +20,14 @@ A safe, fast XML toolkit for Rust that behaves like libxml2.
 
 ```toml
 [dependencies]
-yaxml = "0.1"
+yaxml = "0.2"
 ```
 
 Requires Rust 1.97 or later.
+
+**Upgrading from 0.1.** In the borrowed DOM, `NodeKind::Element` now holds
+a `Name`. Use `node.attributes()` to read the attributes or `node.element()`
+to get an `Element` with both the name and attributes.
 
 ## Parse and query
 
@@ -172,7 +176,7 @@ diagnostics, `save`, `Writer`, `uri` and `chars` (about 41,300 of the
 
 ```toml
 [dependencies]
-yaxml = { version = "0.1", default-features = false, features = ["xpath"] }
+yaxml = { version = "0.2", default-features = false, features = ["xpath"] }
 ```
 
 | Feature | Enables | Implies | Lines |
