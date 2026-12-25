@@ -364,13 +364,20 @@ fn recovered_source_panics_poison_without_later_fill_or_consume() {
             ..Faults::default()
         },
     ] {
-        let (source, trace) = Source::new(b"<r>text</r>".to_vec(), 65536, faults);
-        let mut reader = BufferedReader::new(source);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            while reader.read_event().unwrap().is_some() {}
-        }));
-        assert!(result.is_err());
-        assert_poisoned(&mut reader, &trace);
+        for prefix in ["", "<!DOCTYPE r>"] {
+            let input = format!("{prefix}<r>text</r>");
+            let faults = Faults {
+                panic_fill_at: faults.panic_fill_at.map(|at| prefix.len() + at),
+                ..faults
+            };
+            let (source, trace) = Source::new(input.into_bytes(), 65536, faults);
+            let mut reader = BufferedReader::new(source);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                while reader.read_event().unwrap().is_some() {}
+            }));
+            assert!(result.is_err());
+            assert_poisoned(&mut reader, &trace);
+        }
     }
 }
 

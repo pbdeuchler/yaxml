@@ -16,7 +16,9 @@ pub(crate) struct EntityFrame {
     pub(crate) invocation: EntityInvocationId,
     /// Replacement bytes consumed by complete units and tokens.
     pub(crate) cursor: usize,
-    len: usize,
+    /// Complete tokens and references consumed. In a general entity this
+    /// indexes the next cached piece, even when a reference was skipped.
+    pub(crate) units: usize,
     pub(crate) physical_reference: ByteSpan,
     /// Element depth at entry, or `None` for a parameter entity.
     pub(crate) element_depth: Option<usize>,
@@ -110,13 +112,11 @@ impl EntityFrames {
         self.frames.last()
     }
 
-    /// Enters `entity`, whose replacement text is `len` bytes, from the
-    /// reference at `reference`: physical input when no entity is active,
-    /// otherwise the top frame's replacement text, which resumes after it.
+    /// Enters `entity` at a physical reference or a nested reference in the
+    /// current replacement text. The parent resumes after the reference.
     pub(crate) fn enter(
         &mut self,
         entity: EntityId,
-        len: usize,
         reference: Range<usize>,
         element_depth: Option<usize>,
     ) -> Result<EntityInvocationId, Error> {
@@ -137,6 +137,7 @@ impl EntityFrames {
             .map_err(|_| fail(ErrorKind::Allocation))?;
         if let Some(parent) = self.frames.last_mut() {
             parent.cursor = reference.end;
+            parent.units += 1;
         }
         let invocation = EntityInvocationId(NonZeroU64::new(self.next_invocation).expect("from 1"));
         self.next_invocation += 1;
@@ -144,7 +145,7 @@ impl EntityFrames {
             entity,
             invocation,
             cursor: 0,
-            len,
+            units: 0,
             physical_reference,
             element_depth,
         });
@@ -153,14 +154,15 @@ impl EntityFrames {
 
     /// Consumes `bytes` of the top frame's replacement text.
     pub(crate) fn advance(&mut self, bytes: usize) -> Result<(), Error> {
-        let frame = self.frames.last().expect("active frame");
-        debug_assert!(bytes != 0 && frame.cursor + bytes <= frame.len);
+        let frame = self.frames.last_mut().expect("active frame");
+        debug_assert!(bytes != 0);
         let offset = frame.physical_reference.start;
         let ceiling = self.limits.expansion.min(self.expansion_ceiling);
         let work = add(self.counters.work, bytes, self.limits.work, offset)?;
         let expanded = add(self.counters.expanded_bytes, bytes, ceiling, offset)?;
         (self.counters.work, self.counters.expanded_bytes) = (work, expanded);
-        self.frames.last_mut().expect("active frame").cursor += bytes;
+        frame.cursor += bytes;
+        frame.units += 1;
         Ok(())
     }
 

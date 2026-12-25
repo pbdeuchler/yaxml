@@ -216,7 +216,7 @@ fn collect(reader: &mut BufferedReader<Window<'_>>) -> Result<Vec<(Value, Range<
 
 #[test]
 fn independent_logical_goldens_hold_for_every_split_and_buffer_capacity() {
-    const INPUT: &str = " \r\n<!--前--><?pre x\r?><é:r xmlns:é='urn:ü' a='A\tB\r\nC&#9;&#13;' é:中='🙂'>é🙂\r\n&amp;&#13;<![CDATA[中\r\n🙂]]><?空 \tdata\r?><c/></é:r>\r\n";
+    const INPUT: &str = " \r\n<!--前--><?pre x\r?><é:r xmlns:é='urn:ü' a='A\tB\r\nC&#9;&#13;' é:中='🙂'>é🙂\r\n&amp;&#13;<![CDATA[中\r\n🙂]]><?空 \tdata\r?><c/>\r\n \t</é:r>\r\n";
     for encoding in ENCODINGS {
         let expected = vec![
             (
@@ -263,6 +263,7 @@ fn independent_logical_goldens_hold_for_every_split_and_buffer_capacity() {
                 Value::Element(true, "c".into(), None, vec![]),
                 encoding.span(INPUT, "<c/>"),
             ),
+            (Value::Text("\n \t".into()), encoding.span(INPUT, "\r\n \t")),
             (
                 Value::End("é:r".into(), Some("urn:ü".into())),
                 encoding.span(INPUT, "</é:r>"),
@@ -417,6 +418,8 @@ fn malformed_tokens_report_explicit_original_byte_errors() {
         ("<r>", ErrorKind::UnexpectedEof, "<r>"),
         ("<r>x<", ErrorKind::UnexpectedEof, "<r>x"),
         ("<r>é🙂&bad;</r>", ErrorKind::UnknownEntity, "<r>é🙂"),
+        ("<r>\r\n&bad;</r>", ErrorKind::UnknownEntity, "<r>\r\n"),
+        ("<r>\r\n]]></r>", ErrorKind::Syntax, "<r>\r\n"),
         (
             "<r>é🙂\r\n&#0;</r>",
             ErrorKind::InvalidReference,
@@ -610,6 +613,7 @@ fn every_ceiling_is_inclusive_and_cumulative_across_returned_events() {
             ("<r><s></s><s></s></r>", Limit::OwnedBytes, 3),
             ("<r>&amp;</r>", Limit::OwnedBytes, 6),
             ("<r>\r\n</r>", Limit::OwnedBytes, 3),
+            ("<r>\r\né</r>", Limit::OwnedBytes, 5),
         ] {
             for maximum in [boundary - 1, boundary, boundary + 1] {
                 for capacity in [1, 7, 65536] {

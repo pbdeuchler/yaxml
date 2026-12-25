@@ -584,8 +584,8 @@ impl<'input> DtdControllerCore<'input> {
         let raw = std::str::from_utf8(raw).expect("validated PE reference");
         let name = &raw[1..raw.len() - 1];
         let fail = |kind| Error::new(kind, origin.error_offset());
-        let (id, len) = match self.catalog.lookup_parameter(name) {
-            EntityLookup::Internal { id, replacement } => (id, replacement.len()),
+        let id = match self.catalog.lookup_parameter(name) {
+            EntityLookup::Internal(id) => id,
             // External text is processed whole when the caller's resolver
             // supplies it; otherwise, like libxml2's failed load, it is skipped.
             EntityLookup::ExternalUnavailable { id } => {
@@ -626,7 +626,7 @@ impl<'input> DtdControllerCore<'input> {
             Side::Physical => origin.physical_context(),
             Side::Replacement => origin.replacement_range().expect("nested reference"),
         };
-        let result = self.frames.enter(id, len, reference, None);
+        let result = self.frames.enter(id, reference, None);
         self.counters.work += self.frames.counters().work - before;
         result.map(drop).map_err(|error| fail(error.kind))
     }

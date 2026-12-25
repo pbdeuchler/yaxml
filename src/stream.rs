@@ -1,6 +1,8 @@
 use crate::encoding::{DecodeProgress, Decoded, Decoder, SourceEncoding, TokenSpan};
 use crate::escape::invalid_char;
-use crate::parser::{Budget, CopyInput, ParserState, released_attributes};
+use crate::parser::{
+    Budget, CopyInput, ParserState, PlainToken, released_attributes, text_changes,
+};
 use crate::tokenizer::{TokenKind, Tokenizer, complete_token};
 use crate::{DecodeLimits, Error, ErrorKind, Event, Limits, SourceOrigin};
 
@@ -723,6 +725,19 @@ fn parse_valid<'token>(
 ) -> Result<Option<Event<'token>>, Error> {
     if span.encoding != SourceEncoding::Utf8 {
         return parse_decoded(kind, raw, span, state);
+    }
+    // An exact physical text window can use the same borrowed suffix as
+    // a slice. Leave forbidden terminators to the general error path.
+    if kind == TokenKind::Text
+        && state.in_content()
+        && !raw.is_empty()
+        && let Ok(changed) = text_changes(raw.as_bytes())
+    {
+        return state.read_plain(
+            &PlainToken::Text(raw, changed),
+            span.decoded.start,
+            CopyInput,
+        );
     }
     // UTF-8 token offsets are already source offsets.
     state.process_complete(kind, raw, span.decoded.clone(), CopyInput)

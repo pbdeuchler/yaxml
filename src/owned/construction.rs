@@ -290,7 +290,7 @@ fn search_ancestors<'a, A: Allocator, T>(
                 return Ok(Some(found));
             }
         }
-        current = record.parent.get().map(|node| node.index());
+        current = record.parent.map(NodeId::index);
     }
     Ok(None)
 }
@@ -955,7 +955,7 @@ fn depth_bounded<A: Allocator>(
     maximum: usize,
 ) -> usize {
     std::iter::successors(Some(NodeId::new(parent)), |id| {
-        document.nodes[id.index()].parent.get()
+        document.nodes[id.index()].parent
     })
     .filter(|id| matches!(document.nodes[id.index()].content, Content::Element { .. }))
     .take(maximum)
@@ -1031,8 +1031,8 @@ pub(super) fn create<A: Allocator + Clone>(
     let mut document_node = OwnedRecord::root(0);
     document_node.source = None;
     let root_id = NodeId::new(1);
-    let root_link = Link::new(root_id);
-    let document_link = Link::new(NodeId::new(0));
+    let root_link = Some(root_id);
+    let document_link = Some(NodeId::new(0));
     let root_name = store_name(&mut staging_document.pool.0, &staged.strings, &staged.name);
     let start = staging_document.attributes.len();
     let expected_end = start + created_attributes;
@@ -1052,10 +1052,10 @@ pub(super) fn create<A: Allocator + Clone>(
         },
         source: None,
         parent: document_link,
-        first_child: Link::NONE,
-        last_child: Link::NONE,
-        previous_sibling: Link::NONE,
-        next_sibling: Link::NONE,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
         subtree_size: 1,
     });
     staging_document.nodes[0].first_child = root_link;
@@ -1146,7 +1146,7 @@ pub(super) fn append<A: Allocator>(
         .document
         .nodes
         .push(OwnedRecord::detached(node_id, content));
-    editor.document.attach(node_id.index(), parent, Link::NONE);
+    editor.document.attach(node_id.index(), parent, None);
     editor.document.edit_created_nodes = created_nodes;
     editor.document.edit_created_attributes = created_attributes;
     Ok(OwnedNodeId {

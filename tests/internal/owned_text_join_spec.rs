@@ -89,11 +89,11 @@ fn spec_pool_tail_extension_keeps_one_prefix_copy_slot_and_links() {
         .unwrap();
         assert_eq!(b.pool.0.as_ptr(), pool_pointer);
         assert_eq!(b.nodes.len(), 3);
-        assert_eq!(b.nodes[1].first_child, Link::new(NodeId::new(2)));
-        assert_eq!(b.nodes[1].last_child, Link::new(NodeId::new(2)));
-        assert_eq!(b.nodes[2].parent, Link::new(NodeId::new(1)));
-        assert_eq!(b.nodes[2].previous_sibling, Link::NONE);
-        assert_eq!(b.nodes[2].next_sibling, Link::NONE);
+        assert_eq!(b.nodes[1].first_child, Some(NodeId::new(2)));
+        assert_eq!(b.nodes[1].last_child, Some(NodeId::new(2)));
+        assert_eq!(b.nodes[2].parent, Some(NodeId::new(1)));
+        assert_eq!(b.nodes[2].previous_sibling, None);
+        assert_eq!(b.nodes[2].next_sibling, None);
     }
     assert_eq!(b.pool.0, "rpretailpost");
     assert_eq!(state.owned_budget().remaining_owned(), before);
@@ -105,8 +105,8 @@ fn spec_pool_tail_extension_keeps_one_prefix_copy_slot_and_links() {
         state.owned_budget(),
     )
     .unwrap();
-    assert_eq!(b.nodes[2].next_sibling, Link::new(NodeId::new(3)));
-    assert_eq!(b.nodes[3].previous_sibling, Link::new(NodeId::new(2)));
+    assert_eq!(b.nodes[2].next_sibling, Some(NodeId::new(3)));
+    assert_eq!(b.nodes[3].previous_sibling, Some(NodeId::new(2)));
     let doc = end(b, state.owned_budget());
     assert_eq!(summary(&doc), ["T:pretailpost", "M:later"]);
     assert_eq!(doc.nodes[0].subtree_size, 4);
@@ -220,18 +220,18 @@ fn spec_owned_literal_entity_topologies_have_complete_links_and_provenance() {
         assert_eq!(doc.nodes.len(), children.len() + 2);
         assert_eq!(doc.root().descendants().count(), doc.nodes.len());
         assert_eq!(doc.root_element().descendants().count(), children.len() + 1);
-        assert_eq!(doc.nodes[1].first_child.get(), Some(NodeId::new(2)));
+        assert_eq!(doc.nodes[1].first_child, Some(NodeId::new(2)));
         assert_eq!(
-            doc.nodes[1].last_child.get(),
+            doc.nodes[1].last_child,
             Some(NodeId::new(doc.nodes.len() - 1))
         );
         for (index, node) in children.iter().enumerate() {
             let record = &doc.nodes[index + 2];
             assert_eq!(record.id, NodeId::new(index + 2));
-            assert_eq!(record.parent.get(), Some(NodeId::new(1)));
+            assert_eq!(record.parent, Some(NodeId::new(1)));
             assert_eq!(record.subtree_size, 1);
             assert_eq!(
-                record.previous_sibling.get(),
+                record.previous_sibling,
                 if index == 0 {
                     None
                 } else {
@@ -239,7 +239,7 @@ fn spec_owned_literal_entity_topologies_have_complete_links_and_provenance() {
                 }
             );
             assert_eq!(
-                record.next_sibling.get(),
+                record.next_sibling,
                 if index + 1 == children.len() {
                     None
                 } else {

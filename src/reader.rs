@@ -578,14 +578,69 @@ impl<'a> Reader<'a> {
         flags: Flags,
         options: ParseOptions,
     ) -> Result<Self, Error> {
-        let (mut ordinary, cut, character) =
-            SliceReader::with_decode_limits(input, decoded, limits, decode, flags)?;
+        if input.bytes().len() > limits.max_input_bytes {
+            return Err(Error::new(ErrorKind::LimitExceeded(Limit::InputBytes), 0));
+        }
+        let (encoding, cut) = decoded.copied().unwrap_or((SourceEncoding::Utf8, None));
+        // Decoded text is UTF-8; its decoding error (`cut`) ends it.
+        let (input, utf8) = match input.utf8() {
+            Ok(input) => (input, cut),
+            Err(e) => (
+                std::str::from_utf8(&input.bytes()[..e.valid_up_to()]).expect("valid prefix"),
+                Some(Error::new(ErrorKind::InvalidUtf8, e.valid_up_to())),
+            ),
+        };
+        let character = invalid_char(input).map(|i| Error::new(ErrorKind::InvalidCharacter, i));
+        // A decoded U+FEFF is content: the decoder removed the BOM.
+        let bom = decoded.is_none() && input.starts_with('\u{feff}');
+        let initial = if bom { 3 } else { 0 };
+        // Strict parsing reports invalid UTF-8 first, then characters outside
+        // `Char`, but after the errors of a complete XML declaration (an
+        // unsupported encoding, a character outside `Char` in it), as libxml2
+        // and the streams do. Recovery parses the prefix before invalid UTF-8,
+        // which ends the document, and repairs characters outside `Char` as
+        // libxml2 does.
+        let strict = (!flags.recovers()).then_some(utf8).flatten();
+        let early = strict.or(character.filter(|_| !flags.recovers()));
+        let declared = match input.as_bytes()[initial..].strip_prefix(b"<?xml") {
+            Some([b' ' | b'\t' | b'\r' | b'\n', rest @ ..]) => {
+                early.is_some() && memchr::memmem::find(rest, b"?>").is_some()
+            }
+            _ => false,
+        };
+        if let Some(error) = character.filter(|_| early == character && !declared) {
+            return Err(error);
+        }
+        if input.len() - initial > decode.max_decoded_bytes {
+            return Err(Error::new(ErrorKind::LimitExceeded(Limit::DecodedBytes), 0));
+        }
+        let mut ordinary = SliceReader {
+            input,
+            cursor: initial,
+            start: initial,
+            doctype: None,
+            state: ParserState::new(limits, initial)
+                .with_flags(flags)
+                .rereading(true, character.is_some()),
+            limit: TokenLimit::new(limits.max_token_bytes, decode.max_decoded_token_bytes),
+        };
+        let decoded_limit = decode.max_decoded_token_bytes < limits.max_token_bytes;
+        if decoded_limit || decoded.is_some() {
+            let limit = decode.max_decoded_token_bytes;
+            ordinary.state.set_encoding(encoding, initial, limit);
+        }
+        if let Some(error) = early {
+            return Err(match declared {
+                true => ordinary.read_step().err().unwrap_or(error),
+                false => error,
+            });
+        }
         if options.encoding.is_some() {
             ordinary.state.force_encoding();
         }
         // The DTD stack does not repair characters: it reads the prefix
         // before the first one outside `Char`.
-        let dtd_cut = character.or(cut);
+        let dtd_cut = character.or(utf8);
         let base = options.base.as_deref().unwrap_or_default();
         let loader = options
             .resolver
@@ -605,7 +660,7 @@ impl<'a> Reader<'a> {
             doctype_start: 0,
             origin: None,
             end: None,
-            cut,
+            cut: utf8,
             dtd_cut,
         })
     }
@@ -1019,75 +1074,6 @@ struct SliceReader<'a> {
 }
 
 impl<'a> SliceReader<'a> {
-    /// The reader and, under `RECOVER`, the invalid UTF-8 that ends its
-    /// input and the first character outside `Char`, which it repairs.
-    fn with_decode_limits(
-        input: Slice<'a>,
-        decoded: Option<&(SourceEncoding, Option<Error>)>,
-        limits: Limits,
-        decode: DecodeLimits,
-        flags: Flags,
-    ) -> Result<(Self, Option<Error>, Option<Error>), Error> {
-        if input.bytes().len() > limits.max_input_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded(Limit::InputBytes), 0));
-        }
-        let (encoding, cut) = decoded.copied().unwrap_or((SourceEncoding::Utf8, None));
-        // Decoded text is UTF-8; its decoding error (`cut`) ends it.
-        let (input, utf8) = match input.utf8() {
-            Ok(input) => (input, cut),
-            Err(e) => (
-                std::str::from_utf8(&input.bytes()[..e.valid_up_to()]).expect("valid prefix"),
-                Some(Error::new(ErrorKind::InvalidUtf8, e.valid_up_to())),
-            ),
-        };
-        let character = invalid_char(input).map(|i| Error::new(ErrorKind::InvalidCharacter, i));
-        // A decoded U+FEFF is content: the decoder removed the BOM.
-        let bom = decoded.is_none() && input.starts_with('\u{feff}');
-        let initial = if bom { 3 } else { 0 };
-        // Strict parsing reports invalid UTF-8 first, then characters outside
-        // `Char`, but after the errors of a complete XML declaration (an
-        // unsupported encoding, a character outside `Char` in it), as libxml2
-        // and the streams do. Recovery parses the prefix before invalid UTF-8,
-        // which ends the document, and repairs characters outside `Char` as
-        // libxml2 does.
-        let strict = (!flags.recovers()).then_some(utf8).flatten();
-        let early = strict.or(character.filter(|_| !flags.recovers()));
-        let declared = match input.as_bytes()[initial..].strip_prefix(b"<?xml") {
-            Some([b' ' | b'\t' | b'\r' | b'\n', rest @ ..]) => {
-                early.is_some() && memchr::memmem::find(rest, b"?>").is_some()
-            }
-            _ => false,
-        };
-        if let Some(error) = character.filter(|_| early == character && !declared) {
-            return Err(error);
-        }
-        if input.len() - initial > decode.max_decoded_bytes {
-            return Err(Error::new(ErrorKind::LimitExceeded(Limit::DecodedBytes), 0));
-        }
-        let mut reader = Self {
-            input,
-            cursor: initial,
-            start: initial,
-            doctype: None,
-            state: ParserState::new(limits, initial)
-                .with_flags(flags)
-                .rereading(true, character.is_some()),
-            limit: TokenLimit::new(limits.max_token_bytes, decode.max_decoded_token_bytes),
-        };
-        let decoded_limit = decode.max_decoded_token_bytes < limits.max_token_bytes;
-        if decoded_limit || decoded.is_some() {
-            let limit = decode.max_decoded_token_bytes;
-            reader.state.set_encoding(encoding, initial, limit);
-        }
-        if let Some(error) = early {
-            return Err(match declared {
-                true => reader.read_step().err().unwrap_or(error),
-                false => error,
-            });
-        }
-        Ok((reader, utf8, character))
-    }
-
     fn position(&self) -> usize {
         self.cursor
     }

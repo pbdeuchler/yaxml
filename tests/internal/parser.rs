@@ -283,6 +283,23 @@ fn interner_identity_survives_aliases_and_shadowed_bindings() {
 }
 
 #[test]
+fn root_declarations_do_not_allocate_a_uri_cache() {
+    let mut state = physical("<r xmlns='urn:r' xmlns:p='urn:p'>", Limits::default());
+    assert!(state.scratch.is_none());
+    for uri in [
+        "",
+        "urn:child",
+        "urn:child",
+        "relative",
+        "bad uri",
+        "bad uri",
+        "",
+    ] {
+        assert_eq!(state.has_scheme(uri), crate::uri::has_scheme(uri));
+    }
+}
+
+#[test]
 fn completed_sibling_namespaces_do_not_accumulate() {
     let mut state = ParserState::new(Limits::default(), 0);
     owned(&mut state, TokenKind::Start, "<r>", 0).unwrap();

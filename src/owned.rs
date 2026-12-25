@@ -230,24 +230,6 @@ enum Content {
     Removed,
 }
 
-// usize::MAX is never a published slot. Keeping the sentinel private saves one
-// word per link compared with Option<NodeId>, without narrowing public IDs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Link(usize);
-
-impl Link {
-    const NONE: Self = Self(usize::MAX);
-
-    /// A slot index is below `isize::MAX`, so it never spells `NONE`.
-    fn new(id: NodeId) -> Self {
-        Self(id.index())
-    }
-
-    fn get(self) -> Option<NodeId> {
-        (self != Self::NONE).then(|| NodeId::new(self.0))
-    }
-}
-
 #[derive(Clone, Debug)]
 struct OwnedRecord {
     // The stable slot follows the record into a view without a second arena
@@ -255,26 +237,19 @@ struct OwnedRecord {
     id: NodeId,
     content: Content,
     source: Option<SourceOrigin>,
-    parent: Link,
-    first_child: Link,
-    last_child: Link,
-    previous_sibling: Link,
-    next_sibling: Link,
+    parent: Option<NodeId>,
+    first_child: Option<NodeId>,
+    last_child: Option<NodeId>,
+    previous_sibling: Option<NodeId>,
+    next_sibling: Option<NodeId>,
     subtree_size: usize,
 }
 
 impl OwnedRecord {
     fn root(source_length: usize) -> Self {
         Self {
-            id: NodeId::new(0),
-            content: Content::Document,
             source: Some(SourceOrigin::input(0..source_length)),
-            parent: Link::NONE,
-            first_child: Link::NONE,
-            last_child: Link::NONE,
-            previous_sibling: Link::NONE,
-            next_sibling: Link::NONE,
-            subtree_size: 1,
+            ..Self::detached(NodeId::new(0), Content::Document)
         }
     }
 
@@ -284,11 +259,11 @@ impl OwnedRecord {
             id,
             content,
             source: None,
-            parent: Link::NONE,
-            first_child: Link::NONE,
-            last_child: Link::NONE,
-            previous_sibling: Link::NONE,
-            next_sibling: Link::NONE,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            previous_sibling: None,
+            next_sibling: None,
             subtree_size: 1,
         }
     }
@@ -444,22 +419,12 @@ impl Pool {
         offset: usize,
         budget: &mut Budget,
     ) -> Result<Range<usize>, Error> {
-        let range = self.reserve(value.len(), offset, budget)?;
-        self.0.push_str(value);
-        Ok(range)
-    }
-
-    #[inline]
-    fn reserve(
-        &mut self,
-        additional: usize,
-        offset: usize,
-        budget: &mut Budget,
-    ) -> Result<Range<usize>, Error> {
         let start = self.0.len();
-        let needed = start.saturating_add(additional);
-        budget.reserve_text(&mut self.0, needed, offset)?;
-        Ok(start..needed)
+        // The sum of two string lengths fits usize.
+        let end = start + value.len();
+        budget.reserve_text(&mut self.0, end, offset)?;
+        self.0.push_str(value);
+        Ok(start..end)
     }
 
     /// Stores `range`'s text followed by `value`, in place at the tail.
@@ -473,10 +438,12 @@ impl Pool {
         if range.end != self.0.len() {
             // HTML can append to earlier text after another node has
             // written to the pool. Reserve the whole join before copying.
-            let joined = self.reserve(range.len() + value.len(), offset, budget)?;
+            let start = self.0.len();
+            let end = start.saturating_add(range.len() + value.len());
+            budget.reserve_text(&mut self.0, end, offset)?;
             self.0.extend_from_within(range);
             self.0.push_str(value);
-            return Ok(joined);
+            return Ok(start..end);
         }
         let added = self.store(value, offset, budget)?;
         Ok(range.start..added.end)
@@ -941,19 +908,18 @@ impl<A: Allocator> OwnedDocument<A> {
     /// subtree; a detached root stays as it is.
     fn detach(&mut self, index: usize) {
         let record = &mut self.nodes[index];
-        let Some(parent) = record.parent.get() else {
+        let Some(parent) = record.parent.take() else {
             return;
         };
-        let (previous, next) = (record.previous_sibling, record.next_sibling);
-        (record.parent, record.previous_sibling, record.next_sibling) =
-            (Link::NONE, Link::NONE, Link::NONE);
+        let previous = record.previous_sibling.take();
+        let next = record.next_sibling.take();
         let size = record.subtree_size;
         self.slots_are_preorder = false;
-        match previous.get() {
+        match previous {
             Some(previous) => self.nodes[previous.index()].next_sibling = next,
             None => self.nodes[parent.index()].first_child = next,
         }
-        match next.get() {
+        match next {
             Some(next) => self.nodes[next.index()].previous_sibling = previous,
             None => self.nodes[parent.index()].last_child = previous,
         }
@@ -961,26 +927,23 @@ impl<A: Allocator> OwnedDocument<A> {
     }
 
     /// Links the detached node at `index` under `parent` before `next`
-    /// (`Link::NONE`: as the last child).
-    fn attach(&mut self, index: usize, parent: usize, next: Link) {
-        let previous = match next.get() {
+    /// or at the end when `next` is absent.
+    fn attach(&mut self, index: usize, parent: usize, next: Option<NodeId>) {
+        let previous = match next {
             Some(next) => self.nodes[next.index()].previous_sibling,
             None => self.nodes[parent].last_child,
         };
-        let (link, parent_link) = (
-            Link::new(NodeId::new(index)),
-            Link::new(NodeId::new(parent)),
-        );
+        let (link, parent_link) = (Some(NodeId::new(index)), Some(NodeId::new(parent)));
         let record = &mut self.nodes[index];
         (record.parent, record.previous_sibling, record.next_sibling) =
             (parent_link, previous, next);
         let size = record.subtree_size;
         self.slots_are_preorder = false;
-        match previous.get() {
+        match previous {
             Some(previous) => self.nodes[previous.index()].next_sibling = link,
             None => self.nodes[parent].first_child = link,
         }
-        match next.get() {
+        match next {
             Some(next) => self.nodes[next.index()].previous_sibling = link,
             None => self.nodes[parent].last_child = link,
         }
@@ -995,7 +958,7 @@ impl<A: Allocator> OwnedDocument<A> {
                 true => record.subtree_size + size,
                 false => record.subtree_size - size,
             };
-            ancestor = record.parent.get();
+            ancestor = record.parent;
         }
     }
 
@@ -1009,7 +972,7 @@ impl<A: Allocator> OwnedDocument<A> {
         // constant number of times, without recursion or a temporary stack.
         let mut current = NodeId::new(index);
         loop {
-            if let Some(last) = self.nodes[current.index()].last_child.get() {
+            if let Some(last) = self.nodes[current.index()].last_child {
                 current = last;
                 continue;
             }
@@ -1018,22 +981,22 @@ impl<A: Allocator> OwnedDocument<A> {
             let previous = record.previous_sibling;
             record.content = Content::Removed;
             record.source = None;
-            record.parent = Link::NONE;
-            record.first_child = Link::NONE;
-            record.last_child = Link::NONE;
-            record.previous_sibling = Link::NONE;
-            record.next_sibling = Link::NONE;
+            record.parent = None;
+            record.first_child = None;
+            record.last_child = None;
+            record.previous_sibling = None;
+            record.next_sibling = None;
             record.subtree_size = 0;
             if current.index() == index {
                 break;
             }
-            let parent = parent.get().expect("removed descendant has a parent");
+            let parent = parent.expect("removed descendant has a parent");
             self.nodes[parent.index()].last_child = previous;
-            if let Some(previous) = previous.get() {
-                self.nodes[previous.index()].next_sibling = Link::NONE;
+            if let Some(previous) = previous {
+                self.nodes[previous.index()].next_sibling = None;
                 current = previous;
             } else {
-                self.nodes[parent.index()].first_child = Link::NONE;
+                self.nodes[parent.index()].first_child = None;
                 current = parent;
             }
         }
@@ -1160,7 +1123,7 @@ impl<A: Allocator> OwnedDocument<A> {
         let mut rank = self.nodes().len();
         if rank < ranks.len() {
             for record in &self.nodes[1..] {
-                if record.parent == Link::NONE
+                if record.parent.is_none()
                     && let Some(root) = self.view(record.id.index())
                 {
                     for node in root.descendants() {
@@ -1595,7 +1558,7 @@ impl<A: Allocator> Editor<'_, A> {
             },
         };
         self.document.nodes.push(OwnedRecord::detached(id, content));
-        self.document.attach(id.index(), parent, Link::NONE);
+        self.document.attach(id.index(), parent, None);
         self.document.edit_created_nodes = created;
         Ok(OwnedNodeId {
             document: self.document.identity,
@@ -1940,7 +1903,7 @@ impl<A: Allocator> Editor<'_, A> {
                 });
                 self.document.nodes.push(OwnedRecord::detached(id, content));
                 let root = self.document.root_element;
-                self.document.attach(id.index(), 0, Link::new(root));
+                self.document.attach(id.index(), 0, Some(root));
                 self.document.edit_created_nodes = created;
             }
         }
@@ -2154,7 +2117,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
         if let Some(origin) = origin {
             record.source = record.source.map(|opening| opening.close_element(origin));
         }
-        self.parent = record.parent.get().expect("open element or entity");
+        self.parent = record.parent.expect("open element or entity");
     }
 
     fn append(
@@ -2188,7 +2151,7 @@ impl<A: Allocator + Clone> OwnedBuilder<A> {
             return Ok(());
         }
         let offset = origin.error_offset();
-        if let Some(last) = self.nodes[self.parent.index()].last_child.get()
+        if let Some(last) = self.nodes[self.parent.index()].last_child
             && let record = &mut self.nodes[last.index()]
             && let (Content::Text(range), Some(source)) = (&mut record.content, record.source)
         {
@@ -2458,28 +2421,20 @@ fn append_record<A: Allocator>(
     source: Option<SourceOrigin>,
     offset: usize,
 ) -> Result<NodeId, Error> {
-    let allocation = Error::new(ErrorKind::Allocation, offset);
+    nodes.try_reserve(1).at(offset)?;
     let id = NodeId::new(nodes.len());
-    let (link, parent_link) = (Link::new(id), Link::new(parent));
-    nodes.try_reserve(1).map_err(|_| allocation)?;
-    let previous_sibling = nodes[parent.index()].last_child;
-    nodes.push(OwnedRecord {
-        id,
-        content,
-        source,
-        parent: parent_link,
-        first_child: Link::NONE,
-        last_child: Link::NONE,
-        previous_sibling,
-        next_sibling: Link::NONE,
-        subtree_size: 1,
-    });
-    if let Some(previous) = previous_sibling.get() {
-        nodes[previous.index()].next_sibling = link;
+    let previous_sibling = nodes[parent.index()].last_child.replace(id);
+    if let Some(previous) = previous_sibling {
+        nodes[previous.index()].next_sibling = Some(id);
     } else {
-        nodes[parent.index()].first_child = link;
+        nodes[parent.index()].first_child = Some(id);
     }
-    nodes[parent.index()].last_child = link;
+    nodes.push(OwnedRecord {
+        source,
+        parent: Some(parent),
+        previous_sibling,
+        ..OwnedRecord::detached(id, content)
+    });
     Ok(id)
 }
 
@@ -2599,7 +2554,7 @@ impl HtmlBuilder {
         limit: usize,
         mark: usize,
     ) -> Result<bool, Error> {
-        let last = self.tree.nodes[parent.index()].last_child.get();
+        let last = self.tree.nodes[parent.index()].last_child;
         let merge = last.and_then(|last| match &self.tree.nodes[last.index()].content {
             Content::Text(range) if !cdata => Some((last, range.clone())),
             Content::Cdata(range) if cdata => Some((last, range.clone())),
@@ -2646,11 +2601,11 @@ impl HtmlBuilder {
     }
 
     pub(crate) fn last_child(&self, parent: NodeId) -> LastChild<'_> {
-        let mut child = self.tree.nodes[parent.index()].last_child.get();
+        let mut child = self.tree.nodes[parent.index()].last_child;
         while let Some(id) = child {
             let record = &self.tree.nodes[id.index()];
             match &record.content {
-                Content::Comment(_) => child = record.previous_sibling.get(),
+                Content::Comment(_) => child = record.previous_sibling,
                 Content::Text(_) => return LastChild::Text,
                 Content::Element { name, .. } => {
                     return LastChild::Element(&self.tree.pool.0[name.qualified.clone()]);
@@ -2679,14 +2634,16 @@ impl HtmlBuilder {
             let content = self.tree.pool.doctype(html, 0, &mut self.budget)?;
             let first = self.tree.nodes[0].first_child;
             let id = self.append(NodeId::new(0), content, None)?;
-            if let Some(first) = first.get() {
+            if let Some(first) = first {
                 // Move the new last child to the front.
-                let link = Link(id.index());
-                let previous = self.tree.nodes[id.index()].previous_sibling;
-                self.tree.nodes[previous.0].next_sibling = Link::NONE;
-                self.tree.nodes[0].last_child = previous;
-                self.tree.nodes[id.index()].previous_sibling = Link::NONE;
-                self.tree.nodes[id.index()].next_sibling = Link(first.index());
+                let link = Some(id);
+                let previous = self.tree.nodes[id.index()]
+                    .previous_sibling
+                    .take()
+                    .expect("first child preceded doctype");
+                self.tree.nodes[previous.index()].next_sibling = None;
+                self.tree.nodes[0].last_child = Some(previous);
+                self.tree.nodes[id.index()].next_sibling = Some(first);
                 self.tree.nodes[first.index()].previous_sibling = link;
                 self.tree.nodes[0].first_child = link;
                 preorder = false;
@@ -2972,12 +2929,35 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
         self.record().source
     }
 
+    pub(crate) fn xpath_first_child(self) -> Option<OwnedNodeId> {
+        self.xpath_visible(self.record.first_child?)
+    }
+
+    pub(crate) fn xpath_next_sibling(self) -> Option<OwnedNodeId> {
+        self.xpath_visible(self.record.next_sibling?)
+    }
+
+    // A link identifies a live slot. XPath skips document types and
+    // needs only the ID, so avoid building another node view.
+    #[inline]
+    fn xpath_visible(self, mut id: NodeId) -> Option<OwnedNodeId> {
+        while matches!(
+            self.document.nodes[id.index()].content,
+            Content::DocumentType(_)
+        ) {
+            id = self.document.nodes[id.index()].next_sibling?;
+        }
+        Some(OwnedNodeId {
+            document: self.document.identity,
+            slot: id.index(),
+        })
+    }
+
     /// The parent; `None` for the synthetic root and a detached subtree's
     /// root.
     pub fn parent(self) -> Option<Self> {
         self.record()
             .parent
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2985,7 +2965,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn first_child(self) -> Option<Self> {
         self.record()
             .first_child
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -2993,7 +2972,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn last_child(self) -> Option<Self> {
         self.record()
             .last_child
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -3001,7 +2979,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn next_sibling(self) -> Option<Self> {
         self.record()
             .next_sibling
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 
@@ -3009,7 +2986,6 @@ impl<'document, A: Allocator> OwnedNode<'document, A> {
     pub fn previous_sibling(self) -> Option<Self> {
         self.record()
             .previous_sibling
-            .get()
             .and_then(|id| self.document.view(id.index()))
     }
 

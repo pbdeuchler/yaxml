@@ -76,7 +76,7 @@ const HASHED_ATTRIBUTES: usize = 128;
 /// lengths across the bitset. Only a miss proves distinctness.
 #[inline]
 fn name_bit(local: &str) -> u64 {
-    1u64 << ((local.len().wrapping_mul(17) ^ usize::from(*local.as_bytes().last().unwrap_or(&0)))
+    1u64 << ((local.len().wrapping_mul(3) ^ usize::from(*local.as_bytes().last().unwrap_or(&0)))
         & 63)
 }
 
@@ -1881,21 +1881,21 @@ impl<'source> ParserState<'source> {
         self.index_bindings(offset)
     }
 
-    /// [`crate::uri::has_scheme`], remembered for the last URI up to 64 bytes.
+    /// Cache only short URIs in content. Root declarations usually appear once.
     #[inline]
     fn has_scheme(&mut self, uri: &str) -> Option<bool> {
-        if let Some(declared) = &self.scratch
-            && declared.uri == uri
-            && !uri.is_empty()
-        {
-            return declared.scheme;
+        if !self.in_content() || uri.len() > 64 || uri.is_empty() {
+            return crate::uri::has_scheme(uri);
+        }
+        let cache = self.scratch.get_or_insert_default();
+        if cache.uri == uri {
+            return cache.scheme;
         }
         let found = crate::uri::has_scheme(uri);
-        let declared = self.scratch.get_or_insert_default();
-        if uri.len() <= 64 && declared.uri.try_reserve(uri.len()).is_ok() {
-            declared.uri.clear();
-            declared.uri.push_str(uri);
-            declared.scheme = found;
+        cache.uri.clear();
+        if cache.uri.try_reserve(uri.len()).is_ok() {
+            cache.uri.push_str(uri);
+            cache.scheme = found;
         }
         found
     }

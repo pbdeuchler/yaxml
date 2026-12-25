@@ -9,6 +9,188 @@ binaries before recording runs. Debug execution under
 workspace). `./bench.sh` at the repository root wraps the matched parse
 comparison.
 
+## Buffered text and tree construction
+
+The build after `25c6fb195` removes 124 lines from `src/`. Tests grow
+by 31 lines. Owned links use `Option<NodeId>`, and the pool reserves
+space for each copied string directly. A frame owns both its byte
+position and its next replacement piece. Buffered delivery keeps a
+single failure guard through release, preparation and publication.
+See the [design](design.md#consuming-a-buffered-event).
+
+Compare with two baselines on arm64 macOS, Rust 1.97.0, default features
+and thin LTO. **Checkpoint** means `25c6fb195`. **Earlier** means the
+build before [value scanning and normalization](#value-scanning-and-normalization),
+the baseline for the five regressions in [XML checks](#xml-checks).
+In the bundle these are `old` and `prev`. Negative percentages mean
+less elapsed time. The historical results below use their own baselines.
+
+### Physical line endings and XML
+
+A complete UTF-8 text token can use the same handling as a text slice.
+When only a leading CRLF changes, borrowing from LF gives the exact
+value. The parser still charges the raw length and preserves both input
+bytes in the origin. A quota failure, an invalid terminator, recovery,
+transcoding or an entity boundary must still follow its own rules.
+
+The combined changes save seven allocation requests on buffered DocBook
+(4,732 to 4,725), versus one on its LF copy. Peak live requested bytes
+fall from 10,318 to 10,115 on the CRLF input. Both push and buffered
+nested DTD make one fewer request and save 48 peak bytes each. The
+separate 130 XML allocation controls show no increase in requests or
+peak bytes. Seventy-two improve on at least one measure.
+
+The XML driver rotates three builds and reverses their order over 12
+rounds. Timings include drop. The event APIs include observation, and
+the trees time observation separately. All observations matched.
+The recheck doubles batches up to 10,000 iterations for DocBook, flat,
+mixed and any case over 0.5% slower than either baseline.
+
+Of 85 main medians, 40 improved over the checkpoint, with 36 within
+1% either way. Against the earlier build, 60 improved. The owned tree
+improved on 12 of 17 files. The largest drop in the main matrix was
+13.06% on the tiny borrowed document. The comparison below includes
+all five earlier losses and selected controls.
+
+| API and file | vs earlier | vs checkpoint | Pairs won vs checkpoint | Longer run vs checkpoint |
+| --- | ---: | ---: | ---: | ---: |
+| Buffered DocBook | −3.72% | −4.74% | 11/12 | −5.18% |
+| Buffered nested DTD | −3.88% | −4.43% | 12/12 | −4.68% |
+| Reader mixed | −1.02% | −2.74% | 9/12 | −0.67% |
+| Owned Unicode | −2.87% | −4.14% | 12/12 | −2.77% |
+| Owned `parser_8c` | −2.26% | −2.42% | 9/12 | −3.06% |
+| Owned namespaces | −0.83% | +5.77% | 2/12 | +6.01% |
+| Borrowed nested DTD | +4.43% | +4.34% | 0/12 | +3.20% |
+| Borrowed mixed | +0.41% | +1.31% | 5/12 | −0.41% |
+| Reader flat | −0.02% | +0.44% | 3/12 | −1.41% |
+
+The last column above uses nine selected three-build rechecks. The
+longer results below use the separate two-build run. Against the earlier
+baseline, four of the five previous losses reversed in the three-build
+repeat. Reader mixed was +0.07%, winning six of twelve pairs.
+
+In a separate buffered sweep, CRLF DocBook fell 4.30%, 5.05% and
+4.93% at 7, 64 and 8,192 bytes respectively against the checkpoint.
+It won all 36 pairs. The LF-only copy stayed within 0.65%. In another
+run with longer batches, buffered DocBook fell 5.55%.
+
+Of 46 selected two-build rechecks, 14 cost over 1% more. Owned
+namespaces (+6.10%), buffered deep (+5.23%) and borrowed nested DTD
+(+5.23%) were the largest. The namespace slowdown reproduced in a
+separate screen from 128 through 8,192 repeated parents. Removing
+the nested prefixed child or the repeated namespace declaration
+brought the difference below 1% at 4,096 parents in that screen.
+Neither changing the reservation estimate nor restoring two field
+resolvers fixed the original shape.
+
+Mixed content depends on the API. In the two-build recheck owned
+mixed improved 3.60%, while borrowed mixed, Reader and buffered
+stayed within 0.7%. Push took 1.59% more time. Reader mixed changed
+sign across runs. Flat Reader was within 0.5% in both the main run
+and the two-build repeat.
+
+Of the 68 width and split controls, 28 stayed within 1% of the checkpoint,
+27 were over 1% slower and 13 over 1% faster. Of 50 synthetic value
+controls, 19 were over 1% slower and 9 over 1% faster. Eleven prefixed
+fields cost 6.79% more in the first run, though the candidate still
+won five pairs. Small sample differences deserve a fresh run.
+
+In the separately linked immediate-drop driver, buffered DocBook
+improved 8.32% but the LF copy cost 3.21% more. Owned namespaces
+cost 2.45% more. An earlier candidate took 19.51% longer on borrowed
+mixed content in that driver. Restarting the same executable on a
+smaller mix reduced that difference to +0.94%. The final build gave
+−0.28% in the full driver and +0.05% on the smaller mix. These runs
+do not establish the cause of the outlier.
+
+### SVG performance after the checkpoint
+
+Twelve alternating pairs used the same 239 UTF-8 [SVG files](#public-svg-corpus).
+Document, OwnedDocument and Reader take strings. TextReader takes bytes.
+The geometric mean weights each file equally. The sum compares one parse
+per file using the median for each. The request column sums calls across
+the corpus in a separate allocation run.
+
+| API | Geometric mean | Sum | Faster files | Requests before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Document | −8.17% | −2.67% | 238 | 2,332 → 1,744 |
+| OwnedDocument | −7.60% | −7.35% | 233 | 5,621 → 5,037 |
+| Reader | −4.55% | −1.28% | 219 | 12,756 → 12,168 |
+| TextReader | −0.89% | −0.36% | 159 | 10,581 → 10,130 |
+
+All 956 combinations used fewer requests and fewer peak live bytes.
+Of 107 initial slowdowns, 42 remained slower in 20 larger pairs.
+Six exceeded 1% on repeat, five in TextReader and one in Reader.
+The largest was +2.51% on TextReader for `regional-19`.
+
+A fresh second pass over all 239 files gave geometric mean changes of
+−9.13%, −7.77%, −5.88% and −1.07% in the same API order. The sums
+changed by −2.84%, −7.44%, −2.50% and −0.44%. The Latin-1 file with
+transcoding changed by −0.61%, winning six of twelve pairs. In 20
+longer pairs against the earlier build all eight previously flagged
+SVG cases improved, including the six over 1% in both previous builds.
+
+### Distance to pugixml
+
+The separate 12-round peer comparison rotates eight APIs. Each ratio
+divides peer time by yaxml time. The [projection](#public-svg-corpus)
+matches ordered names, attributes and coalesced text. It omits the
+prolog, comments and processing instructions. Validation and ownership
+contracts differ. RapidXML includes the mutable input copy and excludes
+31 whitespace mismatches.
+
+| Peer vs yaxml | Geometric mean | Ratio of sums | Faster for yaxml |
+| --- | ---: | ---: | ---: |
+| roxmltree 0.21.3 vs Document | 1.533× | 1.575× | 236/239 |
+| quick-xml 0.42.0 NsReader vs Reader | 2.838× | 4.830× | 237/239 |
+| pugixml 1.16 vs Document | 0.518× | 0.759× | 25/239 |
+| Boost 1.90 RapidXML vs Document | 0.820× | 1.329× | 52/208 |
+
+Across files, pugixml's geometric mean speed advantage narrowed from
+2.19× to 1.93×. Its summed time was 1.746 ms against 2.301 ms for
+yaxml. Below 1 KiB, Document took 13.66% less time than the checkpoint
+by geometric mean, yet pugixml still won all 84 files. In the 1 to
+8 KiB range, the difference in summed times was 299 µs, over half the
+total gap. Yaxml won 21 of 26 files at least 32 KiB long. File source
+and size vary together. Regional maps account for 21 of the 25 wins
+overall. A useful follow-up would vary size within each source family.
+
+### Navigation after the link change
+
+A first version followed each owned link through a node view and then
+recovered its ID. The XPath benchmark caught a 30.12% slowdown for
+`count(//missing)` on a parsed tree and 26.26% on the edited tree.
+The final implementation validates the originating handle and follows
+the live link directly, skipping document type nodes. No change to
+public handle validation was needed. Across ten process pairs with
+seven batches per operation, the changes against the checkpoint were
++3.46% and −1.69%. The corresponding `count(//i)` measurements were
++1.81% and −1.50%. Both origin checks were within 1.1%.
+
+### Which experiments survived
+
+- Skipping the root URI cache still checks every URI. Later siblings
+  can reuse the last short URI. Changing the attribute mask's length
+  multiplier from 17 to 3 reduces potential collisions from 5,275 to
+  984 in a lexical census of 9,795 SVG tags with two to ten fields.
+  Exact comparisons still decide duplicates. The census estimates
+  collisions. Actual comparison counts depend on the resolver path.
+- Removing the attribute filter from short expanded-name lists cost
+  38% on eight prefixed fields. Keeping two field resolvers did not
+  recover owned namespace throughput. One implementation uses the two
+  masks for qualification and normalization.
+- A shared whole-input capacity estimate cost 13% on owned text. Scaling
+  the same estimate from a prefix cost 43% on owned mixed content.
+  The owned builder keeps its existing sample. Removing the borrowed
+  sibling link cost 40% when checking each descendant's next sibling.
+  All three changes were discarded.
+
+The differential probes matched on 60,095 cases including 41,600 with
+damaged input, limits, recovery and chunk splits. Run
+`sh replay.sh /absolute/path/to/yaxml` in a fresh copy of the evidence
+bundle for the parser benchmarks. It includes library patches, the
+fixture manifest, the raw timing samples and the optional C++ commands.
+
 ## Value scanning and normalization
 
 Both tag scanners now return the [same evidence about a quoted value](design.md).

@@ -307,24 +307,22 @@ impl<R: BufRead> BufferedReader<R> {
         // Poison before releasing tokens, mutating semantic state, or calling
         // the source. A caught panic cannot resume uncertain stream progress.
         self.status = Status::Poisoned;
-        match self.prepare::<RECOVERS>(pending) {
+        let event = match self.prepare::<RECOVERS>(pending) {
             Ok(false) => {
                 self.status = Status::Finished;
                 return Ok(None);
             }
-            Err(error) => {
-                if let ReadError::Xml(xml) = &error {
-                    self.status = Status::Xml(*xml);
-                }
-                return Err(error);
-            }
-            Ok(true) => {}
-        }
-        self.status = Status::Active;
-        let event = self.session.lend_ready::<RECOVERS>();
-        if let Err(ReadError::Xml(error)) = &event {
-            self.status = Status::Xml(*error);
-        }
+            Ok(true) => self
+                .session
+                .lend_ready::<RECOVERS>()
+                .map_err(ReadError::Xml),
+            Err(error) => Err(error),
+        };
+        self.status = match &event {
+            Ok(_) => Status::Active,
+            Err(ReadError::Xml(error)) => Status::Xml(*error),
+            Err(ReadError::Io(_)) => Status::Poisoned,
+        };
         event
     }
 
@@ -337,7 +335,7 @@ impl<R: BufRead> BufferedReader<R> {
             if let Some(stream) = self.session.plain() {
                 stream.release_in::<RECOVERS>();
             } else {
-                self.session.acknowledge().map_err(ReadError::Xml)?;
+                self.session.acknowledge();
             }
         }
         loop {

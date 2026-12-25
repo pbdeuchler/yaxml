@@ -213,9 +213,9 @@ fn wide_fields_match_general_parser_across_inline_boundary() {
             " a7='again'",
             " a8='again'",
             " a8='again' a8='twice'",
-            // 'a' and 'xR' collide in the length/last-byte filter.
-            " a='one' xR='two'",
-            " a='one' xR='two' a='three'",
+            // 'a' and 'xd' collide in the length/last-byte filter.
+            " a='one' xd='two'",
+            " a='one' xd='two' a='three'",
             "  属性='é'\n\tp:名='x' xmlns:p='urn:q'",
             " a1='again' other='&bad;'",
             " a1='again' p:x='1'",

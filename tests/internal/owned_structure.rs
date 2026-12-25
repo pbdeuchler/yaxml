@@ -155,24 +155,24 @@ fn assert_topology(document: &OwnedDocument) {
         let record = &document.nodes[id.index()];
         assert_eq!(record.id, id);
         assert!(!matches!(record.content, Content::Removed));
-        let mut child = record.first_child.get();
+        let mut child = record.first_child;
         let mut previous = None;
         let mut children = Vec::new();
         while let Some(child_id) = child {
             assert!(children.len() < document.nodes.len(), "sibling cycle");
             let record = &document.nodes[child_id.index()];
-            assert_eq!(record.parent.get(), Some(id));
-            assert_eq!(record.previous_sibling.get(), previous);
+            assert_eq!(record.parent, Some(id));
+            assert_eq!(record.previous_sibling, previous);
             children.push(child_id);
             previous = Some(child_id);
-            child = record.next_sibling.get();
+            child = record.next_sibling;
         }
-        assert_eq!(record.last_child.get(), previous);
+        assert_eq!(record.last_child, previous);
         pending.extend(children.into_iter().rev());
     }
     for id in order.iter().rev() {
         sizes[id.index()] += 1;
-        if let Some(parent) = document.nodes[id.index()].parent.get() {
+        if let Some(parent) = document.nodes[id.index()].parent {
             sizes[parent.index()] += sizes[id.index()];
         }
     }
@@ -194,7 +194,7 @@ fn assert_topology(document: &OwnedDocument) {
                 record.previous_sibling,
                 record.next_sibling,
             ] {
-                assert_eq!(link, Link::NONE);
+                assert_eq!(link, None);
             }
         }
     }

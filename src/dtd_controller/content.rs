@@ -92,8 +92,6 @@ pub(crate) struct ContentControllerCore<'input> {
     origin: FragmentOrigin,
     /// Each entered entity's replacement text, scanned once (by `EntityId`).
     pieces: Vec<Option<Box<[Piece]>>>,
-    /// The next piece of each entity being expanded, innermost last.
-    replay: Vec<usize>,
     /// Recorded expansions (by `EntityId`; see [`template`]), the one
     /// being recorded, the one being replayed, and the bytes they hold.
     templates: Vec<template::Slot<'input>>,
@@ -182,7 +180,6 @@ impl<'input> ContentControllerCore<'input> {
             open: Vec::new(),
             shared: (usize::MAX, 0, 0),
             pieces: Vec::new(),
-            replay: Vec::new(),
             templates: Vec::new(),
             recording: None,
             replaying: None,
@@ -553,19 +550,15 @@ impl<'input> ContentControllerCore<'input> {
     }
 
     pub(crate) fn is_non_event(&self) -> bool {
-        let token = match (self.ready.as_ref(), &self.source) {
-            (Some(Ready::Stream), Source::Stream(coordinator)) => {
-                coordinator.current().map(|(kind, raw, _)| (kind, raw))
-            }
-            (Some(Ready::Replacement(kind, range)), _) => {
-                let frame = self.body.frames.top().expect("active replacement");
-                let text = self.body.catalog.replacement(frame.entity);
-                Some((*kind, &text.expect("replacement").as_bytes()[range.clone()]))
-            }
-            _ => None,
+        // Replacement pieces are nonempty and entered inside content.
+        // A frame cannot close an element outside its own replacement.
+        let (Some(Ready::Stream), Source::Stream(coordinator)) = (&self.ready, &self.source) else {
+            return false;
         };
         self.pending.is_none()
-            && token.is_some_and(|(kind, raw)| self.parser.is_non_event(kind, raw))
+            && coordinator
+                .current()
+                .is_some_and(|(kind, bytes, _)| self.parser.is_non_event(kind, bytes))
     }
 
     /// Releases the lent token's source storage.
@@ -642,14 +635,13 @@ impl<'input> ContentControllerCore<'input> {
         frame: EntityFrame,
     ) -> Result<Option<(TokenKind, Range<usize>)>, Error> {
         let at = frame.cursor;
-        let next = self.replay.last_mut().expect("replayed entity");
         let pieces = self.pieces[frame.entity.0]
             .as_deref()
             .expect("scanned entity");
-        let Some(&Piece { end, kind }) = pieces.get(*next) else {
+        debug_assert_eq!(at, frame.units.checked_sub(1).map_or(0, |i| pieces[i].end));
+        let Some(&Piece { end, kind }) = pieces.get(frame.units) else {
             return self.finish_general().map(|()| None);
         };
-        *next += 1;
         let reference = frame.physical_reference.start;
         self.work.charge(end - at, reference)?;
         match kind {
@@ -709,7 +701,7 @@ impl<'input> ContentControllerCore<'input> {
                 },
                 Ok(Scanned::Reference(end)) => {
                     let known = match catalog.lookup_general(&text[at + 1..end - 1]) {
-                        EntityLookup::Internal { id, .. } => Some(id),
+                        EntityLookup::Internal(id) => Some(id),
                         _ => None,
                     };
                     Piece {
@@ -760,11 +752,11 @@ impl<'input> ContentControllerCore<'input> {
         };
         let catalog = &mut self.body.catalog;
         let lookup = match known {
-            Some(id) => Ok(catalog.entity_lookup(id)),
+            Some(id) => Ok(EntityLookup::Internal(id)),
             None => catalog.resolve_general(name),
         };
         let resolved = match lookup.map_err(|error| fail(error.kind))? {
-            EntityLookup::Internal { id, replacement } => Some((id, replacement.len())),
+            EntityLookup::Internal(id) => Some(id),
             // libxml2 drops a reference that unread markup could declare,
             // and one to an external entity that it cannot load.
             EntityLookup::UnreadEntity => {
@@ -792,7 +784,7 @@ impl<'input> ContentControllerCore<'input> {
                 None
             }
         };
-        let Some((id, len)) = resolved else {
+        let Some(id) = resolved else {
             // The skipped reference is consumed from its replacement frame too.
             if let Some(local) = origin.replacement_range() {
                 self.body.frames.advance(local.len())?;
@@ -815,14 +807,10 @@ impl<'input> ContentControllerCore<'input> {
             .replacement_range()
             .unwrap_or_else(|| origin.physical_context());
         let depth = Some(self.parser.element_depth());
-        let entered = self.body.frames.enter(id, len, reference, depth);
+        let entered = self.body.frames.enter(id, reference, depth);
         self.sync_frame_work(before);
         entered?;
         self.scan_pieces(id)?;
-        self.replay
-            .try_reserve(1)
-            .map_err(|_| Error::new(ErrorKind::Allocation, origin.error_offset()))?;
-        self.replay.push(0);
         if let Some(name) = marker {
             self.open
                 .try_reserve(1)
@@ -837,7 +825,6 @@ impl<'input> ContentControllerCore<'input> {
     /// its parent resumes after the reference.
     fn finish_general(&mut self) -> Result<(), Error> {
         self.body.frames.finish(self.parser.element_depth())?;
-        self.replay.pop();
         if self.recording.is_some() && self.body.frames.stack().is_empty() {
             self.conclude();
         }

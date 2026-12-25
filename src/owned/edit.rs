@@ -113,20 +113,16 @@ impl<A: Allocator> OwnedDocument<A> {
     /// Whether `index` lies in entity-reference content, which `save`
     /// writes as the reference: such content is read-only.
     fn in_entity(&self, index: usize) -> bool {
-        std::iter::successors(self.nodes[index].parent.get(), |id| {
-            self.nodes[id.index()].parent.get()
-        })
-        .any(|id| matches!(self.nodes[id.index()].content, Content::EntityRef(_)))
+        std::iter::successors(self.nodes[index].parent, |id| self.nodes[id.index()].parent)
+            .any(|id| matches!(self.nodes[id.index()].content, Content::EntityRef(_)))
     }
 
     /// The number of elements on the path from `index` up to its root,
     /// `index` included.
     fn depth(&self, index: usize) -> usize {
-        std::iter::successors(Some(NodeId::new(index)), |id| {
-            self.nodes[id.index()].parent.get()
-        })
-        .filter(|id| matches!(self.nodes[id.index()].content, Content::Element { .. }))
-        .count()
+        std::iter::successors(Some(NodeId::new(index)), |id| self.nodes[id.index()].parent)
+            .filter(|id| matches!(self.nodes[id.index()].content, Content::Element { .. }))
+            .count()
     }
 
     /// Appends `attribute` to `element`'s attributes. A range at the arena
@@ -238,7 +234,7 @@ impl<A: Allocator> OwnedDocument<A> {
             }
             let up = match (at == root, context) {
                 (true, Some(context)) => Some(context),
-                _ => self.nodes[at].parent.get().map(|id| id.index()),
+                _ => self.nodes[at].parent.map(NodeId::index),
             };
             let Some(up) = up else {
                 return Ok(None);
@@ -309,7 +305,7 @@ impl<A: Allocator> OwnedDocument<A> {
             }
             let first = match record.content {
                 Content::EntityRef(_) => None,
-                _ => record.first_child.get(),
+                _ => record.first_child,
             };
             if let Some(child) = first {
                 current = child.index();
@@ -320,15 +316,11 @@ impl<A: Allocator> OwnedDocument<A> {
                     return Ok(plan);
                 }
                 let record = &self.nodes[current];
-                if let Some(next) = record.next_sibling.get() {
+                if let Some(next) = record.next_sibling {
                     current = next.index();
                     break;
                 }
-                current = record
-                    .parent
-                    .get()
-                    .expect("subtree node has a parent")
-                    .index();
+                current = record.parent.expect("subtree node has a parent").index();
             }
         }
     }
@@ -339,7 +331,7 @@ impl<A: Allocator> OwnedDocument<A> {
         let (mut current, mut depth) = (root, element(root));
         let mut height = depth;
         loop {
-            if let Some(child) = self.nodes[current].first_child.get() {
+            if let Some(child) = self.nodes[current].first_child {
                 current = child.index();
                 depth += element(current);
                 height = height.max(depth);
@@ -350,17 +342,13 @@ impl<A: Allocator> OwnedDocument<A> {
                     return height;
                 }
                 depth -= element(current);
-                if let Some(next) = self.nodes[current].next_sibling.get() {
+                if let Some(next) = self.nodes[current].next_sibling {
                     current = next.index();
                     depth += element(current);
                     height = height.max(depth);
                     break;
                 }
-                current = self.nodes[current]
-                    .parent
-                    .get()
-                    .expect("subtree node")
-                    .index();
+                current = self.nodes[current].parent.expect("subtree node").index();
             }
         }
     }
@@ -460,7 +448,7 @@ impl<A: Allocator> Editor<'_, A> {
             return Err(error(EditErrorKind::ProtectedNode));
         }
         self.check_movable(new)?;
-        let parent = self.document.nodes[old].parent.get();
+        let parent = self.document.nodes[old].parent;
         let parent = parent.ok_or(error(EditErrorKind::Hierarchy))?.index();
         if old == new || root && !self.document.is_kind(new, OwnedNodeKind::Element) {
             return Err(error(EditErrorKind::Hierarchy));
@@ -468,8 +456,7 @@ impl<A: Allocator> Editor<'_, A> {
         self.check_target(new, parent, root)?;
         self.reconcile(new, Some(parent))?;
         self.document.detach(new);
-        self.document
-            .attach(new, parent, Link::new(NodeId::new(old)));
+        self.document.attach(new, parent, Some(NodeId::new(old)));
         self.document.detach(old);
         if root {
             self.document.root_element = NodeId::new(new);
@@ -514,7 +501,7 @@ impl<A: Allocator> Editor<'_, A> {
             _ => return Err(error(EditErrorKind::WrongNodeKind)),
         }
         let mut ancestors = std::iter::successors(Some(NodeId::new(parent)), |id| {
-            document.nodes[id.index()].parent.get()
+            document.nodes[id.index()].parent
         });
         if ancestors.any(|id| id.index() == node) {
             return Err(error(EditErrorKind::Hierarchy));
@@ -537,10 +524,7 @@ impl<A: Allocator> Editor<'_, A> {
         let parent = match anchor {
             Anchor::Last(parent) => Some(parent),
             Anchor::Before(reference) | Anchor::After(reference) if reference != node => {
-                self.document.nodes[reference]
-                    .parent
-                    .get()
-                    .map(|id| id.index())
+                self.document.nodes[reference].parent.map(NodeId::index)
             }
             _ => None,
         };
@@ -550,10 +534,7 @@ impl<A: Allocator> Editor<'_, A> {
             && self.document.root_element == NodeId::new(0)
             && self.document.is_kind(node, OwnedNodeKind::Element);
         self.check_target(node, parent, root)?;
-        let last = self.document.nodes[parent]
-            .last_child
-            .get()
-            .map(|id| id.index());
+        let last = self.document.nodes[parent].last_child.map(NodeId::index);
         if let Anchor::Last(_) = anchor {
             if last == Some(node) {
                 return Ok(self.id(node));
@@ -566,8 +547,8 @@ impl<A: Allocator> Editor<'_, A> {
         self.reconcile(node, Some(parent))?;
         self.document.detach(node);
         let next = match anchor {
-            Anchor::Last(_) => Link::NONE,
-            Anchor::Before(reference) => Link::new(NodeId::new(reference)),
+            Anchor::Last(_) => None,
+            Anchor::Before(reference) => Some(NodeId::new(reference)),
             Anchor::After(reference) => self.document.nodes[reference].next_sibling,
         };
         self.document.attach(node, parent, next);

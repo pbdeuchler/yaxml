@@ -162,14 +162,12 @@ impl Staged {
         let mut record = OwnedRecord::detached(NodeId::new(slot), content);
         if let Some(parent) = parent {
             let parent = &mut self.nodes[parent - base];
-            record.parent = Link::new(parent.id);
-            record.previous_sibling = parent.last_child;
-            parent.last_child = Link::new(NodeId::new(slot));
-            if record.previous_sibling == Link::NONE {
-                parent.first_child = parent.last_child;
-            }
-            if let Some(previous) = record.previous_sibling.get() {
-                self.nodes[previous.index() - base].next_sibling = Link::new(NodeId::new(slot));
+            record.parent = Some(parent.id);
+            record.previous_sibling = parent.last_child.replace(record.id);
+            if let Some(previous) = record.previous_sibling {
+                self.nodes[previous.index() - base].next_sibling = Some(record.id);
+            } else {
+                parent.first_child = Some(record.id);
             }
         }
         push(&mut self.nodes, record)?;
@@ -284,7 +282,7 @@ fn stage<A: Allocator, B: Allocator>(
                 let (slot, end) = (parent.expect("a copied parent"), base + staged.nodes.len());
                 let record = &mut staged.nodes[slot - base];
                 record.subtree_size = end - slot;
-                parent = record.parent.get().map(|id| id.index());
+                parent = record.parent.map(NodeId::index);
             }
         }
     }

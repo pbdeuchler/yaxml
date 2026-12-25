@@ -208,11 +208,11 @@ impl<A: crate::allocator::Allocator> Navigate for OwnedDocument<A> {
     }
 
     fn first_child(&self, id: OwnedNodeId) -> Option<OwnedNodeId> {
-        visible_owned(self.node(id)?.first_child())
+        self.node(id)?.xpath_first_child()
     }
 
     fn next_sibling(&self, id: OwnedNodeId) -> Option<OwnedNodeId> {
-        visible_owned(self.node(id)?.next_sibling())
+        self.node(id)?.xpath_next_sibling()
     }
 
     fn item(&self, id: OwnedNodeId) -> Item<'_> {
@@ -319,16 +319,6 @@ pub(crate) fn element_by_id<T: Navigate>(
 fn visible(node: Option<crate::Node<'_, '_>>) -> Option<NodeId> {
     let mut node = node?;
     while matches!(node.kind(), NodeKind::Doctype(_)) {
-        node = node.next_sibling()?;
-    }
-    Some(node.id())
-}
-
-fn visible_owned<A: crate::allocator::Allocator>(
-    node: Option<crate::OwnedNode<'_, A>>,
-) -> Option<OwnedNodeId> {
-    let mut node = node?;
-    while node.kind() == OwnedNodeKind::DocumentType {
         node = node.next_sibling()?;
     }
     Some(node.id())

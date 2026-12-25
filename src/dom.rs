@@ -205,36 +205,17 @@ impl<'input> Document<'input> {
         let url = options.base.clone();
         let input = source.bytes();
         let limits = options.limits;
-        let reader = Reader::borrowing(source, decoded, flags, options)?;
+        // Keep the reader in its result slot throughout construction.
+        let mut reader = Reader::borrowing(source, decoded, flags, options);
+        let reader = reader.as_mut().map_err(|error| *error)?;
         // Predict both stores in one pass. These are fallible allocation
         // hints only, bounded by the same document limits as before.
         let (nodes, attributes) = crate::escape::tree_capacity(input);
-        let hint = (
-            nodes.min(limits.max_events),
-            attributes
-                .min(input.len() / MIN_ATTRIBUTE)
-                .min(limits.max_total_attributes),
-        );
-        let document = Self::from_reader(reader, input.len(), hint, flags)?;
-        Ok(Self {
-            url,
-            flags: flags.0,
-            ..document
-        })
-    }
-
-    /// The document URL (`ParseOptions::base`, libxml2's `doc->URL`), against
-    /// which [`Node::base_uri`] resolves.
-    pub fn url(&self) -> Option<&str> {
-        self.url.as_deref()
-    }
-
-    fn from_reader(
-        mut reader: Reader<'input>,
-        length: usize,
-        (hint, attribute_hint): (usize, usize),
-        flags: Flags,
-    ) -> Result<Self, Error> {
+        let length = input.len();
+        let hint = nodes.min(limits.max_events);
+        let attribute_hint = attributes
+            .min(length / MIN_ATTRIBUTE)
+            .min(limits.max_total_attributes);
         let mut nodes = Vec::new();
         (nodes.try_reserve(hint + 1))
             .or_else(|_| nodes.try_reserve(1))
@@ -385,8 +366,7 @@ impl<'input> Document<'input> {
             return Err(document.errors.first().copied().unwrap_or(missing));
         }
         document.end_subtree(NodeId::new(0));
-        let dtd = reader.take_dtd().map(Box::new);
-        let mut document = Self { dtd, ..document };
+        document.dtd = reader.take_dtd().map(Box::new);
         if flags.drops_blanks() {
             let refused = |_| Error::new(ErrorKind::Allocation, reader.position());
             let blanks = crate::xpath::tree::blanks(&document, false).map_err(refused)?;
@@ -404,7 +384,15 @@ impl<'input> Document<'input> {
         if flags.validates() {
             document.validity = document.validate();
         }
+        document.flags = flags.0;
+        document.url = url;
         Ok(document)
+    }
+
+    /// The document URL (`ParseOptions::base`, libxml2's `doc->URL`), against
+    /// which [`Node::base_uri`] resolves.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
     }
 
     /// Removes leaves (sorted, never the root or an element with children),

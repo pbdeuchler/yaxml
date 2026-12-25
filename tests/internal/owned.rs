@@ -346,28 +346,25 @@ fn owned_links_are_reciprocal_and_subtree_counts_match_ancestor_membership() {
             let mut ancestor = Some(NodeId::new(index));
             while let Some(id) = ancestor {
                 expected_sizes[id.index()] += 1;
-                ancestor = document.nodes[id.index()].parent.get();
+                ancestor = document.nodes[id.index()].parent;
             }
             let mut children = Vec::new();
-            let mut child = record.first_child.get();
+            let mut child = record.first_child;
             let mut previous = None;
             while let Some(id) = child {
                 let child_record = &document.nodes[id.index()];
-                assert_eq!(child_record.parent.get(), Some(NodeId::new(index)));
-                assert_eq!(child_record.previous_sibling.get(), previous);
+                assert_eq!(child_record.parent, Some(NodeId::new(index)));
+                assert_eq!(child_record.previous_sibling, previous);
                 if let Some(previous) = previous {
-                    assert_eq!(
-                        document.nodes[previous.index()].next_sibling.get(),
-                        Some(id)
-                    );
+                    assert_eq!(document.nodes[previous.index()].next_sibling, Some(id));
                 }
                 children.push(id);
                 previous = Some(id);
-                child = child_record.next_sibling.get();
+                child = child_record.next_sibling;
             }
-            assert_eq!(record.last_child.get(), children.last().copied());
-            if let Some(last) = record.last_child.get() {
-                assert_eq!(document.nodes[last.index()].next_sibling.get(), None);
+            assert_eq!(record.last_child, children.last().copied());
+            if let Some(last) = record.last_child {
+                assert_eq!(document.nodes[last.index()].next_sibling, None);
             }
         }
         for (record, expected) in document.nodes.iter().zip(expected_sizes) {
@@ -378,13 +375,9 @@ fn owned_links_are_reciprocal_and_subtree_counts_match_ancestor_membership() {
 }
 
 #[test]
-fn compact_links_preserve_every_slot_below_the_private_sentinel() {
-    assert_eq!(Link::NONE.get(), None);
+fn node_ids_round_trip_from_zero_to_the_largest_representable_slot() {
     for index in [0, 1, usize::MAX - 1] {
-        assert_eq!(
-            Link::new(NodeId::new(index)).get(),
-            Some(NodeId::new(index))
-        );
+        assert_eq!(NodeId::new(index).index(), index);
     }
 }
 
@@ -403,10 +396,9 @@ fn compact_owned_record_layout_is_smaller_than_optional_usize_links() {
         subtree_size: usize,
     }
     println!(
-        "pointer={} option_node_id={} link={} stored_name={} stored_attribute={} content={} naive_owned_record={} compact_owned_record={} owned_node={}",
+        "pointer={} option_node_id={} stored_name={} stored_attribute={} content={} naive_owned_record={} compact_owned_record={} owned_node={}",
         size_of::<usize>(),
         size_of::<Option<NodeId>>(),
-        size_of::<Link>(),
         size_of::<StoredName>(),
         size_of::<StoredAttribute>(),
         size_of::<Content>(),
@@ -414,7 +406,7 @@ fn compact_owned_record_layout_is_smaller_than_optional_usize_links() {
         size_of::<OwnedRecord>(),
         size_of::<OwnedNode<'_>>(),
     );
-    assert_eq!(size_of::<Link>(), size_of::<usize>());
+    assert_eq!(size_of::<Option<NodeId>>(), size_of::<usize>());
     assert!(size_of::<OwnedRecord>() < size_of::<NaiveRecord>());
     #[cfg(target_pointer_width = "64")]
     assert!(size_of::<OwnedRecord>() <= 184);
@@ -438,19 +430,19 @@ fn linked_preorder_visits_a_later_slot_before_the_epilog_and_bounds_subtrees() {
     let root = document.root_element;
     let previous = document.nodes[root.index()].last_child;
     let late = NodeId::new(document.nodes.len());
-    let late_link = Link::new(late);
+    let late_link = Some(late);
     document.nodes.push(OwnedRecord {
         id: late,
         content: Content::Comment(0..0),
         source: None,
-        parent: Link::new(root),
-        first_child: Link::NONE,
-        last_child: Link::NONE,
+        parent: Some(root),
+        first_child: None,
+        last_child: None,
         previous_sibling: previous,
-        next_sibling: Link::NONE,
+        next_sibling: None,
         subtree_size: 1,
     });
-    document.nodes[previous.get().unwrap().index()].next_sibling = late_link;
+    document.nodes[previous.unwrap().index()].next_sibling = late_link;
     document.nodes[root.index()].last_child = late_link;
     document.nodes[root.index()].subtree_size += 1;
     document.nodes[0].subtree_size += 1;
@@ -513,16 +505,16 @@ fn removed_slots_are_rejected_by_lookup_and_existing_edit_boundaries() {
         id: NodeId::new(removed.slot),
         content: Content::Removed,
         source: None,
-        parent: Link::NONE,
-        first_child: Link::NONE,
-        last_child: Link::NONE,
-        previous_sibling: Link::NONE,
-        next_sibling: Link::NONE,
+        parent: None,
+        first_child: None,
+        last_child: None,
+        previous_sibling: None,
+        next_sibling: None,
         subtree_size: 0,
     };
     let root = document.root_element;
-    document.nodes[root.index()].next_sibling = Link::NONE;
-    document.nodes[0].last_child = Link::new(root);
+    document.nodes[root.index()].next_sibling = None;
+    document.nodes[0].last_child = Some(root);
     document.nodes[0].subtree_size = 2;
     document.slots_are_preorder = false;
     assert!(document.node(removed).is_none());

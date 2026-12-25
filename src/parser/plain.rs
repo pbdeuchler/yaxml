@@ -666,12 +666,9 @@ impl<'source> ParserState<'source> {
         let qualified = &tag.raw[1..usize::from(tag.name_end)];
         let scope = self.bindings.len();
         let prefix = tag.prefix.map(NonZeroUsize::from);
-        if tag.qualified != 0 {
-            return self.read_fields::<true>(tag, start, attributes, retain);
-        }
         let count = match tag.fields {
-            Fields::Complete(n) if tag.normalize == 0 => usize::from(n),
-            _ => return self.read_fields::<false>(tag, start, attributes, retain),
+            Fields::Complete(n) if tag.qualified | tag.normalize == 0 => usize::from(n),
+            _ => return self.read_fields(tag, start, attributes, retain),
         };
 
         let name = self.resolve_name(Cow::Borrowed(qualified), prefix, start + 1)?;
@@ -703,9 +700,7 @@ impl<'source> ParserState<'source> {
         Ok(name)
     }
 
-    // QUALIFIED describes the attributes, independent of the element prefix.
-    // An unqualified normalized value needs no namespace or declaration work.
-    fn read_fields<'event, const QUALIFIED: bool>(
+    fn read_fields<'event>(
         &mut self,
         tag: &Tag<'event>,
         start: usize,
@@ -725,18 +720,14 @@ impl<'source> ParserState<'source> {
         };
         for (i, &(at, key_end, value_end)) in tag.attributes[..count].iter().enumerate() {
             let key = &tag.raw[usize::from(at)..usize::from(key_end)];
-            let (prefix, declaration) = if QUALIFIED && tag.qualified & (1 << i) != 0 {
-                let split = key
-                    .as_bytes()
-                    .iter()
-                    .position(|&b| b == b':')
-                    .and_then(NonZeroUsize::new);
-                let declaration = if key == "xmlns" {
-                    Some("")
-                } else {
-                    key.strip_prefix("xmlns:")
+            // A marked field without a colon is the default declaration.
+            let (prefix, declaration) = if tag.qualified & (1 << i) != 0 {
+                let colon = key.as_bytes().iter().position(|&b| b == b':');
+                let declaration = match colon {
+                    None => Some(""),
+                    Some(_) => key.strip_prefix("xmlns:"),
                 };
-                (split, declaration)
+                (colon.and_then(NonZeroUsize::new), declaration)
             } else {
                 (None, None)
             };
@@ -753,7 +744,7 @@ impl<'source> ParserState<'source> {
                 Cow::Borrowed(value)
             };
             let offset = start + usize::from(at);
-            if QUALIFIED && key.starts_with("xml:") {
+            if prefix.is_some() && key.starts_with("xml:") {
                 self.check_xml_value(key, &value, offset)?;
             }
             if let Some(prefix) = declaration

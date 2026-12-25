@@ -126,6 +126,12 @@ closing quote or a forbidden `<`. The general scanner must still find a
 closing quote before reporting that `<`, since an incomplete value takes
 precedence. DTD declarations and character repair retain their own rules.
 
+For a complete tag, an empty union of the qualification and normalization
+masks proves that all fields are ordinary. Otherwise the resolver visits
+each marked field according to its own mask. A marked name with no colon
+must be the default namespace declaration. A colon alone does not prove
+the field is a declaration. Resolve the tag after installing its bindings.
+
 `ValueKind` distinguishes literal bodies, character data and attributes.
 Only the last two expand references. Physical line endings are separate
 from replacement text, where a CR and LF can be two distinct characters.
@@ -276,6 +282,12 @@ it advances the replacement frames directly using the buffered reader's
 expansion and lending routines. Entity markers are delivered in order
 before the next replacement step.
 
+Each live entity frame owns its replacement byte offset and the number of
+completed pieces. Entering a nested entity advances both positions on
+the parent. A skipped reference advances the same positions as a token.
+Popping a frame retires both cursors together. Catalog lookup returns
+the entity ID and only consumers of the replacement borrow its text.
+
 On stable input, replay of a recorded expansion consumes its last event
 and retires the cursor in the same step. Empty templates incur the full
 recorded cost without creating a cursor. For DTD attribute literals with
@@ -292,6 +304,10 @@ phase, namespaces, and budgets. Two zero-sized types implement `Retain`.
 borrow a slice or store the start of their copy in a shared string. Only the
 top frame reads its name, so the end of that string is also the end of the
 current copy. Popping a copied frame truncates the string.
+
+Validate a root namespace URI without creating a cache. Inside the root,
+successive siblings can reuse the scheme check for the last short URI.
+This cache never determines which binding a prefix selects.
 
 The first live declaration of an ordinary namespace URI supplies its
 stack slot as the namespace ID. All later aliases unwind before the parser
@@ -336,6 +352,17 @@ retained string copies. No frontend silently buffers the entire stream to imitat
 the slice constructor's error precedence.
 
 ### Consuming a buffered event
+
+The buffered reader stays poisoned from release through publication.
+It marks an event active only after lending succeeds. Push delivery guards
+the entire drive instead. The DTD session needs no second failure guard
+for each individual prepare, lend and release.
+
+In strict UTF-8 content a complete text token with no forbidden terminator
+can use the slice parser's text path. In particular, if the only change is
+a leading CRLF, the normalized value can borrow the suffix starting at LF.
+The span and budget still cover the raw token. Recovery, transcoding and
+entity replacement keep their own offset and line-ending rules.
 
 Public pull calls hand the attribute list to the caller. Internal
 TextReader and streaming XSD consumers finish with an event in one call.
@@ -538,8 +565,14 @@ range; existing attribute read paths stay shared with parsed trees. This avoids
 choosing a general attribute-membership representation prematurely.
 
 Owned records carry reciprocal parent/child/sibling links and cached live
-subtree sizes. Parsed and value-only documents keep contiguous-preorder
-traversal; the first structural success switches permanently to linked traversal.
+subtree sizes. Each link is an `Option<NodeId>`. The nonzero representation
+of a live ID leaves a value for `None`. An append reserves its slot before
+changing any links, then takes the old last child as the new node's previous
+sibling. XPath checks the starting handle, follows live child and sibling
+links past document types and binds the resulting slot to the same document.
+This avoids creating a view merely to recover its ID. Parsed and value-only
+documents keep contiguous-preorder traversal. The first successful structural
+edit switches permanently to linked traversal.
 Removal clears each record to a tombstone iteratively while retaining its slot
 identity. The pool and attribute arena remain append-only, so removal is logical
 deletion rather than memory reclamation or secret-data erasure. Existing-element
